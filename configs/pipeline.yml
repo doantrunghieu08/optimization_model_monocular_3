@@ -43,7 +43,20 @@ fusion:
   #             c = confidence 2D của xương (min hai đầu mút có keypoint 2D trực tiếp);
   #             j = độ rung hướng xương (sai phân bậc hai, trung bình ±h frame) / trung vị của xương đó.
   #             Không dùng GT. Chỉ p và tau là tham số tự do: fit trên split train rồi đóng băng.
+  # - convex_l2: tối ưu lồi liên hợp (Weighted Kabsch toàn thân + làm mượt gia tốc D2
+  #             giải dải O(T) bằng solveh_banded + chiếu FK giữ chiều dài xương Master),
+  #             chỉ hạ trọng số theo prior vật lý (nổ depth + che khuất mesh), không cần train.
   method: aotr
+  convex_l2:
+    lambda_accel: 1.0          # phạt gia tốc bậc 2 (D2^T D2) giải đóng O(T)
+    lambda_rot: 0.0            # làm mượt xoay SO(3) giữa frame kế tiếp (0 = Kabsch độc lập từng frame)
+    use_prior: true            # hạ trọng số frame nổ depth (z >= 10m) & khớp bị che khuất từ mesh
+    depth_outlier_weight: 0.05
+    occluded_joint_weight: 0.15
+    depth_outlier_ratio: 1.5
+    depth_outlier_min_m: 10.0
+    fk_project: true           # chiếu FK giữ nguyên chiều dài xương Master (MBLE = Master)
+    iterations: 4
   naive:
     # Trọng số Master cố định; 0.5 = trung bình thuần. Không được tinh chỉnh (là baseline).
     master_weight: 0.5

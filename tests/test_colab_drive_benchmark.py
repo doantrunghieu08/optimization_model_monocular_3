@@ -61,6 +61,31 @@ class ColabConfigTests(unittest.TestCase):
             self.assertFalse(actual["fusion"]["partwise"]["weight_model"]["enabled"])
             self.assertEqual(self.ns["PIPELINE_BEST_CONFIG"], source)
 
+    def test_benchmark_keeps_temporal_mlp_after_naive_and_validates_missing_parameters(self):
+        source = copy.deepcopy(self.ns["PIPELINE_BEST_CONFIG"])
+        model = source["fusion"]["partwise"]["weight_model"]
+        model.pop("weights", None)
+        model.update(type="sym_mlp", W1=[[0.1, 0.2]] * 24, b1=[0.0, 0.1], W2=[0.2, 0.3],
+                     temporal_half_window=2)
+        self.ns["PIPELINE_BEST_CONFIG"] = source
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "configs").mkdir()
+            self.ns["REPO_DIR"] = root
+            self.ns["apply_method_config"]("naive")
+            self.ns["apply_method_config"]("partwise")
+            actual = yaml.safe_load((root / "configs/pipeline.yml").read_text(encoding="utf-8"))
+            self.assertEqual(actual["fusion"]["partwise"]["weight_model"], model)
+            notebook = json.loads((ROOT / "colab_drive_benchmark.ipynb").read_text(encoding="utf-8"))
+            tree = ast.parse("".join(notebook["cells"][1]["source"]))
+            check = next(n for n in tree.body if isinstance(n, ast.If) and
+                         "FUSION_METHOD == 'partwise'" in ast.unparse(n.test))
+            self.ns.update(active_cfg=actual, FUSION_METHOD="partwise")
+            exec(compile(ast.Module(body=[check], type_ignores=[]), "mlp-notebook-check", "exec"), self.ns)
+            model.pop("W2")
+            with self.assertRaisesRegex(ValueError, "Missing trained"):
+                self.ns["apply_method_config"]("partwise")
+
     def test_missing_trained_weights_fail_instead_of_falling_back(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

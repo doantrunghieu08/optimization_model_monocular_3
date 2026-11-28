@@ -33,7 +33,7 @@ from fusion_pipeline.config import DEFAULT_MASTER_MIN_CONFIDENCE
 from fusion_pipeline.config import HEIGHT, RIGID_BONES_RATIO
 
 # Methods that run the per-frame AOTR pass (visibility/metadata) and then replace camera1.
-SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive")
+SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2")
 # adaptive_naive must align exactly like AOTR, so these keys always come from fusion.aotr.
 ADAPTIVE_NAIVE_SHARED_AOTR_KEYS = (
     "ransac_threshold_m", "ransac_max_combos", "alignment_median_max_m",
@@ -1072,8 +1072,8 @@ def run_fusion(config: dict) -> None:
         raise ValueError("fusion.aotr and fusion.selective_joint_fusion cannot both be enabled")
     fusion_method = str(fusion_cfg.get("method", "aotr")).strip().lower()
     if fusion_method not in ("aotr", *SEQUENCE_FUSION_METHODS):
-        raise ValueError(f"Unsupported fusion.method={fusion_method!r}; use 'aotr', 'partwise', 'naive' "
-                         "or 'adaptive_naive'")
+        raise ValueError(f"Unsupported fusion.method={fusion_method!r}; use 'aotr', 'partwise', 'naive', "
+                         "'adaptive_naive' or 'convex_l2'")
     if fusion_method in SEQUENCE_FUSION_METHODS:
         if not aotr_enabled:
             raise ValueError(f"fusion.method={fusion_method} runs on the AOTR per-frame path; set fusion.aotr.enabled=true")
@@ -1415,12 +1415,19 @@ def run_fusion(config: dict) -> None:
             fused_sequence, partwise_diag = fuse_partwise(
                 master_sequence, slave_sequence, method_cfg,
                 vis_master=[v or {} for v in vis_master], vis_slave=[v or {} for v in vis_slave],
-                conf_master=conf_master, conf_slave=conf_slave)
+                conf_master=conf_master, conf_slave=conf_slave,
+                frame_ids=[_frame_index(p) for p in file_paths])
         elif fusion_method == "naive":
             from fusion_pipeline.naive import fuse_naive
             if method_cfg.get("use_aotr_stability", False):
                 method_cfg["sequence_stability"] = aotr_cfg.get("sequence_stability", {})
             fused_sequence, partwise_diag = fuse_naive(master_sequence, slave_sequence, method_cfg)
+        elif fusion_method == "convex_l2":
+            from fusion_pipeline.convex_l2 import fuse_convex_l2
+            fused_sequence, partwise_diag = fuse_convex_l2(
+                master_sequence, slave_sequence, method_cfg,
+                vis_master=[v or {} for v in vis_master], vis_slave=[v or {} for v in vis_slave],
+                frame_ids=[_frame_index(p) for p in file_paths])
         else:
             from fusion_pipeline.adaptive_naive import fuse_adaptive_naive
             # Same alignment gates and the same stability pass as AOTR, by construction.

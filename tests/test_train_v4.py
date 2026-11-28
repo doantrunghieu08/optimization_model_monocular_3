@@ -14,9 +14,10 @@ from train_v4 import (BODY, AlignmentError, associate, centered, export_model, f
                       index_mounted_files, prepare, resolve_mounted, torch_fuse,
                       validate_rows, synchronize, validation, rotation, training_options,
                       training_config, naive_relative_loss, selection_key, naive_prediction, torch_pa_loss, pa_errors,
-                      tracks_from_wham, synchronize_visibility)
+                      tracks_from_wham, synchronize_visibility, training_geometry)
 from keypoints_map import load_keypoints3d_map
-from fusion_pipeline.partwise import eval_weight_model, extract_pair_features, fuse_partwise, slave_directions
+from fusion_pipeline.partwise import (eval_weight_model, extract_pair_features, fuse_partwise,
+                                     slave_directions, temporal_weight_features)
 from test_partwise import CFG, skeleton, rotate
 
 
@@ -32,6 +33,116 @@ def pair(split="train"):
 
 
 class TrainingTests(unittest.TestCase):
+    def test_temporal_features_preserve_swap_symmetry_and_segment_edges(self):
+        x = np.arange(24, dtype=np.float32).reshape(3, 1, 8)
+        context = temporal_weight_features(x, 1)
+        np.testing.assert_allclose(temporal_weight_features(-x, 1), -context)
+        np.testing.assert_allclose(context[0, :, 8:16], (2*x[0] + x[1]) / 3)
+        np.testing.assert_allclose(context[-1, :, 16:], (x[-1] - x[-2]) / 2)
+        single = temporal_weight_features(x[:1], 2)
+        np.testing.assert_array_equal(single[..., :8], single[..., 8:16])
+        np.testing.assert_array_equal(single[..., 16:], 0)
+        self.assertIs(temporal_weight_features(x, 0), x)
+        for window in (-1, True, 1.5):
+            with self.assertRaises(ValueError):
+                temporal_weight_features(x, window)
+
+    def test_symmetric_mlp_training_matches_inference_and_has_temporal_gradients(self):
+        p = pair()
+        cfg = dict(CFG, training={"model_type": "sym_mlp", "temporal_half_window": 1},
+                   multi_person={"enabled": True, "anti_swap_gate": False})
+        p["vis_master"] = [{"left_elbow": t % 2 == 0} for t in range(len(p["M"]))]
+        p["features"], _ = extract_pair_features(p["M"], p["S"], p["vis_master"])
+        torch.manual_seed(4)
+        params = {k: torch.nn.Parameter(v) for k, v in dict(
+            W1=torch.randn(24, 5) * 0.2, b1=torch.randn(5)*0.1, W2=torch.randn(5)*0.2).items()}
+        model = export_model(params, np.ones(8), np.ones(8, dtype=bool), 1)
+        w = eval_weight_model(p["features"], model)
+        np.testing.assert_allclose(w + eval_weight_model(-p["features"], model), 1, atol=1e-7)
+        raw, _ = fuse_partwise(p["M"], p["S"], dict(cfg, weight_model=model), vis_master=p["vis_master"])
+        actual = torch_fuse(p, params, torch.ones(8), cfg)
+        expected = centered(np.array([[f[n] for n in p["names"]] for f in raw]), p["names"])
+        np.testing.assert_allclose(actual.detach(), expected, atol=2e-6)
+        from fusion_pipeline.aotr import _ordered_bones
+        for t, frame in enumerate(raw):
+            for child, parent in _ordered_bones(p["M"][0]):
+                self.assertAlmostEqual(np.linalg.norm(np.asarray(frame[child]) - frame[parent]),
+                                       np.linalg.norm(p["M"][t][child] - p["M"][t][parent]), places=6)
+        (actual - torch.as_tensor(p["target"])).square().sum().backward()
+        for value in params.values():
+            self.assertTrue(torch.isfinite(value.grad).all())
+            self.assertGreater(float(value.grad.abs().sum()), 0)
+        self.assertGreater(float(params["W1"].grad[8:].abs().sum()), 0)
+        # A neighboring observation affects the current prediction through context.
+        changed = p["features"].copy()
+        changed[1] += 2
+        self.assertGreater(float(np.max(np.abs(eval_weight_model(changed, model)[0] - w[0]))), 1e-5)
+        with self.assertRaisesRegex(ValueError, "shapes"):
+            eval_weight_model(p["features"], dict(model, temporal_half_window=0))
+        _, guarded = fuse_partwise(p["M"], [skeleton(depth=18) for _ in p["M"]],
+                                    dict(cfg, weight_model=model))
+        self.assertEqual(guarded["depth_outlier_frames"], len(p["M"]))
+        self.assertGreater(guarded["master_weight_min"], 0.95)
+
+    def test_symmetric_mlp_exports_guards_inactive_features_and_resumes_exactly(self):
+        cfg = dict(CFG, training={"model_type": "sym_mlp", "hidden_dim": 4,
+                                 "temporal_half_window": 1, "disabled_features": ["d_bone_jit"]})
+        pairs = [pair(), pair("val")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            full = fit(pairs, cfg, root/"full", epochs=3)
+            fit(pairs, cfg, root/"part", epochs=1)
+            resumed = fit(pairs, cfg, root/"resumed", epochs=3, resume=root/"part/epoch_0001.pt")
+            self.assertEqual(full, resumed)
+            model = json.loads((root/"resumed/best_weights.json").read_text())
+            import yaml
+            patch_cfg = yaml.safe_load((root/"resumed/best_partwise.yml").read_text())["fusion"]["partwise"]
+            self.assertEqual(patch_cfg["weight_model"]["type"], "sym_mlp")
+            self.assertEqual(patch_cfg["weight_model"]["temporal_half_window"], 1)
+            from ablate_train_v4 import audit_forward
+            audit = audit_forward([pairs[1]], cfg, model)
+            self.assertLess(audit["max_coordinate_gap_mm"], 0.005)
+            self.assertNotIn("legacy", audit["metrics"])
+            feats = pairs[0]["features"].copy()
+            expected = eval_weight_model(feats, model)
+            feats[..., ~np.asarray(model["active_features"])] = 1e4
+            np.testing.assert_array_equal(eval_weight_model(feats, model), expected)
+            np.testing.assert_allclose(eval_weight_model(feats, patch_cfg["weight_model"]), expected)
+            raw, diag = fuse_partwise(pairs[0]["M"], pairs[0]["S"], patch_cfg)
+            self.assertTrue(diag["weight_model_enabled"])
+            for key in ("W1", "b1", "W2"):
+                a = json.loads((root/"full/epoch_0003_weights.json").read_text())[key]
+                b = json.loads((root/"resumed/epoch_0003_weights.json").read_text())[key]
+                np.testing.assert_array_equal(a, b)
+
+    def test_legacy_symmetric_mlp_without_temporal_metadata_still_works(self):
+        rng = np.random.default_rng(7)
+        features = rng.normal(size=(3, 2, 8))
+        model = dict(type="sym_mlp", W1=rng.normal(size=(8, 4)), b1=rng.normal(size=4), W2=rng.normal(size=4))
+        np.testing.assert_allclose(eval_weight_model(features, model),
+                                   eval_weight_model(features, dict(model, temporal_half_window=0)))
+
+    def test_temporal_mlp_inference_splits_missing_video_frames(self):
+        p = pair()
+        rng = np.random.default_rng(2)
+        model = dict(type="sym_mlp", W1=rng.normal(size=(24, 4)), b1=rng.normal(size=4),
+                     W2=rng.normal(size=4), temporal_half_window=2)
+        cfg = dict(CFG, weight_model=model, sequence_stability={"enabled": True})
+        vis = [{"left_elbow": t % 2 == 0} for t in range(10)]
+        actual, diag = fuse_partwise(p["M"], p["S"], cfg, vis_master=vis, frame_ids=[0, 1, 2, 3, 4, 20, 21, 22, 23, 24])
+        expected = []
+        for start, end in ((0, 5), (5, 10)):
+            fused, _ = fuse_partwise(p["M"][start:end], p["S"][start:end], cfg, vis_master=vis[start:end])
+            expected.extend(fused)
+        np.testing.assert_allclose([[f[n] for n in p["names"]] for f in actual],
+                                   [[f[n] for n in p["names"]] for f in expected], atol=1e-9)
+        self.assertEqual(diag["frames"], 10)
+        self.assertEqual(diag["segments"], 2)
+        self.assertIn(diag["sequence_stability"]["status"], {"applied", "unchanged"})
+        for ids in ([0]*10, list(range(9)), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9.5]):
+            with self.assertRaisesRegex(ValueError, "frame_ids"):
+                fuse_partwise(p["M"], p["S"], cfg, frame_ids=ids)
+
     def test_prepare_learns_mesh_occlusion_without_confidence2d_and_reuses_occ_cache(self):
         names = [k["name"] for k in load_keypoints3d_map("configs/keypoints3D_map.yml")["keypoints"]]
         gt = np.array([[skeleton(elbow_lift=0.01*t)[n] for n in names] for t in range(24)])
@@ -348,6 +459,90 @@ class TrainingTests(unittest.TestCase):
         self.assertLess(metrics["pa_mm"], 0.001)
         self.assertGreater(metrics["mpjpe_mm"], 20)
 
+    def test_training_matches_inference_with_visibility_outliers_and_swap_gates(self):
+        p = pair()
+        for t, frame in enumerate(p["S"]):
+            for side in ("left", "right"):
+                for joint in ("elbow", "wrist", "knee", "ankle"):
+                    frame[f"{side}_{joint}"] += np.array([0.01 * t, 0, 0.005 * t])
+        p["vis_master"] = [{"left_elbow": False, "right_wrist": False} for _ in p["M"]]
+        p["vis_slave"] = [{"left_wrist": False, "right_wrist": False} for _ in p["S"]]
+        for v in p["S"][4].values():
+            v[2] += 12
+        p["features"], _ = extract_pair_features(p["M"], p["S"], p["vis_master"], p["vis_slave"])
+        weights, std = torch.arange(8, dtype=torch.float32) / 10, torch.ones(8)
+        for rules in (True, False):
+            for threshold in (50.0, 0.0):
+                with self.subTest(rules=rules, threshold=threshold):
+                    cfg = dict(CFG, multi_person=dict(enabled=True, learned_visibility_rules=rules,
+                                                       max_median_bone_angle_deg=threshold))
+                    actual = torch_fuse(p, weights, std, cfg).detach().numpy()
+                    out, diag = fuse_partwise(p["M"], p["S"],
+                                              dict(cfg, weight_model=export_model(weights.numpy(), std.numpy())),
+                                              vis_master=p["vis_master"], vis_slave=p["vis_slave"])
+                    expected = centered(np.array([[f[n] for n in p["names"]] for f in out]), p["names"])
+                    np.testing.assert_allclose(actual, expected, atol=2e-6)
+                    self.assertGreater(diag["depth_outlier_frames"], 0)
+                    if threshold == 0:
+                        self.assertGreater(diag["swap_gated_frames"], 0)
+
+    def test_guarded_training_gradient_matches_finite_differences(self):
+        p = pair()
+        p["vis_master"] = [{"left_elbow": False} for _ in p["M"]]
+        p["features"], _ = extract_pair_features(p["M"], p["S"], p["vis_master"])
+        cfg = dict(CFG, multi_person=dict(enabled=True, anti_swap_gate=False))
+        w = torch.tensor([0.1, 0.2, 0.3, 0.1, 0.2, 0.3, 0.1, 0.2], requires_grad=True)
+        def loss(weights):
+            return (torch_fuse(p, weights, torch.ones(8), cfg) - torch.as_tensor(p["target"])).square().sum()
+        loss(w).backward()
+        numerical = []
+        for i in range(8):
+            step = torch.zeros(8)
+            step[i] = 0.001
+            numerical.append(float((loss(w.detach() + step) - loss(w.detach() - step)) / 0.002))
+        np.testing.assert_allclose(w.grad.numpy(), numerical, atol=1e-5, rtol=0.03)
+        self.assertGreater(float(w.grad.abs().sum()), 1e-8)
+
+    def test_cached_validation_matches_fresh_depth_and_learned_predictions(self):
+        p = pair("val")
+        p["vis_master"] = [{"left_elbow": False} for _ in p["M"]]
+        cfg = dict(CFG, multi_person=dict(enabled=True, anti_swap_gate=False))
+        master, slave = [[{k: np.asarray(v, dtype=float) for k, v in f.items()} for f in p[key]]
+                         for key in ("M", "S")]
+        cached = dict(p, inference_inputs=(training_geometry(p, cfg),
+                                           extract_pair_features(master, slave, p["vis_master"])))
+        for model in (None, export_model(np.arange(8) / 10, np.ones(8))):
+            fresh = validation([p], model, cfg)
+            reused = validation([cached], model, cfg)
+            np.testing.assert_allclose(list(fresh.values()), list(reused.values()), atol=1e-7)
+
+    def test_explicit_feature_ablation_is_saved_and_applied_at_inference(self):
+        p = pair()
+        cfg = dict(CFG, training={"disabled_features": ["d_depth", "d_bone_jit"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            fit([p, pair("val")], cfg, tmp, epochs=1)
+            model = json.loads((Path(tmp) / "best_weights.json").read_text())
+        for name in cfg["training"]["disabled_features"]:
+            i = model["feature_names"].index(name)
+            self.assertFalse(model["active_features"][i])
+            self.assertEqual(model["weights"][i], 0)
+        with self.assertRaisesRegex(ValueError, "disabled_features"):
+            training_options(dict(CFG, training={"disabled_features": ["typo"]}))
+
+    def test_ablation_runner_and_train_only_oracle(self):
+        from ablate_train_v4 import audit_forward, oracle_diagnostic, run_ablation
+        with tempfile.TemporaryDirectory() as tmp:
+            results = run_ablation([pair(), pair("val")], CFG, tmp, epochs=1,
+                                   variants=["A_no_occ", "B_occ", "C_occ_mp1"])
+            self.assertEqual([r["mpjpe_weight"] for r in results], [0.25, 0.25, 1.0])
+            self.assertEqual(results[0]["active_features"][1:3], [False, False])
+            model = json.loads((Path(tmp) / "B_occ/best_weights.json").read_text())
+            audit = audit_forward([pair("val")], CFG, model)
+            self.assertLess(audit["max_coordinate_gap_mm"], 0.005)
+        self.assertEqual(oracle_diagnostic([pair()], CFG, steps=1)["segments"], 1)
+        with self.assertRaisesRegex(ValueError, "only optimize train"):
+            oracle_diagnostic([pair("val")], CFG, steps=1)
+
     def test_disabled_features_are_ignored_even_when_present_at_inference(self):
         model = export_model(np.ones(8), np.ones(8), [True, False, False, False, True, True, True, True])
         feats = np.zeros((2, 3, 8), dtype=np.float32)
@@ -372,7 +567,8 @@ class TrainingTests(unittest.TestCase):
 
     def test_training_options_reject_invalid_values(self):
         for options in ({"patience": 0}, {"patience": 1.5}, {"prior_l2": -1}, {"mpjpe_weight": float("nan")},
-                        {"naive_regret_weight": -1}, {"naive_margin_mm": float("inf")}):
+                        {"naive_regret_weight": -1}, {"naive_margin_mm": float("inf")},
+                        {"model_type": "bad"}, {"hidden_dim": 0}, {"temporal_half_window": -1}):
             with self.assertRaises(ValueError):
                 training_options(dict(CFG, training=options))
 

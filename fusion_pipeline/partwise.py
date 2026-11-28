@@ -373,6 +373,24 @@ def extract_pair_features(M, S, vis_master=None, vis_slave=None, conf_master=Non
     return feats, b_children
 
 
+def temporal_weight_features(x, half_window=0):
+    """Current, local mean and endpoint change within one contiguous segment.
+
+    All three change sign when the views swap. A centered window is offline,
+    with edge replication and no context across missing-track gaps.
+    """
+    if isinstance(half_window, bool) or not isinstance(half_window, int) or half_window < 0:
+        raise ValueError("temporal_half_window must be a non-negative integer")
+    if half_window == 0:
+        return x
+    if x.ndim != 3 or not len(x):
+        raise ValueError("Temporal weight features need a non-empty [frames, bones, features] array")
+    padded = np.pad(x, ((half_window, half_window), (0, 0), (0, 0)), mode="edge")
+    mean = np.mean([padded[k:k + len(x)] for k in range(2 * half_window + 1)], axis=0)
+    change = (padded[2 * half_window:] - padded[:len(x)]) / (2 * half_window)
+    return np.concatenate((x, mean, change), axis=-1)
+
+
 def eval_weight_model(feats, wm_cfg):
     """Evaluate learned antisymmetric weight model -> w_Master[T, B] in (0, 1)."""
     if isinstance(wm_cfg.get("path"), str) and wm_cfg["path"].strip():
@@ -387,46 +405,38 @@ def eval_weight_model(feats, wm_cfg):
     x = np.where(np.asarray(wm_cfg.get("active_features", [True] * feats.shape[-1])), x, 0.0)
     kind = str(wm_cfg.get("type", "linear")).lower()
     if kind == "sym_mlp":
+        x = temporal_weight_features(x, wm_cfg.get("temporal_half_window", 0))
         W1 = np.asarray(wm_cfg["W1"], dtype=float)
         b1 = np.asarray(wm_cfg["b1"], dtype=float)
         W2 = np.asarray(wm_cfg["W2"], dtype=float).reshape(-1)
+        if W1.shape != (x.shape[-1], len(W2)) or b1.shape != W2.shape:
+            raise ValueError("sym_mlp parameter shapes do not match its features/temporal window")
+        if not all(np.isfinite(a).all() for a in (W1, b1, W2)):
+            raise ValueError("sym_mlp parameters must be finite")
         logits = 0.5 * (np.tanh(x @ W1 + b1) @ W2 - np.tanh((-x) @ W1 + b1) @ W2)
-    else:
+    elif kind == "linear":
         w_vec = np.asarray(wm_cfg["weights"], dtype=float).reshape(-1)
         logits = x @ w_vec
+    else:
+        raise ValueError(f"Unknown weight model type: {kind}")
     return _sigmoid(logits)
 
 
-def fuse_partwise(master_frames, slave_frames, config, vis_master=None, vis_slave=None,
-                  conf_master=None, conf_slave=None):
-    """Return (camera1 frames as lists, diagnostics). Inputs: per-frame {joint: xyz}."""
-    if len(master_frames) != len(slave_frames) or not master_frames:
-        raise ValueError("partwise fusion needs equally long, non-empty Master/Slave sequences")
-    M = [_as_pose(f) for f in master_frames]
-    S = [_as_pose(f) for f in slave_frames]
-    missing = [j for j in REQUIRED if j not in M[0] or j not in S[0]]
-    if missing:
-        raise ValueError(f"partwise fusion requires joints {missing}")
+def prepare_partwise_geometry(M, S, config, vis_master=None, vis_slave=None):
+    """Compute rotations and safety decisions without learned weights or GT."""
     z_m_arr = np.array([root_depth(m) for m in M], dtype=float)
     z_s_arr = np.array([root_depth(s) for s in S], dtype=float)
     z_depth = _depth_logits(M, S, config["depth_logit"])
-    w = _sigmoid(z_depth)
     hw = int(config.get("rotation_half_window", 4))
     mp_cfg = dict(config.get("multi_person", {}) or {})
     mp_enabled = bool(mp_cfg.get("enabled", False))
 
+    frame_valid = np.ones(len(M), dtype=float)
+    frame_gate_keep = [False] * len(M)
     swap_gated = 0
     depth_outlier_frames = 0
-    occ_master_bones = 0
-    occ_slave_bones = 0
     disagreements = []
 
-    wm_cfg = config.get("weight_model")
-    use_wm = isinstance(wm_cfg, dict) and bool(wm_cfg.get("enabled", True))
-    w_mat = None
-    if use_wm:
-        feats, b_children = extract_pair_features(M, S, vis_master, vis_slave, conf_master, conf_slave)
-        w_mat = eval_weight_model(feats, wm_cfg)
     # ponytail: always guard against occlusion-induced bbox-collapse depth explosion (not gated on mp_enabled)
     depth_outlier_ratio = float(mp_cfg.get("depth_outlier_ratio", 1.5))
     depth_outlier_min_m = float(mp_cfg.get("depth_outlier_min_m", 10.0))
@@ -441,14 +451,9 @@ def fuse_partwise(master_frames, slave_frames, config, vis_master=None, vis_slav
         if s_exp[t]:
             z_depth[t] = max(z_depth[t], 0.0) + depth_outlier_bias
             depth_outlier_frames += 1
-            if use_wm:
-                w_mat[t, :] = _sigmoid(z_depth[t])
         elif m_exp[t]:
             z_depth[t] = min(z_depth[t], 0.0) - depth_outlier_bias
             depth_outlier_frames += 1
-            if use_wm:
-                w_mat[t, :] = _sigmoid(z_depth[t])
-    w = np.mean(w_mat, axis=1) if use_wm else _sigmoid(z_depth)
     if mp_enabled:
         use_vis_rot = bool(mp_cfg.get("visibility_weighted_rotation", True))
         dirs_init = slave_directions(
@@ -458,8 +463,6 @@ def fuse_partwise(master_frames, slave_frames, config, vis_master=None, vis_slav
         )
         anti_swap = bool(mp_cfg.get("anti_swap_gate", True))
         max_ang = float(mp_cfg.get("max_median_bone_angle_deg", 50.0))
-        frame_valid = np.ones(len(M), dtype=float)
-        frame_gate_keep = [False] * len(M)
         for t in range(len(M)):
             vm = vis_master[t] if vis_master is not None else {}
             vs = vis_slave[t] if vis_slave is not None else {}
@@ -482,6 +485,101 @@ def fuse_partwise(master_frames, slave_frames, config, vis_master=None, vis_slav
             frame_weights=frame_valid if anti_swap else None,
         ) if anti_swap and np.any(frame_valid == 0.0) else dirs_init
 
+    else:
+        dirs = slave_directions(M, S, hw)
+    return dict(directions=dirs, z_depth=z_depth, depth_override=m_exp | s_exp,
+                frame_gate_keep=frame_gate_keep, frame_valid=frame_valid,
+                disagreements=disagreements, swap_gated=swap_gated,
+                depth_outlier_frames=depth_outlier_frames)
+
+
+def visibility_logit_bounds(M, S, config, vis_master=None, vis_slave=None):
+    """Input-only bounds shared by learned inference and differentiable training."""
+    bones = _ordered_bones(M[0])
+    shape = (len(M), len(bones))
+    lower, upper, bias = np.full(shape, -np.inf), np.full(shape, np.inf), np.zeros(shape)
+    mp = config.get("multi_person") or {}
+    if not mp.get("enabled", False) or not mp.get("learned_visibility_rules", True):
+        return lower, upper, bias
+    for t in range(len(M)):
+        vm = (vis_master[t] if vis_master is not None else None) or {}
+        vs = (vis_slave[t] if vis_slave is not None else None) or {}
+        for bi, (child, _) in enumerate(bones):
+            mv, sv = bool(vm.get(child, True)), bool(vs.get(child, True))
+            if not mv and sv:
+                upper[t, bi], bias[t, bi] = 0.0, -float(mp.get("master_occluded_logit_bias", 2.0))
+            elif mv and not sv:
+                lower[t, bi], bias[t, bi] = 0.0, float(mp.get("slave_occluded_logit_bias", 2.5))
+            elif not mv and not sv:
+                bias[t, bi] = float(mp.get("both_occluded_logit_bias", 0.5))
+    return lower, upper, bias
+
+
+def fuse_partwise(master_frames, slave_frames, config, vis_master=None, vis_slave=None,
+                  conf_master=None, conf_slave=None, _prepared=None, frame_ids=None):
+    """Return (camera1 frames as lists, diagnostics). Inputs: per-frame {joint: xyz}."""
+    if len(master_frames) != len(slave_frames) or not master_frames:
+        raise ValueError("partwise fusion needs equally long, non-empty Master/Slave sequences")
+    if frame_ids is not None:
+        ids = np.asarray(frame_ids, dtype=float)
+        if (ids.shape != (len(master_frames),) or not np.isfinite(ids).all()
+                or np.any(ids != np.floor(ids)) or np.any(np.diff(ids) <= 0)):
+            raise ValueError("frame_ids must be increasing integer video frames, one per pose")
+        runs = np.split(np.arange(len(ids)), np.flatnonzero(np.diff(ids) != 1) + 1)
+        if len(runs) > 1:
+            frames, diagnostics = [], []
+            for run in runs:
+                start, end = int(run[0]), int(run[-1]) + 1
+                signals = [None if v is None else v[start:end]
+                           for v in (vis_master, vis_slave, conf_master, conf_slave)]
+                # Recompute features/geometry per segment, including jitter and stability.
+                fused, diag = fuse_partwise(master_frames[start:end], slave_frames[start:end], config, *signals)
+                frames.extend(fused)
+                diagnostics.append(diag)
+            diag = dict(diagnostics[0], frames=len(frames), segments=len(runs), segment_diagnostics=diagnostics)
+            for key in ("swap_gated_frames", "depth_outlier_frames", "occluded_master_bones", "occluded_slave_bones"):
+                diag[key] = sum(d[key] for d in diagnostics)
+            diag["master_weight_mean"] = float(sum(d["master_weight_mean"] * d["frames"] for d in diagnostics) / len(frames))
+            diag["master_weight_min"] = min(d["master_weight_min"] for d in diagnostics)
+            diag["master_weight_max"] = max(d["master_weight_max"] for d in diagnostics)
+            valid = [d for d in diagnostics if d["median_bone_angle_deg_mean"] is not None]
+            diag["median_bone_angle_deg_mean"] = (float(sum(d["median_bone_angle_deg_mean"] * d["frames"]
+                                                                    for d in valid) / sum(d["frames"] for d in valid))
+                                                   if valid else None)
+            statuses = [d["sequence_stability"]["status"] for d in diagnostics]
+            status = "applied" if "applied" in statuses else ("unchanged" if all(s == "unchanged" for s in statuses) else "disabled")
+            diag["sequence_stability"] = {"status": status, "segments": [d["sequence_stability"] for d in diagnostics]}
+            return frames, diag
+    M = [_as_pose(f) for f in master_frames]
+    S = [_as_pose(f) for f in slave_frames]
+    missing = [j for j in REQUIRED if j not in M[0] or j not in S[0]]
+    if missing:
+        raise ValueError(f"partwise fusion requires joints {missing}")
+    geometry = (_prepared[0] if _prepared is not None else
+                prepare_partwise_geometry(M, S, config, vis_master, vis_slave))
+    dirs, z_depth = geometry["directions"], geometry["z_depth"]
+    mp_cfg = dict(config.get("multi_person", {}) or {})
+    mp_enabled = bool(mp_cfg.get("enabled", False))
+    frame_gate_keep, frame_valid = geometry["frame_gate_keep"], geometry["frame_valid"]
+    disagreements = geometry["disagreements"]
+    swap_gated, depth_outlier_frames = geometry["swap_gated"], geometry["depth_outlier_frames"]
+    occ_master_bones = occ_slave_bones = 0
+    anti_swap = bool(mp_cfg.get("anti_swap_gate", True))
+    wm_cfg = config.get("weight_model")
+    use_wm = isinstance(wm_cfg, dict) and bool(wm_cfg.get("enabled", True))
+    w_mat = None
+    if use_wm:
+        feats, b_children = (_prepared[1] if _prepared is not None else
+                             extract_pair_features(M, S, vis_master, vis_slave, conf_master, conf_slave))
+        w_mat = eval_weight_model(feats, wm_cfg)
+        override = geometry["depth_override"]
+        w_mat[override, :] = _sigmoid(z_depth[override, None])
+    w = np.mean(w_mat, axis=1) if use_wm else _sigmoid(z_depth)
+    if use_wm and mp_enabled:
+        lo, hi, bias = visibility_logit_bounds(M, S, config, vis_master, vis_slave)
+        logits = np.log(np.clip(w_mat, 1e-9, 1 - 1e-9) / np.clip(1 - w_mat, 1e-9, 1))
+        final_weights = _sigmoid(np.clip(logits, lo, hi) + bias)
+    if mp_enabled:
         m_occ_bias = float(mp_cfg.get("master_occluded_logit_bias", 2.0))
         s_occ_bias = float(mp_cfg.get("slave_occluded_logit_bias", 2.5))
         both_occ_bias = float(mp_cfg.get("both_occluded_logit_bias", 0.5))
@@ -499,9 +597,12 @@ def fuse_partwise(master_frames, slave_frames, config, vis_master=None, vis_slav
             vm, vs = vm or {}, vs or {}
             bw = {}
             for bi, (child, _) in enumerate(bones):
-                base_w = float(w_mat[t, bi]) if use_wm else float(wt)
-                z_bone = float(np.log(np.clip(base_w, 1e-9, 1 - 1e-9) /
-                                      np.clip(1 - base_w, 1e-9, 1))) if use_wm else float(zt)
+                if use_wm:
+                    bw[child] = float(final_weights[t, bi])
+                    occ_master_bones += int(not vm.get(child, True) and bool(vs.get(child, True)))
+                    occ_slave_bones += int(bool(vm.get(child, True)) and not vs.get(child, True))
+                    continue
+                base_w, z_bone = float(wt), float(zt)
                 m_vis = bool(vm.get(child, True))
                 s_vis = bool(vs.get(child, True))
                 if not m_vis and s_vis:
@@ -518,12 +619,10 @@ def fuse_partwise(master_frames, slave_frames, config, vis_master=None, vis_slav
                     bw[child] = base_w
             fused.append(blend_frame(m, d, wt, bone_weights=bw))
     elif use_wm:
-        dirs = slave_directions(M, S, hw)
         w = np.mean(w_mat, axis=1)
         fused = [blend_frame(m, d, w[t], bone_weights=dict(zip(b_children, w_mat[t])))
                  for t, (m, d) in enumerate(zip(M, dirs))]
     else:
-        dirs = slave_directions(M, S, hw)
         fused = [blend_frame(m, d, wt) for m, d, wt in zip(M, dirs, w)]
 
     diag = {
