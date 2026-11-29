@@ -428,10 +428,10 @@ def _load_npy_gt_cached(search_dir_abs: str, person_key: str, sig: tuple):
             matched_person = next(iter(d.keys())) if d else None
         if matched_person and matched_person in d:
             pdata = d[matched_person]
+            joints = None
             if isinstance(pdata, dict) and "joints" in pdata:
                 raw_j = pdata["joints"]
                 joints = {k: np.array(raw_j[i], dtype=float) for k, i in HUGGING_SMPL_INDICES.items() if i < len(raw_j)}
-                gt_map[fid] = {"joints": joints, "frame_id": fid}
             elif isinstance(pdata, np.ndarray) and pdata.ndim == 2:
                 coco_map = {
                     "nose": 0, "left_eye": 1, "right_eye": 2, "left_ear": 3, "right_ear": 4,
@@ -443,7 +443,12 @@ def _load_npy_gt_cached(search_dir_abs: str, person_key: str, sig: tuple):
                     "left_ankle": 15, "right_ankle": 16,
                 }
                 joints = {k: np.array(pdata[i, :3], dtype=float) for k, i in coco_map.items() if i < len(pdata)}
-                gt_map[fid] = {"joints": joints, "frame_id": fid}
+            if joints is not None:
+                # A NaN joint is a missing joint (e.g. AthletePose3D has no eyes/ears): drop it so
+                # the metrics score only the joints present; a frame left with none is no GT frame.
+                joints = {k: v for k, v in joints.items() if np.isfinite(v).all()}
+                if joints:
+                    gt_map[fid] = {"joints": joints, "frame_id": fid}
     return gt_map
 
 
