@@ -1,0 +1,214 @@
+"""Convex-L2 banded two-view fusion (fusion.method=convex_l2, calibration-free, GT-free).
+
+Jointly aligns Slave to Master with weighted whole-body Kabsch rotations and solves
+the exact O(T) convex trajectory objective with second-order acceleration smoothing
+(scipy.linalg.solveh_banded), then rebuilds via forward kinematics with Master bone
+lengths so MBLE matches the Master baseline.
+
+Objective per contiguous segment (pelvis-centered coordinates):
+    min_{R_t in SO(3), X}
+        sum_{t,j} [ aM_{t,j} ||X_{t,j} - M_{t,j}||^2
+                  + aS_{t,j} ||X_{t,j} - R_t S_{t,j}||^2 ]
+        + lambda_accel * ||D_2 X||_F^2
+        + lambda_rot * sum_t ||R_t - R_{t-1}||_F^2
+
+Reliability priors aM, aS require no training and no GT: only depth-explosion frames
+(bbox collapse z >= 10m) and mesh-occluded joints are down-weighted.
+"""
+import numpy as np
+from scipy.linalg import solveh_banded
+
+from fusion_pipeline.aotr import _ordered_bones
+from fusion_pipeline.naive import kabsch_rotation
+from fusion_pipeline.partwise import _depth_outlier_flags, _orthonormalize
+
+REQUIRED = ("pelvis", "left_hip", "right_hip")
+
+
+def _d2t_d2_banded(n_frames):
+    """Upper-banded (3, T) storage of D2^T @ D2 for solveh_banded(lower=False)."""
+    ab = np.zeros((3, n_frames), dtype=float)
+    for t in range(max(0, n_frames - 2)):
+        ab[2, t] += 1.0
+        ab[2, t + 1] += 4.0
+        ab[2, t + 2] += 1.0
+        ab[1, t + 1] -= 2.0
+        ab[1, t + 2] -= 2.0
+        ab[0, t + 2] += 1.0
+    return ab
+
+
+def _project_fk(X, M, names, bones_idx):
+    """Rebuild skeleton along X's bone unit directions with Master's exact bone lengths."""
+    out = X.copy()
+    pel_i = names.index("pelvis")
+    out[:, pel_i] = M[:, pel_i]
+    for ci, pi in bones_idx:
+        mv = M[:, ci] - M[:, pi]
+        ml = np.linalg.norm(mv, axis=-1, keepdims=True)
+        xv = X[:, ci] - X[:, pi]
+        xl = np.linalg.norm(xv, axis=-1, keepdims=True)
+        u = np.where(xl > 1e-9, xv / np.maximum(xl, 1e-9), mv / np.maximum(ml, 1e-9))
+        out[:, ci] = out[:, pi] + np.where(ml > 1e-9, u * ml, mv)
+    return out
+
+
+def _validate_config(config):
+    cfg = dict(config or {})
+    lambda_accel = float(cfg.get("lambda_accel", 1.0))
+    lambda_rot = float(cfg.get("lambda_rot", 0.0))
+    depth_w = float(cfg.get("depth_outlier_weight", 0.05))
+    occ_w = float(cfg.get("occluded_joint_weight", 0.15))
+    depth_ratio = float(cfg.get("depth_outlier_ratio", 1.5))
+    depth_min_m = float(cfg.get("depth_outlier_min_m", 10.0))
+    iters = cfg.get("iterations", 4)
+    if not np.isfinite(lambda_accel) or lambda_accel < 0.0:
+        raise ValueError(f"convex_l2.lambda_accel must be finite and >= 0, got {lambda_accel}")
+    if not np.isfinite(lambda_rot) or lambda_rot < 0.0:
+        raise ValueError(f"convex_l2.lambda_rot must be finite and >= 0, got {lambda_rot}")
+    if not (np.isfinite(depth_w) and 0.0 < depth_w <= 1.0):
+        raise ValueError(f"convex_l2.depth_outlier_weight must be in (0, 1], got {depth_w}")
+    if not (np.isfinite(occ_w) and 0.0 < occ_w <= 1.0):
+        raise ValueError(f"convex_l2.occluded_joint_weight must be in (0, 1], got {occ_w}")
+    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
+        raise ValueError(f"convex_l2.iterations must be a positive integer, got {iters}")
+    return dict(
+        lambda_accel=lambda_accel,
+        lambda_rot=lambda_rot,
+        use_prior=bool(cfg.get("use_prior", True)),
+        depth_outlier_weight=depth_w,
+        occluded_joint_weight=occ_w,
+        depth_outlier_ratio=depth_ratio,
+        depth_outlier_min_m=depth_min_m,
+        fk_project=bool(cfg.get("fk_project", True)),
+        iterations=iters,
+    )
+
+
+def _fuse_segment(master_frames, slave_frames, opts, vis_master=None, vis_slave=None):
+    all_names = list(master_frames[0])
+    shared = [k for k in all_names if k in slave_frames[0]]
+    missing = [j for j in REQUIRED if j not in shared]
+    if missing:
+        raise ValueError(f"convex_l2 fusion requires shared joints {missing}")
+
+    T, J = len(master_frames), len(shared)
+    M = np.array([[np.asarray(f[n], dtype=float) for n in shared] for f in master_frames], dtype=float)
+    S = np.array([[np.asarray(f[n], dtype=float) for n in shared] for f in slave_frames], dtype=float)
+    pel_i, lh_i, rh_i = shared.index("pelvis"), shared.index("left_hip"), shared.index("right_hip")
+    cm = M[:, pel_i : pel_i + 1, :]
+    cs = S[:, pel_i : pel_i + 1, :]
+    Mc, Sc = M - cm, S - cs
+
+    aM = np.ones((T, J), dtype=float)
+    aS = np.ones((T, J), dtype=float)
+    depth_outliers = 0
+    occ_m_count = 0
+    occ_s_count = 0
+
+    if opts["use_prior"]:
+        zm = 0.5 * (M[:, lh_i, 2] + M[:, rh_i, 2])
+        zs = 0.5 * (S[:, lh_i, 2] + S[:, rh_i, 2])
+        m_exp, s_exp = _depth_outlier_flags(zm, zs, opts["depth_outlier_ratio"], opts["depth_outlier_min_m"])
+        aM[m_exp] *= opts["depth_outlier_weight"]
+        aS[s_exp] *= opts["depth_outlier_weight"]
+        depth_outliers = int(np.sum(m_exp | s_exp))
+        if vis_master is not None:
+            for t, vm in enumerate(vis_master):
+                if vm:
+                    for j, n in enumerate(shared):
+                        if not vm.get(n, True):
+                            aM[t, j] *= opts["occluded_joint_weight"]
+                            occ_m_count += 1
+        if vis_slave is not None:
+            for t, vs in enumerate(vis_slave):
+                if vs:
+                    for j, n in enumerate(shared):
+                        if not vs.get(n, True):
+                            aS[t, j] *= opts["occluded_joint_weight"]
+                            occ_s_count += 1
+
+    R = np.array([kabsch_rotation(Sc[t], Mc[t]) for t in range(T)], dtype=float)
+    Srot = np.einsum("tij,tkj->tki", R, Sc)
+    X = (aM[..., None] * Mc + aS[..., None] * Srot) / np.maximum(aM + aS, 1e-9)[..., None]
+
+    la, lr = opts["lambda_accel"], opts["lambda_rot"]
+    ab_base = _d2t_d2_banded(T) * la
+
+    for _ in range(opts["iterations"]):
+        for t in range(T):
+            H = (aS[t, :, None] * X[t]).T @ Sc[t]
+            if lr > 0.0 and T > 1:
+                if t > 0:
+                    H = H + lr * R[t - 1]
+                if t < T - 1:
+                    H = H + lr * R[t + 1]
+            R[t] = _orthonormalize(H)
+        Srot = np.einsum("tij,tkj->tki", R, Sc)
+        rhs = aM[..., None] * Mc + aS[..., None] * Srot
+        diag_w = np.maximum(aM + aS, 1e-6)
+        if la > 0.0 and T >= 3:
+            for j in range(J):
+                ab = ab_base.copy()
+                ab[2, :] += diag_w[:, j]
+                X[:, j, :] = solveh_banded(ab, rhs[:, j, :], lower=False, overwrite_ab=True, overwrite_b=True)
+        else:
+            X = rhs / diag_w[..., None]
+
+    X_world = X + cm
+    if opts["fk_project"]:
+        shared_set = set(shared)
+        bones_idx = [(shared.index(c), shared.index(p))
+                     for c, p in _ordered_bones(master_frames[0])
+                     if c in shared_set and p in shared_set]
+        X_world = _project_fk(X_world, M, shared, bones_idx)
+
+    out = []
+    for t, m_frame in enumerate(master_frames):
+        pose = {k: np.asarray(m_frame[k], dtype=float).tolist() for k in all_names}
+        for j, n in enumerate(shared):
+            pose[n] = X_world[t, j].tolist()
+        out.append(pose)
+
+    diag = {
+        "mode": "convex_l2",
+        "frames": T,
+        "segments": 1,
+        "lambda_accel": la,
+        "lambda_rot": lr,
+        "use_prior": opts["use_prior"],
+        "fk_project": opts["fk_project"],
+        "iterations": opts["iterations"],
+        "depth_outlier_frames": depth_outliers,
+        "occluded_master_joints": occ_m_count,
+        "occluded_slave_joints": occ_s_count,
+        "sequence_stability": {"status": "disabled"},
+    }
+    return out, diag
+
+
+def fuse_convex_l2(master_frames, slave_frames, config=None, vis_master=None, vis_slave=None, frame_ids=None):
+    """Return (camera1 frames as lists, diagnostics). Inputs: per-frame {joint: xyz}."""
+    if len(master_frames) != len(slave_frames) or not master_frames:
+        raise ValueError("convex_l2 fusion needs equally long, non-empty Master/Slave sequences")
+    opts = _validate_config(config)
+    if frame_ids is not None:
+        ids = np.asarray(frame_ids, dtype=float)
+        if (ids.shape != (len(master_frames),) or not np.isfinite(ids).all()
+                or np.any(ids != np.floor(ids)) or np.any(np.diff(ids) <= 0)):
+            raise ValueError("frame_ids must be increasing integer video frames, one per pose")
+        runs = np.split(np.arange(len(ids)), np.flatnonzero(np.diff(ids) != 1) + 1)
+        if len(runs) > 1:
+            frames, diagnostics = [], []
+            for run in runs:
+                start, end = int(run[0]), int(run[-1]) + 1
+                vm = None if vis_master is None else vis_master[start:end]
+                vs = None if vis_slave is None else vis_slave[start:end]
+                fused, diag = _fuse_segment(master_frames[start:end], slave_frames[start:end], opts, vm, vs)
+                frames.extend(fused)
+                diagnostics.append(diag)
+            merged = dict(diagnostics[0], frames=len(frames), segments=len(runs))
+            for key in ("depth_outlier_frames", "occluded_master_joints", "occluded_slave_joints"):
+                merged[key] = sum(d[key] for d in diagnostics)
+            return frames, merged
+    return _fuse_segment(master_frames, slave_frames, opts, vis_master, vis_slave)

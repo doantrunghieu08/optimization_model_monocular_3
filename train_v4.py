@@ -25,7 +25,8 @@ from fusion_pipeline.detector import (
 )
 from fusion_pipeline.partwise import (
     FEATURE_NAMES, blend_frame, eval_weight_model, extract_pair_features,
-    fuse_partwise, slave_directions,
+    fuse_partwise, slave_directions, prepare_partwise_geometry, visibility_logit_bounds, _as_pose,
+    temporal_weight_features,
 )
 from keypoints_map import load_keypoints3d_map
 
@@ -693,9 +694,14 @@ def prepare(rows, drive, cache, config, alignment_path=None, skip_unaligned_acti
     return pairs, reports
 
 
-def export_model(weights, std, active_features=None):
-    model = dict(type="linear", feature_names=list(FEATURE_NAMES), mean=[0.0] * len(std),
-                 std=np.asarray(std).tolist(), weights=np.asarray(weights).tolist())
+def export_model(weights, std, active_features=None, temporal_half_window=0):
+    model = dict(type="sym_mlp" if isinstance(weights, dict) else "linear",
+                 feature_names=list(FEATURE_NAMES), mean=[0.0] * len(std), std=np.asarray(std).tolist())
+    if isinstance(weights, dict):
+        model.update({k: v.detach().cpu().numpy().tolist() for k, v in weights.items()})
+        model["temporal_half_window"] = temporal_half_window
+    else:
+        model["weights"] = np.asarray(weights).tolist()
     if active_features is not None:
         model["active_features"] = np.asarray(active_features, dtype=bool).tolist()
     return model
@@ -703,13 +709,21 @@ def export_model(weights, std, active_features=None):
 
 def training_options(config):
     opts = dict(mpjpe_weight=0.25, prior_l2=0.001, patience=10, min_delta_mm=0.01,
-                naive_regret_weight=1.0, naive_margin_mm=0.0)
+                naive_regret_weight=1.0, naive_margin_mm=0.0, disabled_features=[],
+                model_type="linear", hidden_dim=16, temporal_half_window=2)
     opts.update(config.get("training", {}))
     for key in ("mpjpe_weight", "prior_l2", "min_delta_mm", "naive_regret_weight", "naive_margin_mm"):
         if not np.isfinite(opts[key]) or opts[key] < 0:
             raise ValueError(f"training.{key} must be finite and non-negative")
     if isinstance(opts["patience"], bool) or not isinstance(opts["patience"], int) or opts["patience"] < 1:
         raise ValueError("training.patience must be a positive integer")
+    if not isinstance(opts["disabled_features"], list) or any(n not in FEATURE_NAMES for n in opts["disabled_features"]):
+        raise ValueError("training.disabled_features must be a list of known feature names")
+    if opts["model_type"] not in {"linear", "sym_mlp"}:
+        raise ValueError("training.model_type must be linear or sym_mlp")
+    for key, minimum in (("hidden_dim", 1), ("temporal_half_window", 0)):
+        if isinstance(opts[key], bool) or not isinstance(opts[key], int) or opts[key] < minimum:
+            raise ValueError(f"training.{key} must be an integer >= {minimum}")
     return opts
 
 
@@ -727,7 +741,7 @@ def training_config(pipeline):
 
 def fit_signature(identity, config, lr):
     return hashlib.sha256((identity + json.dumps(config, sort_keys=True) + str(lr) +
-                           "pa+sequence-mpjpe-naive-regret-nonneg-v3").encode()).hexdigest()
+                           "pa+sequence-mpjpe-shared-guards-v4").encode()).hexdigest()
 
 
 def preparation_identity(rows, config, skip_unaligned_actions=False):
@@ -746,23 +760,61 @@ def preparation_identity(rows, config, skip_unaligned_actions=False):
     return digest.hexdigest()
 
 
-def torch_fuse(pair, weights, std):
+def training_geometry(pair, config):
+    master, slave = [[_as_pose(f) for f in pair[key]] for key in ("M", "S")]
+    geometry = prepare_partwise_geometry(master, slave, config,
+                                         pair.get("vis_master"), pair.get("vis_slave"))
+    geometry["visibility_bounds"] = visibility_logit_bounds(
+        pair["M"], pair["S"], config, pair.get("vis_master"), pair.get("vis_slave"))
+    return geometry
+
+
+def torch_fuse(pair, weights, std, config=None):
     names = pair["names"]
     master = torch.as_tensor(np.array([[f[n] for n in names] for f in pair["M"]]), dtype=torch.float32)
     features = torch.as_tensor(pair["features"])
-    w = torch.sigmoid((features / std) @ weights)
+    x = features / std
+    if isinstance(weights, dict):
+        hw = training_options(config or {})["temporal_half_window"]
+        x = torch.as_tensor(temporal_weight_features(x.numpy(), hw))
+        W1, b1, W2 = [weights[k] for k in ("W1", "b1", "W2")]
+        logits = 0.5 * (torch.tanh(x @ W1 + b1) @ W2 - torch.tanh(-x @ W1 + b1) @ W2)
+    else:
+        logits = x @ weights
+    geometry = None
+    if config is not None:
+        geometry = pair.get("fusion_geometry")
+        if geometry is None:
+            geometry = training_geometry(pair, config)
+        override = torch.as_tensor(geometry["depth_override"])
+        # Match eval_weight_model -> bounded logit in learned inference, including saturation.
+        base_w = torch.sigmoid(logits.double().clamp(-40, 40))
+        base_w = torch.where(override[:, None],
+                             torch.sigmoid(torch.as_tensor(geometry["z_depth"]).clamp(-40, 40))[:, None], base_w)
+        if (config.get("multi_person") or {}).get("enabled", False):
+            logits = torch.log(base_w.clamp(1e-9, 1 - 1e-9) / (1 - base_w).clamp(1e-9, 1))
+            lo, hi, bias = [torch.as_tensor(a) for a in geometry["visibility_bounds"]]
+            base_w = torch.sigmoid((torch.minimum(torch.maximum(logits, lo), hi) + bias).clamp(-40, 40))
+        w = base_w.to(master.dtype)
+    else:
+        w = torch.sigmoid(logits)
+    directions = geometry["directions"] if geometry is not None else pair["directions"]
     result = {n: master[:, i] for i, n in enumerate(names)}
     for child, parent in _ordered_bones(pair["M"][0]):
         bi = pair["children"].index(child)
-        direction = torch.tensor(np.array([d.get(child, np.zeros(3)) for d in pair["directions"]]), dtype=torch.float32)
+        direction = torch.tensor(np.array([d.get(child, np.zeros(3)) for d in directions]), dtype=torch.float32)
         m = master[:, names.index(child)] - master[:, names.index(parent)]
         length = torch.linalg.vector_norm(m, dim=1, keepdim=True)
         unit = w[:, bi, None] * m / length.clamp_min(1e-9) + (1 - w[:, bi, None]) * direction
+        has_direction = torch.tensor([child in d for d in directions])
+        unit = torch.where(has_direction[:, None], unit, m / length.clamp_min(1e-9))
         norm = torch.linalg.vector_norm(unit, dim=1, keepdim=True)
         unit = torch.where(norm < 1e-9, m / length.clamp_min(1e-9), unit / norm.clamp_min(1e-9))
         delta = torch.where(length < 1e-9, m, unit * length)
         result[child] = result[parent] + delta
     output = torch.stack([result[n] for n in names], dim=1)
+    if geometry is not None:
+        output = torch.where(torch.as_tensor(geometry["frame_gate_keep"])[:, None, None], master, output)
     root = output[:, [names.index("left_hip"), names.index("right_hip")]].mean(1, keepdim=True)
     return output - root
 
@@ -818,7 +870,8 @@ def validation(pairs, model, config, method="partwise"):
             output = naive_prediction(p, config)
         elif method == "partwise":
             fused, _ = fuse_partwise(p["M"], p["S"], cfg,
-                                     vis_master=p.get("vis_master"), vis_slave=p.get("vis_slave"))
+                                     vis_master=p.get("vis_master"), vis_slave=p.get("vis_slave"),
+                                     _prepared=p.get("inference_inputs"))
             output = np.array([[f[n] for n in names] for f in fused], dtype=np.float32)
         else:
             raise ValueError(f"Unknown validation method: {method}")
@@ -845,8 +898,9 @@ def save_best(out, config, model):
     atomic_json(out / "best_weights.json", model)
     patch = copy.deepcopy(config)
     occlusion = patch.pop("occlusion", None)
-    patch["weight_model"] = {"enabled": True, **{
-        k: model[k] for k in ("type", "feature_names", "mean", "std", "weights", "active_features")}}
+    keys = ("type", "feature_names", "mean", "std", "active_features")
+    keys += (("W1", "b1", "W2", "temporal_half_window") if model["type"] == "sym_mlp" else ("weights",))
+    patch["weight_model"] = {"enabled": True, **{k: model[k] for k in keys}}
     fusion = {"method": "partwise", "partwise": patch}
     if occlusion is not None:
         fusion["occlusion"] = occlusion
@@ -872,18 +926,36 @@ def fit(pairs, config, out, epochs=50, lr=0.01, resume=None, identity=""):
     if not np.isfinite(flat).all():
         raise ValueError("Non-finite training features")
     active = np.ptp(flat, axis=0) > 1e-6
+    active &= np.array([n not in opts["disabled_features"] for n in FEATURE_NAMES])
     std = torch.tensor(np.where(active, np.maximum(np.sqrt(np.mean(flat ** 2, axis=0)), 1e-6), 1.0))
     # ponytail: anchor init & L2 prior at 0 (w=0.5 symmetric 50-50) so model only deviates when features help
-    prior = torch.zeros(len(FEATURE_NAMES))
-    weights = torch.nn.Parameter(prior.clone())
-    optimizer = torch.optim.Adam([weights], lr=lr)
+    if opts["model_type"] == "sym_mlp":
+        dim = len(FEATURE_NAMES) * (3 if opts["temporal_half_window"] else 1)
+        hidden = opts["hidden_dim"]
+        weights = dict(W1=torch.nn.Parameter(torch.randn(dim, hidden) / np.sqrt(dim)),
+                       b1=torch.nn.Parameter(torch.randn(hidden) * 0.1),
+                       W2=torch.nn.Parameter(torch.zeros(hidden)))
+        with torch.no_grad():
+            weights["W1"][~torch.as_tensor(np.tile(active, dim // len(active)))] = 0
+        parameters = list(weights.values())
+    else:
+        weights = torch.nn.Parameter(torch.zeros(len(FEATURE_NAMES)))
+        parameters = [weights]
+    # Random hidden features and zero readout start the MLP at the same 50-50 prior.
+    priors = [p.detach().clone() for p in parameters]
+    optimizer = torch.optim.Adam(parameters, lr=lr)
     signature = fit_signature(identity, config, lr)
     history, best, start, stale, stopping_best = [], float("inf"), 1, 0, (True, float("inf"))
     if resume:
         ckpt = torch.load(resume, map_location="cpu", weights_only=False)
         if ckpt["signature"] != signature or not np.allclose(ckpt["std"], std.numpy()):
             raise ValueError("Resume dataset/config/lr differs")
-        weights.data.copy_(ckpt["weights"])
+        with torch.no_grad():
+            if isinstance(weights, dict):
+                for k, p in weights.items():
+                    p.copy_(ckpt["weights"][k])
+            else:
+                weights.copy_(ckpt["weights"])
         optimizer.load_state_dict(ckpt["optimizer"])
         history, best, start = ckpt["history"], ckpt["best_val_mm"], ckpt["epoch"] + 1
         stale, stopping_best = ckpt["stale_epochs"], ckpt["stopping_best"]
@@ -895,6 +967,13 @@ def fit(pairs, config, out, epochs=50, lr=0.01, resume=None, identity=""):
     elif list(out.glob("epoch_*.pt")):
         raise ValueError("Output already has checkpoints; resume or choose a new folder")
     best_model = ckpt["best_model"] if resume else None
+    cached_val = []
+    for p in val:
+        master, slave = [[_as_pose(f) for f in p[key]] for key in ("M", "S")]
+        geometry = prepare_partwise_geometry(master, slave, config, p.get("vis_master"), p.get("vis_slave"))
+        features = extract_pair_features(master, slave, p.get("vis_master"), p.get("vis_slave"))
+        cached_val.append(dict(p, inference_inputs=(geometry, features)))
+    val = cached_val
     equal = validation(val, export_model(np.zeros(len(FEATURE_NAMES)), std.numpy(), active), config)
     depth = validation(val, None, config)
     naive = validation(val, None, config, method="naive")
@@ -906,6 +985,8 @@ def fit(pairs, config, out, epochs=50, lr=0.01, resume=None, identity=""):
         return history
     # Fixed train-only references are computed once; no GT-dependent inference routing.
     naive_errors = {}
+    train = [dict(p, features=np.where(active, p["features"], 0).astype(np.float32),
+                  fusion_geometry=training_geometry(p, config)) for p in train]
     for p in train:
         inds = [p["names"].index(n) for n in BODY]
         output = centered(naive_prediction(p, config), p["names"])[:, inds]
@@ -925,7 +1006,7 @@ def fit(pairs, config, out, epochs=50, lr=0.01, resume=None, identity=""):
             for p in group:
                 inds = [p["names"].index(n) for n in BODY]
                 target = torch.as_tensor(p["target"][:, inds])
-                pred = torch_fuse(p, weights, std)[:, inds]
+                pred = torch_fuse(p, weights, std, config)[:, inds]
                 pa = torch_pa_loss(pred, target, per_frame=True)
                 mpjpe = torch.linalg.vector_norm(pred - target, dim=-1).mean(-1)
                 loss, regret = naive_relative_loss(pa, mpjpe, *naive_errors[id(p)], opts)
@@ -934,17 +1015,24 @@ def fit(pairs, config, out, epochs=50, lr=0.01, resume=None, identity=""):
                 action_pa.append(float(pa.detach().mean()) * 1000)
                 action_mpjpe.append(float(mpjpe.detach().mean()) * 1000)
                 action_regret.append(float(regret.detach()) * 1000)
-            (opts["prior_l2"] * (weights - prior).square().sum()).backward()
+            (opts["prior_l2"] * sum((p - prior).square().sum()
+                                    for p, prior in zip(parameters, priors))).backward()
             optimizer.step()
             with torch.no_grad():
                 # ponytail: all 8 antisymmetric features are defined >0 = Master better; forbid inverted negative weights
-                weights.clamp_(min=0.0)
-                weights[~torch.as_tensor(active)] = 0.0
+                if isinstance(weights, dict):
+                    weights["W1"][~torch.as_tensor(np.tile(active, weights["W1"].shape[0] // len(active)))] = 0
+                else:
+                    weights.clamp_(min=0.0)
+                    weights[~torch.as_tensor(active)] = 0.0
+                if not all(torch.isfinite(p).all() for p in parameters):
+                    raise ValueError("Non-finite learned parameters")
             losses.append(float(np.mean(action_losses)))
             train_pa.append(float(np.mean(action_pa)))
             train_mpjpe.append(float(np.mean(action_mpjpe)))
             train_regret.append(float(np.mean(action_regret)))
-        model = export_model(weights.detach().numpy(), std.numpy(), active)
+        model = export_model(weights if isinstance(weights, dict) else weights.detach().numpy(),
+                             std.numpy(), active, opts["temporal_half_window"])
         metrics = validation(val, model, config)
         key = selection_key(metrics, naive, opts)
         beats_naive, score = not key[0], key[1]
@@ -981,7 +1069,9 @@ def fit(pairs, config, out, epochs=50, lr=0.01, resume=None, identity=""):
                             baseline_val_sequence_mpjpe_mm=metrics["mono_mpjpe_mm"],
                             stale_epochs=stale, best_epoch=best_model["epoch"],
                             best_val_mpjpe_mm=best_model["val_mpjpe_mm"], best_val_objective_mm=best))
-        checkpoint = dict(epoch=epoch, weights=weights.detach().clone(), std=std.numpy(),
+        saved_weights = ({k: v.detach().clone() for k, v in weights.items()} if isinstance(weights, dict)
+                         else weights.detach().clone())
+        checkpoint = dict(epoch=epoch, weights=saved_weights, std=std.numpy(),
                           optimizer=optimizer.state_dict(), signature=signature, history=history,
                           best_val_mm=best, best_model=best_model,
                           stale_epochs=stale, stopping_best=stopping_best,
@@ -1015,6 +1105,9 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--lr", type=float, default=0.01)
+    parser.add_argument("--model-type", choices=("linear", "sym_mlp"), default="linear")
+    parser.add_argument("--hidden-dim", type=int, default=16)
+    parser.add_argument("--temporal-half-window", type=int, default=2)
     parser.add_argument("--resume")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--skip-unaligned-actions", action="store_true",
@@ -1025,7 +1118,10 @@ def main():
     rows = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     validate_rows(rows)
     config = training_config(yaml.safe_load((ROOT / "configs/pipeline.yml").read_text(encoding="utf-8")))
-    # Validation uses inference guards/stability; optimization remains a differentiable surrogate.
+    config.setdefault("training", {}).update(model_type=args.model_type, hidden_dim=args.hidden_dim,
+                                             temporal_half_window=args.temporal_half_window)
+    training_options(config)
+    # Safety decisions and visibility rules match inference; stability remains a surrogate gap.
     need_drive = not all(r.get("GT_path") and r.get("PKL_path") for r in rows)
     drive = None
     if need_drive:
@@ -1055,11 +1151,11 @@ def main():
     atomic_json(out / "protocol.json", {
         "metric": "12-body-joint PA-MPJPE and baseline-sequence-aligned MPJPE (mm), not coco17",
         "selection": "Prefer checkpoints beating naive on BOTH PA and MPJPE by naive_margin_mm; then minimize PA + mpjpe_weight * MPJPE. Equal segment/action weight.",
-        "loss": "PA + mpjpe_weight * MPJPE + naive_regret_weight * mean(relu(PA_frame - naive_PA_frame + margin) + mpjpe_weight * relu(MPJPE_frame - naive_MPJPE_frame + margin)) + zero-prior L2 (non-negative weights); train references only",
+        "loss": "PA + mpjpe_weight * MPJPE + naive regret + L2 toward initialization (50-50 output); linear coefficients non-negative, sym_mlp unconstrained; train references only",
         "naive_reference": config["naive_reference"],
         "training": training_options(config),
         "target_alignment": "one mono-derived rotation per action/camera on all associated frames (12 body joints)",
-        "surrogate": "gradient step excludes non-differentiable inference guards/stability; validation includes them",
+        "surrogate": "gradient step shares inference rotations, swap/depth guards and visibility rules; excludes sequence stability and optional static orientation",
         "association": "GT-assisted proper-rotation PA timeline search and penalized track stitching; ratio 0.5/1/2, integer offset",
         "limitations": "GT-assisted time/track association; review alignment.json. No independent test score.",
         "feature_names": list(FEATURE_NAMES), "config": config,

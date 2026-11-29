@@ -4,9 +4,9 @@ from pathlib import Path
 root = Path(__file__).resolve().parent
 snapshots = {
     name: (root / name).read_text(encoding="utf-8")
-    for name in ["compat.py", "train_v4.py", "fusion_pipeline/partwise.py", "fusion_pipeline/naive.py",
-                 "fusion_pipeline/aotr_stability.py", "fusion_pipeline/detector.py",
-                 "fusion_pipeline/config.py", "tests/test_train_v4.py",
+    for name in ["compat.py", "train_v4.py", "ablate_train_v4.py", "fusion_pipeline/partwise.py", "fusion_pipeline/naive.py",
+                 "fusion_pipeline/convex_l2.py", "fusion_pipeline/aotr_stability.py", "fusion_pipeline/detector.py",
+                 "fusion_pipeline/config.py", "fusion_pipeline/executor.py", "fusion_pipeline/aotr_benchmark.py", "tests/test_train_v4.py",
                  "configs/pipeline.yml"]
 }
 cells = []
@@ -39,6 +39,7 @@ Mở notebook trong Google Colab và bấm **Run all (Chạy tất cả)** hoặ
 - Loss có phạt theo frame khi PA hoặc MPJPE thua naive. **Best Epoch** ưu tiên checkpoint thắng naive ở cả PA và MPJPE validation (12 khớp thân), rồi mới xét PA + λ·MPJPE. Nếu chưa có checkpoint đạt, vẫn lưu ứng viên tốt nhất và ghi `val_beats_naive: false`.
 - Lưu **mọi epoch** trên **Google Drive**, có giới hạn epoch và dừng sớm khi không cải thiện; xuất `best_weights.json`, `best_partwise.yml`, `pipeline_best.yml`. Thắng validation chưa thay thế benchmark độc lập; không dùng test để ép train đến khi thắng.
 - Học trọng số che khuất (`d_occ_joint`, `d_occ_torso`) từ mesh SMPL, **không cần confidence 2D**. Bật `fusion.occlusion.enabled`; kiểm tra `occluded_joint_fraction` trong alignment và `active_features` sau train.
+- Bước gradient dùng chung căn xoay và các cổng an toàn với suy luận; chưa bao gồm hậu xử lý stability/hướng camera tĩnh. Cell cuối so sánh tuyến tính, MLP từng frame và MLP thời gian trên cùng dữ liệu đã chuẩn bị.
 
 **Lưu ý phạm vi:** GT chỉ dùng khi chuẩn bị dữ liệu giám sát (ghép track/thời gian và tính hàm mục tiêu), **0% GT lúc suy luận**. Kiểm tra bảng `alignment.json` ở Bước 4a trước khi dùng bộ tham số.
 """)
@@ -88,8 +89,10 @@ for name, text in SNAPSHOTS.items():
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 import importlib
-if "train_v4" in sys.modules:
-    importlib.reload(sys.modules["train_v4"])
+importlib.invalidate_caches()
+for module in ("fusion_pipeline.aotr_benchmark", "fusion_pipeline.partwise", "train_v4"):
+    if module in sys.modules:
+        importlib.reload(sys.modules[module])
 run_live([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_train_v4.py", "-v"])
 """, form=True)
 
@@ -105,7 +108,10 @@ DRIVE_MOUNT = "/content/drive"  #@param {type:"string"}
 DRIVE_DATA_DIR = ""  #@param {type:"string"}
 SPREADSHEET_ID = "11OipPLik-aXw0GmrTfEwg6wsAQYEmvGEV8VRlyry4Rg"  #@param {type:"string"}
 TAB = "v4 22/11/26"  #@param {type:"string"}
-OUTPUT_DIR = "/content/drive/MyDrive/partwise_v4/run_005_occ"  #@param {type:"string"}
+OUTPUT_DIR = "/content/drive/MyDrive/partwise_v4/run_007_temporal_mlp"  #@param {type:"string"}
+MODEL_TYPE = "sym_mlp"  #@param ["linear", "sym_mlp"]
+HIDDEN_DIM = 16  #@param {type:"integer"}
+TEMPORAL_HALF_WINDOW = 2  #@param {type:"integer"}
 EPOCHS = 50  #@param {type:"integer"}
 LEARNING_RATE = 0.01  #@param {type:"number"}
 RESUME = True  #@param {type:"boolean"}
@@ -158,7 +164,9 @@ import pandas as pd
 
 prepare_cmd = [sys.executable, "-u", "train_v4.py", "--manifest", str(MANIFEST),
                "--drive-mount", DRIVE_MOUNT, "--data-dir", DRIVE_DATA_DIR.strip(),
-               "--cache", str(CACHE), "--output", str(OUTPUT), "--prepare-only"]
+               "--cache", str(CACHE), "--output", str(OUTPUT), "--prepare-only",
+               "--model-type", MODEL_TYPE, "--hidden-dim", str(HIDDEN_DIM),
+               "--temporal-half-window", str(TEMPORAL_HALF_WINDOW)]
 if SKIP_UNALIGNED_ACTIONS:
     prepare_cmd.append("--skip-unaligned-actions")
 run_live(prepare_cmd)
@@ -184,6 +192,8 @@ from train_v4 import fit_signature, training_config, preparation_identity
 
 # Tính đúng chữ ký cấu hình của train_v4.py để kiểm tra tương thích trước khi resume
 cfg_pw = training_config(yaml.safe_load((REPO_DIR / "configs/pipeline.yml").read_text(encoding="utf-8")))
+cfg_pw.setdefault("training", {}).update(model_type=MODEL_TYPE, hidden_dim=int(HIDDEN_DIM),
+                                        temporal_half_window=int(TEMPORAL_HALF_WINDOW))
 cur_identity = preparation_identity(
     json.loads(MANIFEST.read_text(encoding="utf-8")), cfg_pw, bool(SKIP_UNALIGNED_ACTIONS))
 cur_sig = fit_signature(cur_identity, cfg_pw, float(LEARNING_RATE))
@@ -232,7 +242,9 @@ else:
 
 train_cmd = [sys.executable, "-u", "train_v4.py", "--manifest", str(MANIFEST),
              "--drive-mount", DRIVE_MOUNT, "--data-dir", DRIVE_DATA_DIR.strip(), "--cache", str(CACHE),
-             "--output", str(ACTIVE_OUT), "--epochs", str(EPOCHS), "--lr", str(LEARNING_RATE)]
+             "--output", str(ACTIVE_OUT), "--epochs", str(EPOCHS), "--lr", str(LEARNING_RATE),
+             "--model-type", MODEL_TYPE, "--hidden-dim", str(HIDDEN_DIM),
+             "--temporal-half-window", str(TEMPORAL_HALF_WINDOW)]
 if SKIP_UNALIGNED_ACTIONS:
     train_cmd.append("--skip-unaligned-actions")
 if resume_pt is not None:
@@ -269,9 +281,13 @@ print(f"  File patch YAML     : {RUN_OUT / 'best_partwise.yml'}")
 
 param_df = pd.DataFrame({
     "feature": best["feature_names"],
-    "weight": [round(w, 6) for w in best["weights"]],
     "train_std": [round(s, 6) for s in best["std"]],
+    "active": best["active_features"],
 })
+if best["type"] == "linear":
+    param_df["weight"] = best["weights"]
+else:
+    print(f"Symmetric MLP | hidden={len(best['W2'])} | temporal half-window={best['temporal_half_window']}")
 display(param_df)
 
 epochs_x = [h["epoch"] for h in history]
@@ -323,6 +339,27 @@ print("\\nĐoạn cấu hình weight_model tốt nhất:")
 print(yaml.safe_dump({"weight_model": patch["fusion"]["partwise"]["weight_model"]}, sort_keys=False))
 """)
 
+code("""#@title 7. So sánh tuyến tính / MLP / MLP thời gian (tùy chọn, tốn thời gian train)
+import pandas as pd
+RUN_ABLATIONS = False  #@param {type:"boolean"}
+SOURCE_RUN_DIR = "/content/drive/MyDrive/partwise_v4/run_007_temporal_mlp"  #@param {type:"string"}
+ABLATION_EPOCHS = 20  #@param {type:"integer"}
+if RUN_ABLATIONS:
+    source = Path(SOURCE_RUN_DIR)
+    prepared = list(source.glob("prepared_*.joblib"))
+    if len(prepared) != 1:
+        raise ValueError("Cần đúng một file prepared trong SOURCE_RUN_DIR; chọn rõ run gốc.")
+    ablation_out = OUTPUT / "controlled_ablations"
+    run_live([sys.executable, "-u", "ablate_train_v4.py",
+              "--prepared", str(prepared[0]), "--protocol", str(source / "protocol.json"),
+              "--output", str(ablation_out), "--epochs", str(ABLATION_EPOCHS),
+              "--lr", str(LEARNING_RATE), "--audit-weights", str(source / "best_weights.json"),
+              "--variants", "matched_rules", "sym_mlp", "temporal_mlp"])
+    display(pd.DataFrame(json.loads((ablation_out / "summary.json").read_text())))
+    print("Forward audit:", (ablation_out / "forward_audit.json").read_text())
+    print("Đây là validation đã dùng để phát triển, không phải test độc lập.")
+""", form=True)
+
 nb = {
     "cells": cells,
     "metadata": {
@@ -339,3 +376,55 @@ for cell in cells:
     if cell["cell_type"] == "code":
         compile("".join(cell["source"]), str(path), "exec")
 print("Created notebook; all code cells compile:", path)
+
+# Keep the benchmark runtime compatible with configs that disable learned visibility rules.
+benchmark_path = root / "colab_drive_benchmark.ipynb"
+benchmark = json.loads(benchmark_path.read_text(encoding="utf-8"))
+old_run = "/content/drive/MyDrive/partwise_v4/run_005_occ/pipeline_best.yml"
+previous_run = "/content/drive/MyDrive/partwise_v4/run_006_shared_guards/pipeline_best.yml"
+new_run = "/content/drive/MyDrive/partwise_v4/run_007_temporal_mlp/pipeline_best.yml"
+for cell in benchmark["cells"]:
+    source = "".join(cell.get("source", []))
+    source = source.replace(old_run, new_run).replace(previous_run, new_run)
+    source = source.replace(
+        '        if not isinstance(wm, dict) or not wm.get("weights") or not wm.get("active_features"):',
+        '        fields = ("W1", "b1", "W2") if isinstance(wm, dict) and wm.get("type") == "sym_mlp" else ("weights",)\n'
+        '        if not isinstance(wm, dict) or not wm.get("active_features") or not all(wm.get(k) for k in fields):')
+    source = source.replace(
+        '    assert wm["enabled"] and wm["weights"] == PIPELINE_BEST_CONFIG["fusion"]["partwise"]["weight_model"]["weights"]',
+        '    expected_model = PIPELINE_BEST_CONFIG["fusion"]["partwise"]["weight_model"]\n'
+        '    assert wm["enabled"] and all(wm.get(k) == v for k, v in expected_model.items() if k != "enabled")')
+    source = source.replace(
+        '\n    print("Trained feature weights:", dict(zip(wm["feature_names"], wm["weights"])))',
+        '\n    if wm.get("type", "linear") == "linear":\n'
+        '        print("Trained feature weights:", dict(zip(wm["feature_names"], wm["weights"])))\n'
+        '    else:\n'
+        '        print("Trained MLP:", wm["type"], "hidden:", len(wm["W2"]), "temporal:", wm.get("temporal_half_window", 0))')
+    source = source.replace(
+        'FUSION_METHOD = "partwise"  #@param ["partwise", "aotr", "naive", "adaptive_naive"]',
+        'FUSION_METHOD = "partwise"  #@param ["partwise", "convex_l2", "aotr", "naive", "adaptive_naive"]')
+    if cell["cell_type"] == "code" and "smpl_path = REPO_DIR" in source:
+        start_marker = "# BEGIN shared partwise runtime snapshot\n"
+        end_marker = "# END shared partwise runtime snapshot\n"
+        if start_marker in source:
+            start = source.index(start_marker)
+            end = source.index(end_marker, start) + len(end_marker)
+            source = source[:start] + source[end:].lstrip("\n")
+        snapshot = (start_marker + "PARTWISE_RUNTIME_SOURCE = " + repr(snapshots["fusion_pipeline/partwise.py"]) + "\n"
+                    + '(REPO_DIR / "fusion_pipeline/partwise.py").write_text(PARTWISE_RUNTIME_SOURCE, encoding="utf-8")\n'
+                    + "CONVEX_L2_RUNTIME_SOURCE = " + repr(snapshots["fusion_pipeline/convex_l2.py"]) + "\n"
+                    + '(REPO_DIR / "fusion_pipeline/convex_l2.py").write_text(CONVEX_L2_RUNTIME_SOURCE, encoding="utf-8")\n'
+                    + "EXECUTOR_RUNTIME_SOURCE = " + repr(snapshots["fusion_pipeline/executor.py"]) + "\n"
+                    + '(REPO_DIR / "fusion_pipeline/executor.py").write_text(EXECUTOR_RUNTIME_SOURCE, encoding="utf-8")\n'
+                    + "BENCHMARK_RUNTIME_SOURCE = " + repr(snapshots["fusion_pipeline/aotr_benchmark.py"]) + "\n"
+                    + '(REPO_DIR / "fusion_pipeline/aotr_benchmark.py").write_text(BENCHMARK_RUNTIME_SOURCE, encoding="utf-8")\n'
+                    + 'import importlib\n'
+                    + 'if "fusion_pipeline.aotr_benchmark" in sys.modules:\n'
+                    + '    importlib.reload(sys.modules["fusion_pipeline.aotr_benchmark"])\n'
+                    + end_marker)
+        source = source.replace('smpl_path = REPO_DIR', snapshot + '\nsmpl_path = REPO_DIR', 1)
+    cell["source"] = source.splitlines(True)
+    if cell["cell_type"] == "code":
+        compile(source, str(benchmark_path), "exec")
+benchmark_path.write_text(json.dumps(benchmark, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+print("Updated benchmark runtime; all code cells compile:", benchmark_path)

@@ -44,9 +44,9 @@ Trainer mới căn GT về hệ Master bằng một phép xoay trên **toàn b�
 
 Trọng số cũ có hệ số hiệu dụng `d_depth = -0.47934 / 2.04826 ≈ -0.234 /m`, trong khi `depth_logit` có `b/sd ≈ +1.225 /m`. `MODEL_CHANGES.md` ghi nhận đảo dấu độ sâu làm Hugging xấu đi; đây là bằng chứng lịch sử trên miền đó, không chứng minh dấu dương đúng trên mọi cảnh.
 
-**Đã sửa:** khởi tạo hệ số độ sâu bằng `(b/sd) × std_train`; hệ số khác bằng 0. Phạt L2 kéo về vector khởi tạo và chiếu hệ số độ sâu về miền không âm sau mỗi bước optimizer. Đặc trưng hằng số trên train được đặt `std = 1`, trọng số 0 và xuất `active_features` để vẫn bị bỏ qua khi suy luận có thêm tín hiệu.
+**Hiện tại:** khởi tạo tất cả hệ số bằng 0, phạt L2 kéo về 0 và chiếu tất cả hệ số về miền không âm sau mỗi bước optimizer. Đây là trọng số 50–50 trước các cổng visibility/độ sâu/tráo người. Đặc trưng hằng số trên train được đặt `std = 1`, trọng số 0 và xuất `active_features` để vẫn bị bỏ qua khi suy luận có thêm tín hiệu.
 
-Đây là prior có chủ đích cho miền sử dụng. Khởi tạo chỉ khớp **độ dốc** của `depth_logit`: đặc trưng độ sâu bị clip ở ±3 m và mô hình không có intercept để giữ phản đối xứng. Nó không tái tạo chính xác toàn bộ hàm `depth_logit` cũ. L2 cũng không bảo đảm hiệu quả trên miền mới; vẫn phải so với baseline độ sâu.
+Ràng buộc dấu là prior có chủ đích cho các tín hiệu chất lượng 3D; dấu dương không được bảo đảm đúng trên mọi cảnh. Đặc trưng độ sâu bị clip ở ±3 m và mô hình không có intercept để giữ phản đối xứng. Khởi tạo zero không tái tạo `depth_logit` cũ. L2 cũng không bảo đảm hiệu quả trên miền mới; vẫn phải so với baseline độ sâu.
 
 ### R2. Validation nhỏ và đã dùng để chọn mô hình — cao
 
@@ -68,7 +68,7 @@ Tách sequence/GT không đồng nghĩa tách người hoặc nhóm hành độn
 
 **Đã sửa:** không còn ép `multi_person.enabled = false` trong trainer. Validation giữ cấu hình multi-person và `sequence_stability` đã chọn. Nhánh learned dùng chung cổng chống tráo người, căn xoay theo visibility, bias che khuất và bảo vệ độ sâu bất thường với nhánh độ sâu. Khi độ sâu bất thường, trọng số learned của frame đó được thay bằng trọng số độ sâu đã qua bảo vệ.
 
-**Cập nhật 27/11/2026:** bước chuẩn bị đã tính visibility từ mesh bằng cùng bộ phát hiện che khuất như suy luận, không cần confidence 2D. Visibility đi theo đúng track/frame đã được `associate` chọn, sau đó đồng bộ với cặp camera. Frame nội suy chỉ được coi là nhìn thấy nếu cả hai đầu mút đều nhìn thấy. Validation nhận cùng visibility này. Bước gradient vẫn dùng bản fusion khả vi, chưa bao gồm các cổng rời rạc và hậu xử lý; validation là điểm chấm đầy đủ để chọn epoch.
+**Cập nhật 27/11/2026:** bước chuẩn bị đã tính visibility từ mesh bằng cùng bộ phát hiện che khuất như suy luận, không cần confidence 2D. Visibility đi theo đúng track/frame đã được `associate` chọn, sau đó đồng bộ với cặp camera. Frame nội suy chỉ được coi là nhìn thấy nếu cả hai đầu mút đều nhìn thấy. Validation nhận cùng visibility này. Bước gradient hiện dùng chung `prepare_partwise_geometry` và `visibility_logit_bounds` với suy luận: cùng căn xoay, loại frame nghi tráo người, thay trọng số khi độ sâu bất thường và xử lý visibility. Các mặt nạ chỉ phụ thuộc đầu vào, không dùng GT. Gradient vẫn chưa đi qua hậu xử lý stability hoặc tùy chọn hướng camera tĩnh; validation là điểm chấm đầy đủ để chọn epoch.
 
 Mesh phải ở hệ tọa độ camera, đơn vị mét; ưu tiên `verts_cam`, dùng `verts` theo hợp đồng dữ liệu WHAM hiện tại khi thiếu `verts_cam`. Che khuất bởi người khác lấy mesh các track khác tại đúng frame video gốc. Cần kiểm tra chất lượng mesh, danh tính và vị trí tương đối giữa người trên dữ liệu thật.
 
@@ -124,7 +124,7 @@ Trong cấu hình chính, `weight_model.enabled` đã đặt **false** để ch�
 ## 6. Cách dùng bản sửa và việc còn lại
 
 - [x] Tắt trọng số learned cũ trong cấu hình chính.
-- [x] Khởi tạo độ dốc từ prior, phạt L2, ràng buộc dấu và vô hiệu hóa đặc trưng hằng số.
+- [x] Khởi tạo zero, phạt L2 về zero, ràng buộc dấu và vô hiệu hóa đặc trưng hằng số.
 - [x] Kết hợp learned với các bảo vệ multi-person đã có.
 - [x] Thêm MPJPE, dùng chung phép xoay target, chọn epoch bằng objective kết hợp và dừng sớm.
 - [x] Thêm số liệu thực dùng theo split và đồng bộ notebook từ `build_colab_v4.py`.
@@ -133,7 +133,7 @@ Trong cấu hình chính, `weight_model.enabled` đã đặt **false** để ch�
 - [ ] Train lại v4, so sánh baseline và báo kết quả riêng theo nhóm.
 - [ ] Benchmark miền đích theo mục 5; thử hướng toàn thân như một ablation riêng.
 
-Mở lại `colab_train_v4.ipynb` đã tạo từ builder; thư mục mặc định mới là `run_005_occ`. Dùng output mới vì signature và dữ liệu đặc trưng đã thay đổi; không resume checkpoint cũ thiếu occ. Notebook lưu cấu hình partwise và occlusion dùng để validation vào `pipeline_best.yml`, gồm mặt nạ `active_features` và cấu hình naive đối chứng. File ở thư mục gốc `OUTPUT_DIR` cũng được cập nhật nếu kết quả nằm trong thư mục con do đổi learning rate. Notebook benchmark đọc trực tiếp file này trên Drive qua `TRAINED_CONFIG_PATH`, mặc định `/content/drive/MyDrive/partwise_v4/run_005_occ/pipeline_best.yml`; không còn nhúng trọng số cũ.
+Mở lại `colab_train_v4.ipynb` đã tạo từ builder; thư mục mặc định mới là `run_006_shared_guards`. Dùng output mới vì signature gradient đã thay đổi; không resume checkpoint của trainer cũ. Notebook lưu cấu hình partwise và occlusion dùng để validation vào `pipeline_best.yml`, gồm mặt nạ `active_features` và cấu hình naive đối chứng. File ở thư mục gốc `OUTPUT_DIR` cũng được cập nhật nếu kết quả nằm trong thư mục con do đổi learning rate. Đặt `TRAINED_CONFIG_PATH` trong notebook benchmark theo đường dẫn notebook train in ra; không còn nhúng trọng số cũ.
 
 Không đổi split hoặc tự sửa dữ liệu trên Drive trong lần cập nhật này. Hiệu quả thực tế của mô hình mới vẫn chờ các thí nghiệm còn lại ở trên.
 
@@ -145,4 +145,88 @@ Không đổi split hoặc tự sửa dữ liệu trên Drive trong lần cập 
 - `d_occ_joint` và `d_occ_torso` nhận visibility từ mesh; `d_conf2d` vẫn bằng 0 và tự bị loại khỏi `active_features`. Đặc trưng occ chỉ hoạt động khi có biến thiên trên tập train, không ép bật nếu dữ liệu không có tín hiệu.
 - `best_weights.json` và YAML xuất ra lưu các hệ số occ đã học, chuẩn hóa và mặt nạ đặc trưng. Các quy tắc che khuất cố định hiện có vẫn được giữ khi validation/suy luận; cần benchmark đóng góp của hệ số học trên dữ liệu thật.
 
-Đã thêm kiểm thử tổng hợp cho ray-casting, che khuất bởi track khác theo frame gốc, ghép track, đồng bộ visibility, tách cache, truyền visibility vào validation và cập nhật hai hệ số occ qua gradient khi không có confidence 2D. Chưa train lại v4 đầy đủ hoặc xác nhận cải thiện metric thực tế.
+Đã thêm kiểm thử tổng hợp cho ray-casting, che khuất bởi track khác theo frame gốc, ghép track, đồng bộ visibility, tách cache, truyền visibility vào validation và cập nhật hai hệ số occ qua gradient khi không có confidence 2D. Đã chạy các lượt v4 trên tập train/validation gốc; kết quả và giới hạn được ghi ở mục 8. Chưa xác nhận trên test độc lập.
+
+## 8. Thí nghiệm kiểm chứng học occ, không có confidence 2D
+
+`ablate_train_v4.py` đọc trực tiếp `(pairs, reports)` trong file prepared và cấu hình trong `protocol.json` của run gốc. Không đổi split, GT alignment hoặc frame. Bốn cấu hình dùng cùng learning rate, khởi tạo zero, seed 42, giới hạn epoch và điều kiện dừng sớm:
+
+| Cấu hình | Quy tắc visibility cố định ở nhánh learned | Đặc trưng occ học | Hệ số MPJPE |
+|---|---|---|---|
+| `matched_rules` | Giữ, đồng bộ với gradient | Có | 0.25 |
+| `A_no_occ` | Bỏ | Không | 0.25 |
+| `B_occ` | Bỏ | Có | 0.25 |
+| `C_occ_mp1` | Bỏ | Có | 1.0 |
+
+`multi_person.learned_visibility_rules` mặc định `true`, nên suy luận với cấu hình cũ vẫn giữ quy tắc cũ. Giá trị `false` chỉ bỏ min/max logit và bias visibility ở nhánh learned; vẫn dùng visibility khi căn xoay và chống tráo người, vẫn bảo vệ độ sâu bất thường. `training.disabled_features` lưu lựa chọn ablation thành `active_features` trong model xuất ra; không được ép bật `d_conf2d` thiếu dữ liệu.
+
+So `matched_rules` với run gốc để đo ảnh hưởng đồng bộ gradient; so A với B để đo hai đặc trưng occ khi không có quy tắc cố định; so B với C để đo hệ số MPJPE. Không coi objective của B và C là cùng một thước đo để so trực tiếp. `per_action.json` lưu PA/MPJPE và gain so naive theo action; không coi frame hoặc hai chiều của một cặp camera là quan sát độc lập.
+
+`--audit-weights` giữ nguyên trọng số cũ để đo khoảng cách giữa surrogate cũ, forward mới trước hậu xử lý và suy luận đầy đủ. Đây là kiểm tra lệch forward, chưa chứng minh nguyên nhân của toàn bộ lỗi validation. `--oracle-steps` tối ưu logit riêng cho từng frame/xương trên một đoạn xác định của mỗi action **train**: chỉ là nghiệm tham chiếu khả thi, không phải cận tối ưu được chứng minh, mô hình triển khai hay điểm test. Naive và oracle trong phép kiểm tra này cùng tắt stability.
+
+Cell 7 của notebook có thể chạy cả ma trận trên prepared của `run_005_occ`, không cần tải lại mesh. Để chỉ chạy ma trận này, chạy cell 1, 2, 3 rồi cell 7 với `RUN_ABLATIONS = True`; bỏ qua các cell prepare/train 4–6. Dùng thư mục kết quả mới; không ghi đè run gốc. Checkpoint được kiểm tra lại bằng trọng số xuất ra trước khi ghi `summary.json`. Builder cũng nhúng runtime partwise hiện tại vào notebook benchmark để tùy chọn `learned_visibility_rules` được áp dụng đúng khi chạy từ bản repo trên Colab.
+
+### Số liệu kiểm chứng ngày 27/11/2026
+
+Nguồn: `run_005_occ` trên Drive; 178 cache khớp/visibility (37.376.041 byte), manifest, protocol và alignment gốc. Khôi phục theo đúng ratio/offset/track segments đã lưu, kiểm tra lại PA từng camera trong 0.002 mm. Không tìm lại timeline, đổi split hoặc loại thêm frame. Dữ liệu gồm 544 đoạn có hướng: 448 train (19 action, 105.794 frame theo cặp) và 96 validation (6 action, 13.410 frame theo cặp).
+
+| Tái lập trên toàn validation | PA-MPJPE (mm) | MPJPE sequence (mm) |
+|---|---:|---:|
+| Naive | 86.817407 | 211.130835 |
+| Trọng số best epoch 2 cũ | 85.835926 | 212.754327 |
+
+Sai khác với giá trị không làm tròn trong log Colab dưới 0.00001 mm. File `scratch/occ_learning/reproduction.json` lưu số thực tế và tham chiếu.
+
+Giữ nguyên trọng số cũ, đo khoảng cách Euclid của tọa độ khớp trên validation, không phải lỗi với GT:
+
+| So sánh forward | Khoảng cách trung bình (mm/khớp) |
+|---|---:|
+| Surrogate cũ với suy luận trước stability | 13.766150 |
+| Forward đã sửa với suy luận trước stability | 0.000252 |
+| Suy luận trước và sau stability | 9.649817 |
+
+Sai khác thành phần tọa độ lớn nhất giữa forward mới và suy luận trước stability là 0.002084 mm. Đây là bằng chứng trực tiếp rằng độ lệch forward cũ có thật và phần cổng/căn xoay đã khớp; chưa chứng minh sửa gradient sẽ cải thiện validation. Stability vẫn tạo khoảng lệch đáng kể. Chi tiết trong `scratch/occ_learning/experiments/forward_audit.json`.
+
+Chẩn đoán trọng số tự do trên một đoạn xác định của mỗi action train (19 đoạn), 100 bước tối ưu, cùng tắt stability:
+
+| Phương pháp trên cùng 19 đoạn train | PA-MPJPE (mm) | MPJPE (mm) |
+|---|---:|---:|
+| Partwise 50–50 trước các bias visibility | 62.588804 | 177.441543 |
+| Naive | 60.054843 | 172.006884 |
+| Logit riêng từng frame/xương, dùng GT train | 50.951434 | 169.357736 |
+
+Tồn tại nghiệm khả thi của phép trộn tốt hơn naive trên các đoạn train được kiểm tra. Chưa chứng minh 7 đặc trưng 3D hiện có đủ dự đoán nghiệm đó, hay nghiệm sẽ tổng quát hóa. Đây không phải kết quả validation/test hoặc điểm của một mô hình triển khai. Chi tiết trong `scratch/occ_learning/experiments/oracle_train.json`.
+
+<!-- BEGIN v4-verified-results -->
+### Kết quả train/validation hoàn tất ngày 28/11/2026
+
+Cùng prepared data, split, seed 42, learning rate 0.01 và trần 20 epoch; dừng sớm khi không cải thiện theo cấu hình gốc. Resume lượt giữ bias từ epoch 10, khôi phục cả optimizer/RNG/stale counter. Các lượt A/B/C khởi tạo zero độc lập. Cả bốn không có confidence 2D; `d_conf2d` bị vô hiệu hóa. Trong A, visibility vẫn được dùng cho căn xoay và chống tráo người; chỉ tắt hai đặc trưng occ học và các bias visibility cố định.
+
+Điểm là trung bình validation trên 6 action, 12 khớp thân, mm. Best được chọn bằng cùng quy tắc thắng cả hai chỉ số so naive trước, sau đó xét objective của lượt đó. Mỗi bộ trọng số xuất ra đã được chấm lại từ đầu, không dùng cache validation của lúc train.
+
+| Cấu hình | Best epoch / số epoch đã train | PA-MPJPE | MPJPE sequence | Thắng naive cả hai |
+|---|---:|---:|---:|---|
+| Naive | — | 86.817407 | 211.130835 | — |
+| Model cũ run_005_occ | 2 / 12 | 85.835926 | 212.754327 | — |
+| Đồng bộ gradient, giữ bias | 10 / 20 | 85.774599 | 212.720405 | Không |
+| A: bỏ bias, không học 2 đặc trưng occ | 4 / 14 | 86.961216 | 212.807496 | Không |
+| B: bỏ bias, học 2 đặc trưng occ | 2 / 12 | 86.265305 | 212.675726 | Không |
+| C: như B, hệ số MPJPE = 1.0 | 2 / 12 | 86.340761 | 212.671337 | Không |
+
+Chênh lệch dưới đây là **sau − trước**, âm nghĩa là lỗi giảm. Khoảng bootstrap là mô tả có điều kiện theo các checkpoint đã chọn: 10.000 lần lấy mẫu lại theo action, seed 42, không lấy mẫu độc lập theo frame/cặp camera và không hiệu chỉnh việc chọn mô hình.
+
+| So sánh | ΔPA (mm) | ΔMPJPE (mm) | Khoảng bootstrap 95% ΔPA | Khoảng bootstrap 95% ΔMPJPE |
+|---|---:|---:|---|---|
+| Đồng bộ gradient − model cũ | -0.061327 | -0.033923 | — | — |
+| B − A: thêm hai đặc trưng occ | -0.695911 | -0.131770 | [-1.355599, -0.194389] | [-0.311833, 0.043559] |
+| B − giữ bias: bỏ quy tắc cố định | +0.490705 | -0.044678 | [-0.048235, 1.109178] | [-0.292202, 0.310054] |
+| C − B: tăng hệ số MPJPE | +0.075456 | -0.004390 | [-0.018333, 0.219317] | [-0.092804, 0.088805] |
+
+**Không có cấu hình nào thắng naive ở cả PA và MPJPE trung bình validation.** Các YAML đã xuất là ứng viên thí nghiệm, chưa đạt điều kiện chấp nhận ban đầu. Sửa forward giải quyết độ lệch tính toán nhưng không tạo cải thiện lớn về metric; học occ có lợi cho PA trong đối chứng A/B. Các chênh lệch ở bảng trên không thay thế kiểm chứng độc lập.
+
+Phần stability vẫn nằm ngoài gradient: với trọng số cũ, nó làm tọa độ thay đổi trung bình 9.649817 mm/khớp. Kết quả hiện tại chưa xác định được toàn bộ nguyên nhân của hạn chế MPJPE; chưa có bằng chứng rằng thiếu confidence 2D là nguyên nhân duy nhất. Trọng số tự do dùng GT train chỉ cho thấy còn nghiệm khả thi tốt hơn trên các đoạn train đã kiểm tra.
+
+Theo nhãn action trong manifest, cả 6 họ hành động validation đều xuất hiện ở train dưới take khác. Không suy ra danh tính người toàn cục từ nhãn HumanNN. Các khoảng bootstrap trên 6 action chỉ mô tả độ nhạy của split đang dùng, không chứng minh tổng quát hóa sang hành động/người mới.
+
+Đã qua 35 kiểm thử trainer/ablation và 13 kiểm thử partwise. Hai notebook biên dịch được; snapshot khớp mã nguồn và builder tạo lại cùng nội dung. Chưa chạy benchmark/test độc lập coco17. Số liệu máy đọc được: `scratch/occ_learning/verification_results.json`; checkpoint, trọng số, YAML, history và từng action ở `scratch/occ_learning/experiments/<variant>/`.
+<!-- END v4-verified-results -->
