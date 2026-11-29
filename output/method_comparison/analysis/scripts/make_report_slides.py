@@ -306,7 +306,9 @@ def bullets_c1(R):
     lab = {"MG": "MG", "WG10": "WG10", "HR1": "HR@1"}
     s = ""
     if sig:
-        s += f"so với naive, {', '.join(lab[k] for k in sig)} tốt hơn có ý nghĩa"
+        names = [lab[k] for k in sig]
+        joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " và " + names[-1]
+        s += f"so với naive, {joined} tốt hơn có ý nghĩa"
     if nonsig:
         s += ("; " if s else "so với naive, ") + "; ".join(
             f"{lab[k]} chưa có ý nghĩa ({ci_text(dmn[k], 1 if k == 'HR1' else 2)})" for k in nonsig)
@@ -403,16 +405,28 @@ def bullets_jitter(R):
     ratio = lambda m: hi["bad"][m] / lo["bad"][m] if lo["bad"][m] > 0 else float("inf")
     rn, ra = ratio("naive"), ratio("adaptive_naive")
     rtxt = lambda r: "∞" if r == float("inf") else f"{r:.1f}"
-    out.append(("Slave nhiễu hơn master (r ≥ 1.2):",
-                f"tỉ lệ hỏng của naive tăng ×{rtxt(rn)} ({fmt(lo['bad']['naive'], 1)} → {fmt(hi['bad']['naive'], 1)}%), "
-                f"adaptive_naive ×{rtxt(ra)} ({fmt(lo['bad']['adaptive_naive'], 1)} → {fmt(hi['bad']['adaptive_naive'], 1)}%). "
-                f"{NAME['aotr']} giữ ở {fmt(min(a_bad), 1)}–{fmt(max(a_bad), 1)}%."))
+    def change(m):
+        a, b = lo["bad"][m], hi["bad"][m]
+        verb = "tăng" if b > a else ("giảm" if b < a else "giữ nguyên")
+        mult = f" ×{rtxt(ratio(m))}" if b > a else ""
+        return f"{NAME[m]} {verb}{mult} ({fmt(a, 1)} → {fmt(b, 1)}%)"
+    out.append((f"Từ {lo['bin']} sang {hi['bin']}:",
+                f"tỉ lệ hỏng của {change('naive')}, {change('adaptive_naive')}. "
+                f"{NAME['aotr']} nằm trong {fmt(min(a_bad), 1)}–{fmt(max(a_bad), 1)}%."))
     gaps = [b["gain"]["aotr"] - max(b["gain"]["naive"], b["gain"]["adaptive_naive"]) for b in J]
     gaps_all = [b["gain"]["aotr"] - min(b["gain"]["naive"], b["gain"]["adaptive_naive"]) for b in J]
-    out.append(("Gain giảm dần theo r",
-                f"({NAME['aotr']} {fmt_signed(lo['gain']['aotr'])} → {fmt_signed(hi['gain']['aotr'])} mm), "
-                f"nhưng {NAME['aotr']} vẫn hơn baseline {fmt(min(gaps), 1)}–{fmt(max(gaps_all), 1)} mm ở mọi nhóm."))
-    out.append(("Luật thực dụng:", f"ưu tiên slave có r < 0.8; khi buộc dùng slave nhiễu, {NAME['aotr']} an toàn hơn hẳn."))
+    ga = [b["gain"]["aotr"] for b in J]
+    trend = ("giảm dần" if all(x > y for x, y in zip(ga, ga[1:])) else
+             "tăng dần" if all(x < y for x, y in zip(ga, ga[1:])) else "không đơn điệu")
+    if min(gaps) > 0:
+        tail = f"{NAME['aotr']} vẫn hơn baseline {fmt(min(gaps), 1)}–{fmt(max(gaps_all), 1)} mm ở mọi nhóm."
+    else:
+        lose = [b["bin"] for b, g in zip(J, gaps) if g <= 0]
+        tail = f"{NAME['aotr']} không còn hơn baseline tốt nhất ở nhóm {', '.join(lose)}."
+    out.append((f"Gain của {NAME['aotr']} {trend} theo r",
+                f"({fmt_signed(lo['gain']['aotr'])} → {fmt_signed(hi['gain']['aotr'])} mm); {tail}"))
+    if hi["bad"]["naive"] > lo["bad"]["naive"] and max(a_bad) < min(hi["bad"]["naive"], hi["bad"]["adaptive_naive"]):
+        out.append(("Luật thực dụng:", f"ưu tiên slave có r < 0.8; khi buộc dùng slave nhiễu, {NAME['aotr']} an toàn hơn."))
     return out
 
 
@@ -463,12 +477,18 @@ def ranking_text(R):
     first = sum(1 for met in c3 for v in c3[met].values() if v.split(">")[0].strip() == "aotr")
     total = sum(len(c3[met]) for met in c3)
     s = f"{NAME['aotr']} đứng đầu ở {first}/{total} ô."
-    pa = c3.get("PA", {})
-    orders = {k: [x.strip() for x in v.split(">")][1:] for k, v in pa.items()}
-    distinct = set(tuple(v) for v in orders.values())
-    if len(distinct) > 1:
-        diff = [k for k, v in orders.items() if v != orders.get("MG")]
-        s += (f" Trên PA, thứ tự hai baseline ở {', '.join(diff)} khác với MG, nên không thể chỉ báo cáo MG.")
+    for met in ["PA", "MPJPE"]:
+        tab = c3.get(met, {})
+        wins = {"naive": [], "adaptive_naive": []}
+        for k, v in tab.items():
+            base = [x.strip() for x in v.split(">") if x.strip() != "aotr"]
+            if base and base[0] in wins:
+                wins[base[0]].append(k)
+        if wins["naive"] and wins["adaptive_naive"]:
+            s += (f" Trên {met}, adaptive_naive đứng trên naive ở {', '.join(wins['adaptive_naive'])}, "
+                  f"nhưng đứng dưới ở {', '.join(wins['naive'])}.")
+            if ("MG" in wins["adaptive_naive"]) != ("WG10" in wins["adaptive_naive"]):
+                s += " Vì MG và WG10 xếp khác nhau, không nên chỉ báo cáo MG."
     return s
 
 
@@ -561,6 +581,37 @@ def chart_per_seq(R):
     ax.legend(frameon=False, ncol=3, loc="lower left", bbox_to_anchor=(0, 1.0), fontsize=10)
     _style_axes(ax)
     return _png(fig)
+
+
+# --------------------------------------------------------------------------------------
+# Tiêu đề slide: chỉ khẳng định khi số liệu ủng hộ
+# --------------------------------------------------------------------------------------
+def title_c1(R):
+    pa = R["c1"]["PA"]["delta"]
+    ok = bool(pa) and all(is_sig(pa[b][k]) for b in pa for k in ["MG", "WG10"])
+    return (f"C1 · {NAME['aotr']} tốt hơn ở cả trung bình lẫn phần đuôi" if ok
+            else f"C1 · So sánh {NAME['aotr']} với hai baseline")
+
+
+def title_c2(R):
+    pa = R["c2"]["PA"]
+    best_base = max(pa[m][k]["v"] for m in ["naive", "adaptive_naive"] for k in ["jitter", "disagree", "conf2d"])
+    return (f"C2 · Chọn slave nào? {NAME['aotr']} ít phụ thuộc vào lựa chọn" if pa["aotr"]["random"] > best_base
+            else "C2 · Chọn slave nào?")
+
+
+def title_jitter(R):
+    J = R["c2"]["jitter"]
+    up = all(J[-1]["bad"][m] > J[0]["bad"][m] for m in ["naive", "adaptive_naive"])
+    return ("Luật tỉ lệ jitter: slave càng nhiễu, baseline càng dễ hỏng" if up
+            else "Luật tỉ lệ jitter: tỉ lệ hỏng theo r")
+
+
+def title_rank(R):
+    cells = [v for met in R["c3a"] for v in R["c3a"][met].values()]
+    if cells and all(v.split(">")[0].strip() == "aotr" for v in cells):
+        return f"{NAME['aotr']} vẫn là lựa chọn an toàn nhất (cho {R['npairs']} cặp)"
+    return f"Thứ hạng theo từng chỉ số (cho {R['npairs']} cặp)"
 
 
 # --------------------------------------------------------------------------------------
@@ -725,6 +776,9 @@ def build(R, out_path):
         errs = [f"{seq}: {c['note']}" for seq, c in R["coverage"].items() if c["note"]]
         if errs:
             foot.append("Cặp thiếu do lỗi camera — " + "; ".join(errs) + ".")
+        zero = [sq for sq in R["coverage"] if R["masters"].get(sq) == 0]
+        if zero:
+            foot.append(f"0 master = sequence không có đặc trưng, không dùng trong phân tích C2: {', '.join(zero)}.")
         if any(R["masters"].get(sq) is None for sq in R["coverage"]):
             foot.append("? = không tìm thấy khối C2 của sequence này trong file.")
         if foot:
@@ -732,7 +786,7 @@ def build(R, out_path):
 
     # 3. C1
     s = D.new()
-    D.title(s, f"C1 · {NAME['aotr']} tốt hơn ở cả trung bình lẫn phần đuôi")
+    D.title(s, title_c1(R))
     rows = [["Gain (mm)", "MG", "WG10", "HR@1"]]
     bold, groups = [], []
     for met in ["PA", "MPJPE"]:
@@ -781,15 +835,18 @@ def build(R, out_path):
         margin = {x: min(R["per_seq"][x]["PA"]["naive"], R["per_seq"][x]["PA"]["adaptive_naive"])
                   - R["per_seq"][x]["PA"]["aotr"] for x in seqs}
         tight = min(margin, key=margin.get)
+        mx = max(margin.values())
+        widest = ", ".join(x for x in seqs if abs(margin[x] - mx) < 0.005)
         D.text(s, 0.8, 6.0, 11.7, 1.0, [
-            (f"{NAME['aotr']} có sai số PA thấp nhất ở {best}/{len(seqs)} sequence.",
+            (f"{NAME['aotr']} có sai số PA thấp nhất ở {best}/{len(seqs)} sequence." if best else
+             f"{NAME['aotr']} không thấp nhất ở sequence nào.",
              f"Khoảng cách tới baseline tốt nhất nhỏ nhất ở {tight} ({fmt(margin[tight])} mm), "
-             f"lớn nhất ở {max(margin, key=margin.get)} ({fmt(max(margin.values()))} mm).")], 15)
+             f"lớn nhất ở {widest} ({fmt(mx)} mm).")], 15)
 
     # 6. C2
     if c2["PA"]:
         s = D.new()
-        D.title(s, f"C2 · Chọn slave nào? {NAME['aotr']} ít phụ thuộc vào lựa chọn")
+        D.title(s, title_c2(R))
         hdr = c2["header"] or {}
         rows = [[f"PA (mm), {hdr.get('masters', '?')} master", "ngẫu nhiên", "jitter slave thấp nhất",
                  "bất đồng mono", "conf 2D slave", "oracle"]]
@@ -806,7 +863,7 @@ def build(R, out_path):
     # 7. Luật jitter
     if len(c2["jitter"]) >= 3:
         s = D.new()
-        D.title(s, "Luật tỉ lệ jitter: slave càng nhiễu, baseline càng dễ hỏng")
+        D.title(s, title_jitter(R))
         D.picture(s, chart_jitter(R), 0.6, 1.4, width=7.2)
         D.text(s, 8.1, 1.5, 4.6, 5.0, bullets_jitter(R), 15)
         D.notes(s, "Gain PA theo nhóm r: " + "; ".join(
@@ -823,7 +880,7 @@ def build(R, out_path):
     # 9. Thứ hạng
     if R["c3a"]:
         s = D.new()
-        D.title(s, f"{NAME['aotr']} vẫn là lựa chọn an toàn nhất (cho {R['npairs']} cặp)")
+        D.title(s, title_rank(R))
         rows = [["Thứ hạng (C3a)", "PA-MPJPE", "MPJPE"]]
         nm = lambda t: " > ".join(NAME.get(x.strip(), x.strip()) for x in t.split(">"))
         for k in ["MG", "WG10", "HR@1", "HBR"]:
