@@ -4,7 +4,8 @@ from pathlib import Path
 root = Path(__file__).resolve().parent
 snapshots = {
     name: (root / name).read_text(encoding="utf-8")
-    for name in ["compat.py", "train_v4.py", "ablate_train_v4.py", "fusion_pipeline/partwise.py", "fusion_pipeline/naive.py",
+    for name in ["compat.py", "train_v4.py", "ablate_train_v4.py", "preprocess_pipeline/calib.py",
+                 "fusion_pipeline/partwise.py", "fusion_pipeline/naive.py",
                  "fusion_pipeline/convex_l2.py", "fusion_pipeline/aotr_stability.py", "fusion_pipeline/detector.py",
                  "fusion_pipeline/config.py", "fusion_pipeline/executor.py", "fusion_pipeline/aotr_benchmark.py", "tests/test_train_v4.py",
                  "configs/pipeline.yml"]
@@ -49,7 +50,7 @@ import json, os, subprocess, sys
 from pathlib import Path
 
 REPO_URL = "https://github.com/doantrunghieu08/optimization_model_monocular_3.git"  #@param {type:"string"}
-BRANCH = "experiment/observability-aware-trust-region"  #@param {type:"string"}
+BRANCH = "aotr/gvhmr"  #@param {type:"string"}
 REPO_DIR = Path("/content/optimization_model_monocular_3")
 
 if (REPO_DIR / ".git").exists():
@@ -401,6 +402,9 @@ for cell in benchmark["cells"]:
         '    else:\n'
         '        print("Trained MLP:", wm["type"], "hidden:", len(wm["W2"]), "temporal:", wm.get("temporal_half_window", 0))')
     source = source.replace(
+        'BRANCH = "experiment/observability-aware-trust-region"  #@param {type:"string"}',
+        'BRANCH = "aotr/gvhmr"  #@param {type:"string"}')
+    source = source.replace(
         'FUSION_METHOD = "partwise"  #@param ["partwise", "aotr", "naive", "adaptive_naive"]',
         'FUSION_METHOD = "partwise"  #@param ["partwise", "convex_l2", "aotr", "naive", "adaptive_naive"]')
     if cell["cell_type"] == "code" and "smpl_path = REPO_DIR" in source:
@@ -410,7 +414,12 @@ for cell in benchmark["cells"]:
             start = source.index(start_marker)
             end = source.index(end_marker, start) + len(end_marker)
             source = source[:start] + source[end:].lstrip("\n")
-        snapshot = (start_marker + "PARTWISE_RUNTIME_SOURCE = " + repr(snapshots["fusion_pipeline/partwise.py"]) + "\n"
+        snapshot = (start_marker
+                    + "COMPAT_RUNTIME_SOURCE = " + repr(snapshots["compat.py"]) + "\n"
+                    + '(REPO_DIR / "compat.py").write_text(COMPAT_RUNTIME_SOURCE, encoding="utf-8")\n'
+                    + "CALIB_RUNTIME_SOURCE = " + repr(snapshots["preprocess_pipeline/calib.py"]) + "\n"
+                    + '(REPO_DIR / "preprocess_pipeline/calib.py").write_text(CALIB_RUNTIME_SOURCE, encoding="utf-8")\n'
+                    + "PARTWISE_RUNTIME_SOURCE = " + repr(snapshots["fusion_pipeline/partwise.py"]) + "\n"
                     + '(REPO_DIR / "fusion_pipeline/partwise.py").write_text(PARTWISE_RUNTIME_SOURCE, encoding="utf-8")\n'
                     + "CONVEX_L2_RUNTIME_SOURCE = " + repr(snapshots["fusion_pipeline/convex_l2.py"]) + "\n"
                     + '(REPO_DIR / "fusion_pipeline/convex_l2.py").write_text(CONVEX_L2_RUNTIME_SOURCE, encoding="utf-8")\n'
@@ -419,8 +428,9 @@ for cell in benchmark["cells"]:
                     + "BENCHMARK_RUNTIME_SOURCE = " + repr(snapshots["fusion_pipeline/aotr_benchmark.py"]) + "\n"
                     + '(REPO_DIR / "fusion_pipeline/aotr_benchmark.py").write_text(BENCHMARK_RUNTIME_SOURCE, encoding="utf-8")\n'
                     + 'import importlib\n'
-                    + 'if "fusion_pipeline.aotr_benchmark" in sys.modules:\n'
-                    + '    importlib.reload(sys.modules["fusion_pipeline.aotr_benchmark"])\n'
+                    + 'for _mod in ("compat", "fusion_pipeline.aotr_benchmark"):\n'
+                    + '    if _mod in sys.modules:\n'
+                    + '        importlib.reload(sys.modules[_mod])\n'
                     + end_marker)
         source = source.replace('smpl_path = REPO_DIR', snapshot + '\nsmpl_path = REPO_DIR', 1)
     cell["source"] = source.splitlines(True)

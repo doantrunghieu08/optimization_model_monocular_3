@@ -50,11 +50,13 @@ fusion:
   convex_l2:
     lambda_accel: 1.0          # phạt gia tốc bậc 2 (D2^T D2) giải đóng O(T)
     lambda_rot: 0.0            # làm mượt xoay SO(3) giữa frame kế tiếp (0 = Kabsch độc lập từng frame)
-    use_prior: true            # hạ trọng số frame nổ depth (z >= 10m) & khớp bị che khuất từ mesh
+    use_prior: true            # hạ trọng số nổ depth (z >= 10m), che khuất mesh và confidence 2D (GVHMR/ViTPose)
     depth_outlier_weight: 0.05
     occluded_joint_weight: 0.15
     depth_outlier_ratio: 1.5
     depth_outlier_min_m: 10.0
+    conf_2d_power: 1.0         # >0: nhân trọng số khớp theo conf_2d^p khi có 2D keypoints (GVHMR)
+    min_conf_2d_weight: 0.15
     fk_project: true           # chiếu FK giữ nguyên chiều dài xương Master (MBLE = Master)
     iterations: 4
   naive:

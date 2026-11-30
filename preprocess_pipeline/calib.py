@@ -126,13 +126,16 @@ def export_camera_jsons(config: dict, offset: int) -> None:
                 print(f"[Preprocess] PKL skip for {cam_id}: {exc}")
 
         K, source = resolve_intrinsics(video_path, pkl_path, inputs.get(f"camera{idx}_image_size"))
+        if source != "calib.txt" and wham_payload is not None and wham_payload.get("intrinsics") is not None:
+            K = wham_payload["intrinsics"]
+            source = "gvhmr_K_fullimg"
         if not has_video:
             print(f"[Preprocess] {cam_id}: no video -> K from {source} (f={K[0][0]:.1f}, c=({K[0][2]:.0f},{K[1][2]:.0f}))")
         payload = {
             "camera_id": cam_id,
             "source_pkl": str(pkl_path) if pkl_path else "",
             "offset": int(offset),
-            "intrinsics_source": "calib.txt" if source == "calib.txt" else "intri_esti",
+            "intrinsics_source": "calib.txt" if source == "calib.txt" else ("gvhmr" if source == "gvhmr_K_fullimg" else "intri_esti"),
             "intrinsics_detail": source,
             "intrinsics_estimation": K,
         }

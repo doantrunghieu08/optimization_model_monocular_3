@@ -65,44 +65,75 @@ def _clean_output(output_dir: Path, pattern: str = "*.json", create_split_dirs: 
                     pass
 
 
-from compat import load_joblib_compat, resolve_person_payload, resolve_target_track_ids
+from compat import (
+    _gvhmr_to_payload,
+    is_gvhmr_payload,
+    load_joblib_compat,
+    normalize_person_name,
+    resolve_person_payload,
+    resolve_target_track_ids,
+)
 
 
 def _extract_person_payload(wham_data):
     return resolve_person_payload(wham_data)
 
 
+def _append_track_verts(by_frame, v):
+    verts = v.get("verts_cam", v.get("verts"))
+    if verts is None:
+        return
+    verts = np.asarray(verts)
+    if verts.ndim != 3 or verts.shape[0] == 0:
+        return
+    fids = v.get("frame_ids")
+    if fids is None and isinstance(v.get("tracking_results_for_reproj"), dict):
+        fids = v["tracking_results_for_reproj"].get("frame_id")
+    if fids is not None:
+        fids = np.asarray(fids).astype(int).reshape(-1)
+        if len(fids) != verts.shape[0]:
+            fids = np.arange(verts.shape[0], dtype=int)
+    else:
+        fids = np.arange(verts.shape[0], dtype=int)
+    for row, fid in enumerate(fids):
+        by_frame.setdefault(int(fid), []).append(verts[row])
+
+
 def _extract_other_persons_by_frame(wham_raw, target_person=None, pkl_path=None):
     """Map absolute video frame_id -> list of (V, 3) meshes for ALL non-target tracks.
 
-    Fixes 3 multi-person bugs: (1) indexes each other track by its OWN frame_ids instead of
-    target's row index, (2) supports N > 2 people/fragments, (3) works when only one camera
-    has extra people.
+    Supports both multi-track WHAM/GVHMR dicts and sibling per-person GVHMR .pt files.
     """
+    by_frame = {}
+    # ponytail: sibling per-person GVHMR .pt lookup (e.g. hmr4d_results_p0.pt & hmr4d_results_p1.pt)
+    if is_gvhmr_payload(wham_raw) and pkl_path is not None:
+        p = Path(pkl_path)
+        target_str = normalize_person_name(target_person) if target_person else None
+        for cand in sorted(p.parent.glob("*.pt")):
+            if cand.resolve() == p.resolve():
+                continue
+            low = cand.name.lower()
+            if low.startswith(("vitpose", "keypoints_2d", "tracking_results")):
+                continue
+            if target_str and target_str in cand.stem.lower():
+                continue
+            try:
+                other_raw = load_joblib_compat(cand)
+                if is_gvhmr_payload(other_raw):
+                    other_pl = _gvhmr_to_payload(other_raw, pkl_path=cand)
+                    _append_track_verts(by_frame, other_pl)
+            except Exception:
+                continue
+        return by_frame
+
     if not isinstance(wham_raw, dict) and "defaultdict" not in str(type(wham_raw)):
         return {}
     target_ids = resolve_target_track_ids(wham_raw, pkl_path=pkl_path, target_person=target_person)
-    by_frame = {}
     for k, v in wham_raw.items():
         if k in target_ids or str(k) in target_ids or not isinstance(v, dict):
             continue
-        verts = v.get("verts_cam", v.get("verts"))
-        if verts is None:
-            continue
-        verts = np.asarray(verts)
-        if verts.ndim != 3 or verts.shape[0] == 0:
-            continue
-        fids = v.get("frame_ids")
-        if fids is None and isinstance(v.get("tracking_results_for_reproj"), dict):
-            fids = v["tracking_results_for_reproj"].get("frame_id")
-        if fids is not None:
-            fids = np.asarray(fids).astype(int).reshape(-1)
-            if len(fids) != verts.shape[0]:
-                fids = np.arange(verts.shape[0], dtype=int)
-        else:
-            fids = np.arange(verts.shape[0], dtype=int)
-        for row, fid in enumerate(fids):
-            by_frame.setdefault(int(fid), []).append(verts[row])
+        track = _gvhmr_to_payload(v, pkl_path=pkl_path) if is_gvhmr_payload(v) else v
+        _append_track_verts(by_frame, track)
     return by_frame
 
 
@@ -161,29 +192,28 @@ def _load_2d_profile(config: dict, cam_id: str, pkl_path: Path | None = None):
         if isinstance(payload, dict) and isinstance(payload.get("keypoints"), dict):
             return payload["keypoints"]
 
-    # ponytail: fallback directly to a companion tracking-results file if preprocessing was skipped
+    # ponytail: fallback directly to GVHMR/WHAM tracking payload (vitpose*.pt or tracking_results*.pth)
     if pkl_path:
-        tracking_files = sorted(Path(pkl_path).parent.glob("tracking_results*.pth"))
-        if tracking_files:
-            pth_path = tracking_files[0]
-            try:
-                from preprocess_pipeline.extract_2d import _build_2d_camera_payload, _load_keypoints2d_map
+        try:
+            from preprocess_pipeline.extract_2d import (
+                _build_2d_camera_payload,
+                _load_keypoints2d_map,
+                _load_tracking_payload,
+            )
+            tracking = _load_tracking_payload(
+                Path(pkl_path), target_person=config.get("inputs", {}).get("target_person")
+            )
+            if tracking is not None:
                 kmap = _load_keypoints2d_map(Path(config["paths"]["keypoints2d_map"]))
-                t_raw = load_joblib_compat(pth_path)
-                t = resolve_person_payload(
-                    t_raw,
-                    pkl_path=pkl_path,
-                    target_person=config.get("inputs", {}).get("target_person"),
-                )
-                payload, _ = _build_2d_camera_payload(t, kmap)
+                payload, _ = _build_2d_camera_payload(tracking, kmap)
                 if profile_path.exists():
                     profile = read_json(profile_path)
                     profile[f"2D_camera_{cam_id}"] = payload
                     write_json(profile_path, profile)
-                print(f"[Fusion] Loaded 2D confidence directly from {pth_path.name} for {cam_id}")
+                print(f"[Fusion] Loaded 2D confidence directly for {cam_id} from {Path(pkl_path).name}")
                 return payload.get("keypoints")
-            except Exception as exc:
-                print(f"[Fusion] 2D confidence load failed from {pth_path.name}: {exc}")
+        except Exception as exc:
+            print(f"[Fusion] 2D confidence load failed for {cam_id}: {exc}")
 
     print(f"[Fusion] 2D confidence missing for {cam_id}")
     return None
@@ -1427,6 +1457,7 @@ def run_fusion(config: dict) -> None:
             fused_sequence, partwise_diag = fuse_convex_l2(
                 master_sequence, slave_sequence, method_cfg,
                 vis_master=[v or {} for v in vis_master], vis_slave=[v or {} for v in vis_slave],
+                conf_master=conf_master, conf_slave=conf_slave,
                 frame_ids=[_frame_index(p) for p in file_paths])
         else:
             from fusion_pipeline.adaptive_naive import fuse_adaptive_naive

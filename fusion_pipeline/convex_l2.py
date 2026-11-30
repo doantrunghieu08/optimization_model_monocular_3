@@ -61,6 +61,8 @@ def _validate_config(config):
     occ_w = float(cfg.get("occluded_joint_weight", 0.15))
     depth_ratio = float(cfg.get("depth_outlier_ratio", 1.5))
     depth_min_m = float(cfg.get("depth_outlier_min_m", 10.0))
+    conf_power = float(cfg.get("conf_2d_power", 1.0))
+    min_conf_w = float(cfg.get("min_conf_2d_weight", 0.15))
     iters = cfg.get("iterations", 4)
     if not np.isfinite(lambda_accel) or lambda_accel < 0.0:
         raise ValueError(f"convex_l2.lambda_accel must be finite and >= 0, got {lambda_accel}")
@@ -70,6 +72,10 @@ def _validate_config(config):
         raise ValueError(f"convex_l2.depth_outlier_weight must be in (0, 1], got {depth_w}")
     if not (np.isfinite(occ_w) and 0.0 < occ_w <= 1.0):
         raise ValueError(f"convex_l2.occluded_joint_weight must be in (0, 1], got {occ_w}")
+    if not np.isfinite(conf_power) or conf_power < 0.0:
+        raise ValueError(f"convex_l2.conf_2d_power must be finite and >= 0, got {conf_power}")
+    if not (np.isfinite(min_conf_w) and 0.0 < min_conf_w <= 1.0):
+        raise ValueError(f"convex_l2.min_conf_2d_weight must be in (0, 1], got {min_conf_w}")
     if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
         raise ValueError(f"convex_l2.iterations must be a positive integer, got {iters}")
     return dict(
@@ -80,12 +86,31 @@ def _validate_config(config):
         occluded_joint_weight=occ_w,
         depth_outlier_ratio=depth_ratio,
         depth_outlier_min_m=depth_min_m,
+        conf_2d_power=conf_power,
+        min_conf_2d_weight=min_conf_w,
         fk_project=bool(cfg.get("fk_project", True)),
         iterations=iters,
     )
 
 
-def _fuse_segment(master_frames, slave_frames, opts, vis_master=None, vis_slave=None):
+def _joint_conf_2d(conf_frame, joint_name):
+    if not isinstance(conf_frame, dict):
+        return None
+    val = conf_frame.get(joint_name)
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        c = float(val)
+    else:
+        arr = np.asarray(val, dtype=float).reshape(-1)
+        if arr.size < 3:
+            return None
+        c = float(arr[2])
+    return float(np.clip(c, 0.0, 1.0)) if np.isfinite(c) else None
+
+
+def _fuse_segment(master_frames, slave_frames, opts, vis_master=None, vis_slave=None,
+                  conf_master=None, conf_slave=None):
     all_names = list(master_frames[0])
     shared = [k for k in all_names if k in slave_frames[0]]
     missing = [j for j in REQUIRED if j not in shared]
@@ -127,6 +152,22 @@ def _fuse_segment(master_frames, slave_frames, opts, vis_master=None, vis_slave=
                         if not vs.get(n, True):
                             aS[t, j] *= opts["occluded_joint_weight"]
                             occ_s_count += 1
+        conf_2d_used = 0
+        if opts["conf_2d_power"] > 0.0:
+            p2d, w_min = opts["conf_2d_power"], opts["min_conf_2d_weight"]
+            for weights_arr, conf_seq in ((aM, conf_master), (aS, conf_slave)):
+                if conf_seq is None:
+                    continue
+                for t, cf in enumerate(conf_seq):
+                    if not cf:
+                        continue
+                    for j, n in enumerate(shared):
+                        c = _joint_conf_2d(cf, n)
+                        if c is not None:
+                            weights_arr[t, j] *= max(w_min, c ** p2d)
+                            conf_2d_used += 1
+    else:
+        conf_2d_used = 0
 
     R = np.array([kabsch_rotation(Sc[t], Mc[t]) for t in range(T)], dtype=float)
     Srot = np.einsum("tij,tkj->tki", R, Sc)
@@ -182,12 +223,14 @@ def _fuse_segment(master_frames, slave_frames, opts, vis_master=None, vis_slave=
         "depth_outlier_frames": depth_outliers,
         "occluded_master_joints": occ_m_count,
         "occluded_slave_joints": occ_s_count,
+        "conf_2d_weighted_joints": conf_2d_used,
         "sequence_stability": {"status": "disabled"},
     }
     return out, diag
 
 
-def fuse_convex_l2(master_frames, slave_frames, config=None, vis_master=None, vis_slave=None, frame_ids=None):
+def fuse_convex_l2(master_frames, slave_frames, config=None, vis_master=None, vis_slave=None,
+                   conf_master=None, conf_slave=None, frame_ids=None):
     """Return (camera1 frames as lists, diagnostics). Inputs: per-frame {joint: xyz}."""
     if len(master_frames) != len(slave_frames) or not master_frames:
         raise ValueError("convex_l2 fusion needs equally long, non-empty Master/Slave sequences")
@@ -204,11 +247,13 @@ def fuse_convex_l2(master_frames, slave_frames, config=None, vis_master=None, vi
                 start, end = int(run[0]), int(run[-1]) + 1
                 vm = None if vis_master is None else vis_master[start:end]
                 vs = None if vis_slave is None else vis_slave[start:end]
-                fused, diag = _fuse_segment(master_frames[start:end], slave_frames[start:end], opts, vm, vs)
+                cm = None if conf_master is None else conf_master[start:end]
+                cs = None if conf_slave is None else conf_slave[start:end]
+                fused, diag = _fuse_segment(master_frames[start:end], slave_frames[start:end], opts, vm, vs, cm, cs)
                 frames.extend(fused)
                 diagnostics.append(diag)
             merged = dict(diagnostics[0], frames=len(frames), segments=len(runs))
-            for key in ("depth_outlier_frames", "occluded_master_joints", "occluded_slave_joints"):
+            for key in ("depth_outlier_frames", "occluded_master_joints", "occluded_slave_joints", "conf_2d_weighted_joints"):
                 merged[key] = sum(d[key] for d in diagnostics)
             return frames, merged
-    return _fuse_segment(master_frames, slave_frames, opts, vis_master, vis_slave)
+    return _fuse_segment(master_frames, slave_frames, opts, vis_master, vis_slave, conf_master, conf_slave)
