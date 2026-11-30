@@ -76,6 +76,30 @@ def extract_poses(archive_path, poses_dir):
     return sorted(persons)
 
 
+def _download_gt_archive(gt_id, archive):
+    # ponytail: support both zip file IDs (WHAM) and raw poses3d/*.npy Drive folder IDs (GVHMR)
+    if archive.is_file() and archive.stat().st_size:
+        return
+    try:
+        download(gt_id, archive)
+        return
+    except Exception:
+        pass
+    import gdown
+    tmp_dir = archive.parent / "_gt_folder_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    gdown.download_folder(id=gt_id, output=str(tmp_dir), quiet=True, use_cookies=False)
+    npys = sorted(tmp_dir.rglob("*.npy"))
+    if not npys:
+        raise RuntimeError(f"Cannot download GT archive or folder {gt_id}")
+    tmp_zip = archive.with_suffix(".zip.part")
+    with ZipFile(tmp_zip, "w") as zf:
+        for p in npys:
+            zf.write(p, f"poses3d/{p.name}")
+    tmp_zip.replace(archive)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def prepare_segment_inputs(segment, dataset_dir, *, local_only=False):
     name = segment["name"].removesuffix(f"_{segment['target_person']}")
     archive = dataset_dir / "poses3d.zip"
@@ -89,6 +113,15 @@ def prepare_segment_inputs(segment, dataset_dir, *, local_only=False):
         downloads.append((camera["pkl"], pkl))
         if camera.get("tracking_result") and DRIVE_ID.fullmatch(str(camera["tracking_result"])):
             downloads.append((camera["tracking_result"], pkl.parent / "tracking_results.pth"))
+        kp2d = camera.get("keypoints_2d")
+        if isinstance(kp2d, dict):
+            for pid, fid in sorted(kp2d.items()):
+                if DRIVE_ID.fullmatch(str(fid)):
+                    downloads.append((str(fid), pkl.parent / f"keypoints_2d_{pid}.npz"))
+        elif isinstance(kp2d, list):
+            for idx, fid in enumerate(kp2d):
+                if DRIVE_ID.fullmatch(str(fid)):
+                    downloads.append((str(fid), pkl.parent / f"keypoints_2d_p{idx}.npz"))
         if camera.get("video"):
             downloads.append((camera["video"], video))
         cameras.append({"id": camera["id"], "pkl": str(pkl), "video": str(video) if camera.get("video") else None})
@@ -99,7 +132,7 @@ def prepare_segment_inputs(segment, dataset_dir, *, local_only=False):
         if missing:
             raise FileNotFoundError(f"Missing {len(missing)} of {len(required)} local inputs: {', '.join(missing)}")
     else:
-        download(segment["ground_truth_dir"], archive)
+        _download_gt_archive(segment["ground_truth_dir"], archive)
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(download, file_id, path) for file_id, path in downloads]
             for future in futures:

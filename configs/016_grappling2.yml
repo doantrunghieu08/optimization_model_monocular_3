@@ -1,0 +1,189 @@
+# Source: Harmony4D_GVHMR_Output (1rFJogCie311DW0Lg0Q-sk2RtUn8q9O5F)
+# Index:  ThanhNT_harmony4d_test_index / GVHMR_All (11OipPLik-aXw0GmrTfEwg6wsAQYEmvGEV8VRlyry4Rg)
+segments:
+- name: 016_grappling2_aria01
+  target_person: aria01
+  ground_truth_dir: 1zHx9_AYgbnsjFoTjis-k9f-nTl5s5WQv
+  ground_truth_dir_2d: 1B2Qca-hlV6gG2T8lMPDgkkjblXplnd-7
+  colmap_dir: 1nNGwtve5vXTvgBiN52P1fmUo0aqRpxLV
+  cameras:
+  - id: cam01
+    pkl: 1xynk7fCJuVEm9x08t6Of73GDVfusPNHS
+    tracking_result: 1WtqfICrRHas7WKYm4IC0b04uU8tHAfza
+    keypoints_2d:
+      p0: 1-29FCkINAGz2XV1iqa7Toc1c_aR-HJra
+      p1: 1kPpFx8LoqEjJf_o73ni6ZB3RR4Z00JqO
+    image_size:
+    - 3840
+    - 2160
+  - id: cam02
+    pkl: 191GMrUlhGl-uAmjlBpl75mFa1CegRhPQ
+    tracking_result: 1ZbZIiNccQGZjB0ragoA9FfpBaztuL2MW
+    keypoints_2d:
+      p0: 1o0jWRusD5unICrO6BteBJQ0JP3yCKHCU
+      p1: 16qF-Xl7ZwmzIM8T8aMtCHhvn0tl8VlgK
+    image_size:
+    - 3840
+    - 2160
+  - id: cam03
+    pkl: 1Q42225a5AanGSTPVR6GCFWTRZApgEeTU
+    tracking_result: 1ft5OnBkLmMypYymhGonIb8mGEDL-5yLL
+    keypoints_2d:
+      p0: 1pVT9yxh5TrisljTErSizxk3u_6T8-gIv
+      p1: 1GUVYHfTQ3xRCZl6B2XprgnF6M_KM9OIh
+    image_size:
+    - 3840
+    - 2160
+  - id: cam04
+    pkl: 1lH2-Ck9CR9pip2ek0WWo9AInMxzb0CEg
+    tracking_result: 1TWYt0EgJ-Ts05RY3tsP5qMh-bgA3CRkP
+    keypoints_2d:
+      p0: 1AW0VyzNo2vnpQrncHcnVS2rwWxbTwGCE
+      p1: 1ldSZCLTChR3okuGQVymRH4OghSO2J8RZ
+    image_size:
+    - 3840
+    - 2160
+  - id: cam05
+    pkl: 1d_hMErgjinrKGBKeqGLPlGTacJ4hkLou
+    tracking_result: 19gRNqal4UZtiqROcBDHV0XSjSif9KXSm
+    keypoints_2d:
+      p0: 17nnTotVtxLHOyZWJrPkiTgQKE5IDXF3Y
+      p1: 1P7TaApdo3_Hc4zsXcISe3K4bc1s_L5rP
+    image_size:
+    - 3840
+    - 2160
+  - id: cam06
+    pkl: 1cv_WxKNm7KpVADAzv_Afz6CaqdBo7Uxd
+    tracking_result: 125I3YziehpyLBe_e_VUI4xDIyqtzdPnR
+    keypoints_2d:
+      p0: 1JgMblGz_yCRJlnS-r518L94NhWB7GFmU
+      p1: 1Xi-eWKnRyRatTkcL5fqpEEotm9ht98B6
+    image_size:
+    - 3840
+    - 2160
+  - id: cam07
+    pkl: 1HplX4JmRhpWMQRXbaVR2OCjdTquxFH4v
+    tracking_result: 1PdoSbinEPb9mp1uHoo8BkoLBaoLFYw4Z
+    keypoints_2d:
+      p0: 1k5XuomwNK4T8deWFka__94gxeAscv3PB
+      p1: 15rhBIsdnnu1yeaHBJaEaDfcdGbOlnVAd
+    image_size:
+    - 3840
+    - 2160
+  - id: cam08
+    pkl: 1BRyArBUhAuZCLI6aCXMnYnJGF8wZYQdH
+    tracking_result: 1xmS6ugd7IaH3Xk48j40FagywMmTgnz67
+    keypoints_2d:
+      p0: 1BzRbpzS85CFtndud02MNjFv4p92Jm57Y
+      p1: 1GyF4RiSBxMP0RCF3c05iLeUPqe2V9HqM
+    image_size:
+    - 3840
+    - 2160
+  - id: cam09
+    pkl: 1Kphc0EZ4mOYkx2MXZBxoJZ3nV22m0wZJ
+    tracking_result: 1IPNSMSpZ5juApxLph-eYFcXxcZtbY0FE
+    keypoints_2d:
+      p0: 1C-mYtCPBuqoiS8x4AAVvsk-QzhfsJSKr
+      p1: 1B3pw3mVtLG6SRoELE2-krvvL6_RPZ0Br
+    image_size:
+    - 3840
+    - 2160
+  - id: cam10
+    pkl: 1DiZilvINdwG9MU9DRuX9NevwZhUeu-4I
+    tracking_result: 1snN0I8V5TMcyrhPjZZVqGns7j-lIcvE0
+    keypoints_2d:
+      p0: 1AEKS9ayS2oRHgncVEaFHj6uCps-SlP4R
+      p1: 10A4o2u9bTWCcPA98wORiftiyW7ksvfU3
+    image_size:
+    - 3840
+    - 2160
+  - id: cam11
+    pkl: 1lOvm-sjDwHavVdbFm4l7Fg8Bxn21zVll
+    tracking_result: 1FrPWJrEzGX_CcCF2KiNFRQe-42w6m3uZ
+    keypoints_2d:
+      p0: 1_ntU4759uUetbc6To5trCIcaE4A22C8A
+      p1: 13NP3p97wFQbLDBPy7NCQ-0Be7Ie0Ey68
+    image_size:
+    - 3840
+    - 2160
+  - id: cam12
+    pkl: 1r1srjvQbL8cL9tYKchX5Jz4C9K9ek_Ty
+    tracking_result: 1uXgLYEN4HjQqk4XESTpanyVqV3ElRIda
+    keypoints_2d:
+      p0: 1Dd-VPkMkJxTnI0wn5KSRXnb91yh3WKrf
+      p1: 18tklVoiD_gAMRczOOUl7SYpE9JgWLEhp
+    image_size:
+    - 3840
+    - 2160
+  - id: cam13
+    pkl: 1bRnMefNGUS4i5R1wma_P4QIh1GpjDhpP
+    tracking_result: 1XybN_pNQ5OZR0FvQHgZN6yaEJ2ed6E62
+    keypoints_2d:
+      p0: 1-jPQNG2v92-OAFcyRNDYaN3vqnlDxlt4
+      p1: 1rPWYTGoN5LiQewEis3dag8oJ5Hc1299_
+    image_size:
+    - 3840
+    - 2160
+  - id: cam14
+    pkl: 1BooRQWl_dnfbSUi02cO74qlgkJD-GOnR
+    tracking_result: 1krIi0hQQ_QL-va8Uc0MDPNBMJ0TZiJJ1
+    keypoints_2d:
+      p0: 11dix7WlltDBGLXgyNsQsyeyyYXYpIw89
+      p1: 1z_P83vAN08wgVGI2Qyr6CSdKRLNSXgPQ
+    image_size:
+    - 3840
+    - 2160
+  - id: cam15
+    pkl: 1PfyHypOx4J2h3VNXf3RA5qyyYselMp5p
+    tracking_result: 1u_rh9k22dv3zrftq2K8_B6dGe-_P6aGN
+    keypoints_2d:
+      p0: 1yE7xgOTl7QpjU-1zPGPujgtIcYvw6xwz
+      p1: 1-6MsQRNFLX876OozCRNn4dkkU_OURRyx
+    image_size:
+    - 3840
+    - 2160
+  - id: cam16
+    pkl: 1AqZTIo2QARksEFi2TE9DKZuG6SIvM4zc
+    tracking_result: 1uEBg4RbRv35zs2G2kQzG9ozIApVHaTJ6
+    keypoints_2d:
+      p0: 1unoG7owVKS2ALZ40JiBQxFjbHp3eqkhV
+      p1: 1bQsmj8Dqqup13DAxCdTKbR480oLglI3o
+    image_size:
+    - 3840
+    - 2160
+  - id: cam17
+    pkl: 1Fw3LerH6p-D5XhsgJW56sfYc-AWfIGId
+    tracking_result: 1nV1yhZm6hdYQKbGdFzLM4XX94i1VAEQY
+    keypoints_2d:
+      p0: 1tOBdtZJyCf2DcFc-ND5MQGlhfFhkhHHi
+      p1: 15Apn3F8h7NQi9w6aKRDwWVz1JF8_Z6ki
+    image_size:
+    - 3840
+    - 2160
+  - id: cam18
+    pkl: 1ZhqNj6tL8CPBCCKx30S6IyJ01gXJ0phP
+    tracking_result: 15GbJ1yulK5dhlZG73R084nWRhOL95wKF
+    keypoints_2d:
+      p0: 1lbOvzIdlGW4samWoEuPlAn9DbRZS3i-q
+      p1: 1CUwNI8VgwBDjZa47VHvZ_UhKYuzx9yeP
+    image_size:
+    - 3840
+    - 2160
+  - id: cam19
+    pkl: 1DQo1EaIj8-fKQPRX7bqi0kHNSuDE2Gtz
+    tracking_result: 1zxYldiTRoAo6QH6w5xyuKVva5W-7lloH
+    keypoints_2d:
+      p0: 1kbqxW0nkv1ocOSqwz95jGfJ2q0rY-Xw1
+      p1: 1Hr43pYp3e8xF0ECHKXFixM1d_EykEJvC
+    image_size:
+    - 3840
+    - 2160
+  - id: cam20
+    pkl: 1GZxU2MDFBRrpKOfEWZXDFmmpag7jv8rc
+    tracking_result: 1VZd3At7p7w0Hr52MuMW4DGirqGu1Soy6
+    keypoints_2d:
+      p0: 18QVf0vgzvRAjJ-Vn61sqLF7LP5rizPv3
+      p1: 1WWc5HICFpgNpfEZSLR_2FobtpCCjxHUP
+    image_size:
+    - 3840
+    - 2160

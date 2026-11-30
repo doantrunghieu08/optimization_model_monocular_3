@@ -151,6 +151,52 @@ class GVHMRSupportTests(unittest.TestCase):
             pl1 = resolve_person_payload(loaded, pkl_path=p, target_person="p1")
             self.assertAlmostEqual(pl1["intrinsics"][0][0], 2200.0)
 
+    def test_gvhmr_loads_per_person_npz_2d_keypoints_and_masks_unobserved(self):
+        import joblib
+        from preprocess_pipeline.extract_2d import _load_tracking_payload
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkl = root / "wham_001_cam01_ffmpeg.pkl"
+            raw = {
+                "format": "gvhmr-harmony4d-v1",
+                "K_fullimg": np.tile(np.array([[2200.0, 0.0, 1920.0], [0.0, 2200.0, 1080.0], [0.0, 0.0, 1.0]]), (4, 1, 1)),
+                "people": {
+                    "p0": {**_fake_gvhmr(4, with_k=False), "person_id": "p0"},
+                    "p1": {**_fake_gvhmr(4, with_k=False), "person_id": "p1"},
+                },
+            }
+            joblib.dump(raw, pkl)
+            (root / f"{pkl.stem}_person_mapping.txt").write_text("p0 = aria01\np1 = aria02\n", encoding="utf-8")
+            kp0 = np.full((4, 17, 3), 0.9, dtype=np.float32)
+            np.savez(root / "keypoints_2d_p0.npz", keypoints=kp0, frame_ids=np.arange(4), observed_mask=np.array([False, True, True, True]))
+
+            tr0 = _load_tracking_payload(pkl, target_person="aria01")
+            self.assertIsNotNone(tr0)
+            self.assertEqual(tr0["keypoints"].shape, (4, 17, 3))
+            self.assertEqual(float(tr0["keypoints"][0, :, 2].max()), 0.0)
+            self.assertAlmostEqual(float(tr0["keypoints"][1, 0, 2]), 0.9, places=5)
+            # p1 has no keypoints_2d_p1.npz -> must NOT steal p0's file
+            self.assertIsNone(_load_tracking_payload(pkl, target_person="aria02"))
+
+    def test_gvhmr_drive_configs_schema_and_local_only_kp2d_check(self):
+        import yaml
+        from run_drive_benchmark import is_drive_segment, prepare_segment_inputs
+        cfg_dir = Path(__file__).resolve().parents[1] / "configs"
+        gvhmr_cfgs = sorted(cfg_dir.glob("*_grappling2.yml"))
+        self.assertGreaterEqual(len(gvhmr_cfgs), 14)
+        for cfg in gvhmr_cfgs:
+            doc = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+            segs = doc.get("segments") or []
+            self.assertEqual(len(segs), 1, cfg.name)
+            self.assertTrue(is_drive_segment(segs[0]), cfg.name)
+            self.assertGreaterEqual(len(segs[0]["cameras"]), 15, cfg.name)
+            self.assertIn("keypoints_2d", segs[0]["cameras"][0], cfg.name)
+        with tempfile.TemporaryDirectory() as tmp:
+            seg = yaml.safe_load(gvhmr_cfgs[0].read_text(encoding="utf-8"))["segments"][0]
+            with self.assertRaises(FileNotFoundError) as ctx:
+                prepare_segment_inputs(seg, Path(tmp), local_only=True)
+            self.assertIn("keypoints_2d_p0.npz", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

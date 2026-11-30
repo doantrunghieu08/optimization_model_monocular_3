@@ -39,6 +39,7 @@ def _unwrap_gvhmr_bundle(raw):
         for tid, entry in people.items():
             if isinstance(entry, dict):
                 item = dict(entry)
+                item.setdefault("person_id", str(tid))
                 if intr is not None and not any(k in item for k in ("K_fullimg", "K", "intrinsics")):
                     item["K_fullimg"] = intr
                 out[tid] = item
@@ -50,6 +51,7 @@ def _unwrap_gvhmr_bundle(raw):
             if isinstance(entry, dict):
                 tid = str(entry.get("person_id", entry.get("track_id", entry.get("id", f"p{i}"))))
                 item = dict(entry)
+                item.setdefault("person_id", tid)
                 if intr is not None and not any(k in item for k in ("K_fullimg", "K", "intrinsics")):
                     item["K_fullimg"] = intr
                 out[tid] = item
@@ -311,26 +313,48 @@ def _find_gvhmr_2d_tracking(data, pkl_path=None, target_str=None):
     if pkl_path is None:
         return None
     p = Path(pkl_path)
-    tokens = [t for t in (target_str, p.stem.split("_")[-1] if "_" in p.stem else None) if t]
+    pid = str(data["person_id"]).strip() if data.get("person_id") is not None else None
+    tokens = []
+    for tok in (pid, target_str, p.stem.split("_")[-1] if "_" in p.stem else None):
+        if tok and tok not in tokens:
+            tokens.append(tok)
     patterns = []
     for tok in tokens:
         patterns.extend([
+            f"keypoints_2d_{tok}.npz", f"preprocess/keypoints_2d_{tok}.npz",
+            f"keypoints_2d*{tok}*.npz", f"preprocess/keypoints_2d*{tok}*.npz",
             f"preprocess/vitpose*{tok}*.pt", f"vitpose*{tok}*.pt",
             f"keypoints_2d*{tok}*.pt", f"preprocess/keypoints_2d*{tok}*.pt",
         ])
-    patterns.extend(["preprocess/vitpose*.pt", "vitpose*.pt", "keypoints_2d*.pt", "preprocess/keypoints_2d*.pt"])
+    if not pid:
+        patterns.extend([
+            "keypoints_2d*.npz", "preprocess/keypoints_2d*.npz",
+            "preprocess/vitpose*.pt", "vitpose*.pt", "keypoints_2d*.pt", "preprocess/keypoints_2d*.pt",
+        ])
     for pat in patterns:
         matches = sorted(p.parent.glob(pat))
         if matches:
             try:
-                raw = load_joblib_compat(matches[0])
-                if isinstance(raw, dict) and "keypoints" in raw:
-                    kpts_np = _to_np(raw["keypoints"])
-                    fids = _to_np(raw.get("frame_id", raw.get("frame_ids")))
+                match = matches[0]
+                obs = None
+                if match.suffix.lower() == ".npz":
+                    with np.load(match, allow_pickle=False) as z:
+                        kpts_np = np.asarray(z["keypoints"]) if "keypoints" in z else None
+                        fids = np.asarray(z["frame_ids"]) if "frame_ids" in z else (np.asarray(z["frame_id"]) if "frame_id" in z else None)
+                        obs = np.asarray(z["observed_mask"]) if "observed_mask" in z else None
                 else:
-                    kpts_np = _to_np(raw)
-                    fids = None
+                    raw = load_joblib_compat(match)
+                    if isinstance(raw, dict) and "keypoints" in raw:
+                        kpts_np = _to_np(raw["keypoints"])
+                        fids = _to_np(raw.get("frame_id", raw.get("frame_ids")))
+                        obs = _to_np(raw.get("observed_mask"))
+                    else:
+                        kpts_np = _to_np(raw)
+                        fids = None
                 if kpts_np is not None and kpts_np.ndim == 3 and kpts_np.shape[2] >= 3:
+                    if obs is not None and len(obs) == len(kpts_np):
+                        kpts_np = np.array(kpts_np, copy=True)
+                        kpts_np[~np.asarray(obs, dtype=bool), :, 2] = 0.0
                     if fids is None or len(fids) != len(kpts_np):
                         fids = np.arange(len(kpts_np), dtype=int)
                     return {"keypoints": kpts_np, "frame_id": np.asarray(fids, dtype=int).reshape(-1)}
@@ -391,7 +415,7 @@ def _gvhmr_to_payload(data, pkl_path=None, target_str=None):
     intr = _extract_gvhmr_intrinsics(data) or _extract_gvhmr_intrinsics(src)
     if intr is not None:
         payload["intrinsics"] = intr
-    for extra_key in ("observed", "valid_mask"):
+    for extra_key in ("observed", "observed_mask", "valid_mask"):
         if extra_key in data:
             payload[extra_key] = _to_np(data[extra_key])
         elif extra_key in src:
