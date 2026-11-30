@@ -4,7 +4,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parent
 snapshots = {
     name: (root / name).read_text(encoding="utf-8")
-    for name in ["compat.py", "train_v4.py", "ablate_train_v4.py", "preprocess_pipeline/calib.py",
+    for name in ["compat.py", "train_v4.py", "ablate_train_v4.py", "run_drive_benchmark.py", "preprocess_pipeline/calib.py",
                  "fusion_pipeline/partwise.py", "fusion_pipeline/naive.py",
                  "fusion_pipeline/convex_l2.py", "fusion_pipeline/aotr_stability.py", "fusion_pipeline/detector.py",
                  "fusion_pipeline/config.py", "fusion_pipeline/executor.py", "fusion_pipeline/aotr_benchmark.py", "tests/test_train_v4.py",
@@ -419,6 +419,8 @@ for cell in benchmark["cells"]:
                     + '(REPO_DIR / "compat.py").write_text(COMPAT_RUNTIME_SOURCE, encoding="utf-8")\n'
                     + "CALIB_RUNTIME_SOURCE = " + repr(snapshots["preprocess_pipeline/calib.py"]) + "\n"
                     + '(REPO_DIR / "preprocess_pipeline/calib.py").write_text(CALIB_RUNTIME_SOURCE, encoding="utf-8")\n'
+                    + "DRIVE_BENCHMARK_RUNTIME_SOURCE = " + repr(snapshots["run_drive_benchmark.py"]) + "\n"
+                    + '(REPO_DIR / "run_drive_benchmark.py").write_text(DRIVE_BENCHMARK_RUNTIME_SOURCE, encoding="utf-8")\n'
                     + "PARTWISE_RUNTIME_SOURCE = " + repr(snapshots["fusion_pipeline/partwise.py"]) + "\n"
                     + '(REPO_DIR / "fusion_pipeline/partwise.py").write_text(PARTWISE_RUNTIME_SOURCE, encoding="utf-8")\n'
                     + "CONVEX_L2_RUNTIME_SOURCE = " + repr(snapshots["fusion_pipeline/convex_l2.py"]) + "\n"

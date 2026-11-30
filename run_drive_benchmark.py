@@ -87,6 +87,8 @@ def prepare_segment_inputs(segment, dataset_dir, *, local_only=False):
         pkl = cam_dir / f"{stem}_wham" / f"wham_{stem}_ffmpeg.pkl"
         video = cam_dir / "images" / f"{stem}_ffmpeg.mp4"
         downloads.append((camera["pkl"], pkl))
+        if camera.get("tracking_result") and DRIVE_ID.fullmatch(str(camera["tracking_result"])):
+            downloads.append((camera["tracking_result"], pkl.parent / "tracking_results.pth"))
         if camera.get("video"):
             downloads.append((camera["video"], video))
         cameras.append({"id": camera["id"], "pkl": str(pkl), "video": str(video) if camera.get("video") else None})
