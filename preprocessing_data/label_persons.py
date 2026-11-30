@@ -178,6 +178,34 @@ def summarize_track(per_frame, persons, min_vote_fraction):
             "segments": _segments([(fid, v) for fid, v, _ in per_frame])}
 
 
+def _extract_label_tracks(raw):
+    """Return {str(tid): {'frame_ids': int[T], 'verts': float[T,V,3]}} for valid WHAM/GVHMR tracks."""
+    from compat import _gvhmr_to_payload, is_gvhmr_payload
+    if not isinstance(raw, dict):
+        return {}
+    if is_gvhmr_payload(raw):
+        raw = {"0": raw}
+    tracks = {}
+    for tid, track in raw.items():
+        if not isinstance(track, dict):
+            continue
+        if is_gvhmr_payload(track):
+            track = _gvhmr_to_payload(track)
+        verts = track.get("verts") if track.get("verts") is not None else track.get("verts_cam")
+        if verts is None:
+            continue
+        verts_arr = np.asarray(verts)
+        if verts_arr.ndim != 3 or verts_arr.shape[0] == 0:
+            continue
+        fids = track.get("frame_ids")
+        if fids is None and isinstance(track.get("tracking_results_for_reproj"), dict):
+            fids = track["tracking_results_for_reproj"].get("frame_id")
+        if fids is None:
+            fids = np.arange(verts_arr.shape[0], dtype=int)
+        tracks[str(tid)] = {"frame_ids": np.asarray(fids).astype(int).reshape(-1), "verts": verts_arr}
+    return tracks
+
+
 class Labeller:
     """Joint regressor, GT parsing and voting parameters shared by both input modes."""
 
@@ -206,13 +234,17 @@ class Labeller:
         return gt
 
     def label(self, raw, gt, persons):
-        """{track id: summary} for every track of a loaded WHAM pkl."""
+        """{track id: summary} for every valid track of a loaded WHAM/GVHMR pkl."""
         p = self.params
-        shared_R = _estimate_shared_camera_rotation(raw, gt, persons, self.joints, self.keys)
-        return {str(tid): summarize_track(
+        tracks = _extract_label_tracks(raw)
+        if not tracks:
+            keys_preview = list(raw.keys())[:10] if isinstance(raw, dict) else type(raw).__name__
+            raise ValueError(f"No valid person tracks with verts/frame_ids found in PKL (keys={keys_preview})")
+        shared_R = _estimate_shared_camera_rotation(tracks, gt, persons, self.joints, self.keys)
+        return {tid: summarize_track(
                     label_track(track, gt, persons, self.joints, self.keys, p["margin_mm"], p["max_pa_mm"], shared_R=shared_R),
                     persons, p["min_vote_fraction"])
-                for tid, track in raw.items()}
+                for tid, track in tracks.items()}
 
 
 # ------------------------------------------------------------------ outputs

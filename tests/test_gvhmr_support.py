@@ -126,5 +126,20 @@ class GVHMRSupportTests(unittest.TestCase):
         self.assertLess(d_weighted, d_base)
 
 
+    def test_label_persons_ignores_non_track_metadata_keys_and_handles_gvhmr(self):
+        from preprocessing_data.label_persons import _extract_label_tracks
+        raw = {
+            "source_model": "gvhmr",
+            "camera_mode": "static",
+            "meta": {"fps": 20.0},
+            "p0": {"verts_cam": np.zeros((5, 8, 3), dtype=np.float32), "frame_ids": np.arange(5)},
+            "p1": _fake_gvhmr(5, z_shift=3.5),
+        }
+        tracks = _extract_label_tracks(raw)
+        self.assertEqual(sorted(tracks), ["p0", "p1"])
+        self.assertEqual(tracks["p0"]["verts"].shape, (5, 8, 3))
+        self.assertEqual(tracks["p1"]["verts"].shape, (5, 8, 3))
+
+
 if __name__ == "__main__":
     unittest.main()
