@@ -72,6 +72,7 @@ from compat import (
     normalize_person_name,
     resolve_person_payload,
     resolve_target_track_ids,
+    smpl_verts_from_params,
 )
 
 
@@ -81,6 +82,8 @@ def _extract_person_payload(wham_data):
 
 def _append_track_verts(by_frame, v):
     verts = v.get("verts_cam", v.get("verts"))
+    if verts is None and all(v.get(k) is not None for k in ("pose", "trans", "betas")):
+        verts = smpl_verts_from_params(v["pose"], v["trans"], v["betas"])
     if verts is None:
         return
     verts = np.asarray(verts)
@@ -154,7 +157,11 @@ def _load_verts_if_available(paths: dict, occlusion_enabled: bool, target_person
     person_2 = resolve_person_payload(raw_2, pkl_path=wham_path_2, target_person=target_person)
 
     verts_cam1 = person_1.get("verts_cam", person_1.get("verts")) if person_1 else None
+    if verts_cam1 is None and person_1 and all(person_1.get(k) is not None for k in ("pose", "trans", "betas")):
+        verts_cam1 = smpl_verts_from_params(person_1["pose"], person_1["trans"], person_1["betas"])
     verts_cam2 = person_2.get("verts_cam", person_2.get("verts")) if person_2 else None
+    if verts_cam2 is None and person_2 and all(person_2.get(k) is not None for k in ("pose", "trans", "betas")):
+        verts_cam2 = smpl_verts_from_params(person_2["pose"], person_2["trans"], person_2["betas"])
     if person_1 is None or person_2 is None or verts_cam1 is None or verts_cam2 is None:
         raise ValueError("Neither 'verts_cam' nor 'verts' found in WHAM PKL inputs; fusion.occlusion.enabled requires mesh vertices")
 

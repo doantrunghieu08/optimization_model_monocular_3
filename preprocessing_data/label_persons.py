@@ -180,7 +180,8 @@ def summarize_track(per_frame, persons, min_vote_fraction):
 
 def _extract_label_tracks(raw):
     """Return {str(tid): {'frame_ids': int[T], 'verts': float[T,V,3]}} for valid WHAM/GVHMR tracks."""
-    from compat import _gvhmr_to_payload, is_gvhmr_payload
+    from compat import _gvhmr_to_payload, _unwrap_gvhmr_bundle, is_gvhmr_payload, smpl_verts_from_params
+    raw = _unwrap_gvhmr_bundle(raw)
     if not isinstance(raw, dict):
         return {}
     if is_gvhmr_payload(raw):
@@ -192,6 +193,8 @@ def _extract_label_tracks(raw):
         if is_gvhmr_payload(track):
             track = _gvhmr_to_payload(track)
         verts = track.get("verts") if track.get("verts") is not None else track.get("verts_cam")
+        if verts is None and all(track.get(k) is not None for k in ("pose", "trans", "betas")):
+            verts = smpl_verts_from_params(track["pose"], track["trans"], track["betas"])
         if verts is None:
             continue
         verts_arr = np.asarray(verts)
@@ -238,7 +241,11 @@ class Labeller:
         p = self.params
         tracks = _extract_label_tracks(raw)
         if not tracks:
-            keys_preview = list(raw.keys())[:10] if isinstance(raw, dict) else type(raw).__name__
+            if isinstance(raw, dict):
+                sample_sub = next((list(v.keys())[:10] for v in raw.values() if isinstance(v, dict)), None)
+                keys_preview = f"{list(raw.keys())[:10]}, sample_entry_keys={sample_sub}"
+            else:
+                keys_preview = type(raw).__name__
             raise ValueError(f"No valid person tracks with verts/frame_ids found in PKL (keys={keys_preview})")
         shared_R = _estimate_shared_camera_rotation(tracks, gt, persons, self.joints, self.keys)
         return {tid: summarize_track(

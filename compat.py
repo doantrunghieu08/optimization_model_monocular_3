@@ -28,17 +28,46 @@ import os
 from pathlib import Path
 
 
+def _unwrap_gvhmr_bundle(raw):
+    """Unwrap GVHMR multi-person bundle {'format': ..., 'people': {...}, 'K_fullimg': ...}."""
+    if not isinstance(raw, dict):
+        return raw
+    people = raw.get("people")
+    if isinstance(people, dict) and people:
+        intr = _extract_gvhmr_intrinsics(raw)
+        out = {}
+        for tid, entry in people.items():
+            if isinstance(entry, dict):
+                item = dict(entry)
+                if intr is not None and not any(k in item for k in ("K_fullimg", "K", "intrinsics")):
+                    item["K_fullimg"] = intr
+                out[tid] = item
+        return out
+    if isinstance(people, list) and people:
+        intr = _extract_gvhmr_intrinsics(raw)
+        out = {}
+        for i, entry in enumerate(people):
+            if isinstance(entry, dict):
+                tid = str(entry.get("person_id", entry.get("track_id", entry.get("id", f"p{i}"))))
+                item = dict(entry)
+                if intr is not None and not any(k in item for k in ("K_fullimg", "K", "intrinsics")):
+                    item["K_fullimg"] = intr
+                out[tid] = item
+        return out
+    return raw
+
+
 @lru_cache(maxsize=4)
 def _load_joblib_cached(abs_path, mtime_ns, size):
-    # ponytail: cache 4 hot pkl/pt/pth files per process; handle torch GVHMR .pt/.pth seamlessly
+    # ponytail: cache 4 hot pkl/pt/pth files per process; handle torch GVHMR .pt/.pth & people bundles seamlessly
     if Path(abs_path).suffix.lower() in ('.pt', '.pth'):
         try:
             import torch
-            return torch.load(abs_path, map_location='cpu', weights_only=False)
+            return _unwrap_gvhmr_bundle(torch.load(abs_path, map_location='cpu', weights_only=False))
         except Exception:
             pass
     with open(abs_path, 'rb') as f:
-        return joblib.load(f)
+        return _unwrap_gvhmr_bundle(joblib.load(f))
 
 
 def load_joblib_compat(filepath):
@@ -204,7 +233,55 @@ def _to_np(x):
 
 
 def is_gvhmr_payload(data):
-    return isinstance(data, dict) and "smpl_params_incam" in data
+    if not isinstance(data, dict):
+        return False
+    if "smpl_params_incam" in data:
+        return True
+    for nested in ("gvhmr", "pred", "result"):
+        sub = data.get(nested)
+        if isinstance(sub, dict) and "smpl_params_incam" in sub:
+            return True
+    return False
+
+
+def smpl_verts_from_params(pose, trans, betas, chunk_size=256):
+    """Compute (T, 6890, 3) SMPL vertices in camera coordinates from pose/trans/betas."""
+    pose_arr = _to_np(pose)
+    trans_arr = _to_np(trans)
+    betas_arr = _to_np(betas)
+    if pose_arr is None or trans_arr is None or betas_arr is None:
+        return None
+    pose_arr = np.asarray(pose_arr, dtype=np.float32)
+    trans_arr = np.asarray(trans_arr, dtype=np.float32)
+    betas_arr = np.asarray(betas_arr, dtype=np.float32)
+    n_frames = len(pose_arr)
+    if n_frames == 0:
+        return None
+    if pose_arr.ndim == 2 and pose_arr.shape[1] == 66:
+        pose_arr = np.pad(pose_arr, ((0, 0), (0, 6)))
+    if betas_arr.ndim == 1:
+        betas_arr = np.tile(betas_arr.reshape(1, -1), (n_frames, 1))
+    elif betas_arr.shape[0] == 1 and n_frames > 1:
+        betas_arr = np.tile(betas_arr, (n_frames, 1))
+    global _smpl_model_cache
+    if _smpl_model_cache is None:
+        patch_numpy_and_inspect()
+        from pose_pipeline.smpl_runner import create_smpl_model
+        model_path = Path(__file__).resolve().parent / "models" / "SMPL_NEUTRAL.pkl"
+        _smpl_model_cache = create_smpl_model(str(model_path))
+    import torch
+    chunks = []
+    with torch.no_grad():
+        for s0 in range(0, n_frames, chunk_size):
+            s1 = min(n_frames, s0 + chunk_size)
+            out = _smpl_model_cache(
+                body_pose=torch.as_tensor(pose_arr[s0:s1, 3:], dtype=torch.float32),
+                global_orient=torch.as_tensor(pose_arr[s0:s1, :3], dtype=torch.float32),
+                transl=torch.as_tensor(trans_arr[s0:s1], dtype=torch.float32),
+                betas=torch.as_tensor(betas_arr[s0:s1], dtype=torch.float32),
+            )
+            chunks.append(out.vertices.cpu().numpy())
+    return np.concatenate(chunks, axis=0)
 
 
 def _extract_gvhmr_intrinsics(data):
@@ -264,8 +341,14 @@ def _find_gvhmr_2d_tracking(data, pkl_path=None, target_str=None):
 
 def _gvhmr_to_payload(data, pkl_path=None, target_str=None):
     # ponytail: translate GVHMR HMR4D prediction into canonical SMPL payload shared by all stages
-    incam = data.get("smpl_params_incam", {})
-    glob = data.get("smpl_params_global", {}) or {}
+    src = data
+    if "smpl_params_incam" not in src:
+        for nested in ("gvhmr", "pred", "result"):
+            if isinstance(src.get(nested), dict) and "smpl_params_incam" in src[nested]:
+                src = src[nested]
+                break
+    incam = src.get("smpl_params_incam", {})
+    glob = src.get("smpl_params_global", {}) or {}
 
     bp = _to_np(incam.get("body_pose"))
     if bp is not None and bp.ndim == 2 and bp.shape[1] == 63:
@@ -283,27 +366,13 @@ def _gvhmr_to_payload(data, pkl_path=None, target_str=None):
     trans_world = _to_np(glob.get("transl"))
 
     n_frames = len(pose) if pose is not None else 0
-    fids = _to_np(data.get("frame_ids"))
+    fids = _to_np(data.get("frame_ids", src.get("frame_ids")))
     frame_ids = np.asarray(fids, dtype=int).reshape(-1) if (fids is not None and len(fids) == n_frames) else np.arange(n_frames, dtype=int)
 
-    verts = _to_np(data.get("verts_cam", data.get("verts")))
+    verts = _to_np(data.get("verts_cam", data.get("verts", src.get("verts_cam", src.get("verts")))))
     if verts is None and pose is not None and trans is not None and betas is not None and n_frames > 0:
         try:
-            global _smpl_model_cache
-            if _smpl_model_cache is None:
-                patch_numpy_and_inspect()
-                from pose_pipeline.smpl_runner import create_smpl_model
-                _smpl_model_cache = create_smpl_model("models/SMPL_NEUTRAL.pkl")
-            import torch
-            betas_arr = betas if betas.ndim == 2 else np.tile(betas.reshape(1, -1), (n_frames, 1))
-            with torch.no_grad():
-                out = _smpl_model_cache(
-                    body_pose=torch.as_tensor(pose[:, 3:], dtype=torch.float32),
-                    global_orient=torch.as_tensor(pose[:, :3], dtype=torch.float32),
-                    transl=torch.as_tensor(trans, dtype=torch.float32),
-                    betas=torch.as_tensor(betas_arr, dtype=torch.float32),
-                )
-                verts = out.vertices.cpu().numpy()
+            verts = smpl_verts_from_params(pose, trans, betas)
         except Exception:
             verts = None
 
@@ -319,12 +388,14 @@ def _gvhmr_to_payload(data, pkl_path=None, target_str=None):
         "tracking_results_for_reproj": _find_gvhmr_2d_tracking(data, pkl_path=pkl_path, target_str=target_str),
         "source_model": "gvhmr",
     }
-    intr = _extract_gvhmr_intrinsics(data)
+    intr = _extract_gvhmr_intrinsics(data) or _extract_gvhmr_intrinsics(src)
     if intr is not None:
         payload["intrinsics"] = intr
     for extra_key in ("observed", "valid_mask"):
         if extra_key in data:
             payload[extra_key] = _to_np(data[extra_key])
+        elif extra_key in src:
+            payload[extra_key] = _to_np(src[extra_key])
     return payload
 
 
