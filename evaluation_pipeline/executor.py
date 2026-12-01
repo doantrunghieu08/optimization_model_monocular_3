@@ -386,6 +386,38 @@ def _identity_excluded_ids(mask_cfg, pkl_stem: str, person: str) -> set[int]:
     return {int(fid) for fid, value in per_frame.items() if float(value) > margin}
 
 
+def _write_coverage(out_dir: Path, pose_dir: Path, gt_cam1: dict, gt_cam2: dict,
+                    paired: int, mask_excluded: int, evaluated: int) -> None:
+    """Report-only frame accounting for one camera pair (target person), in GT frame ids:
+
+    gt_frames            frames with GT for the person (camera1 / Master index space)
+    master_track_frames  of those, frames the Master track covers   (gt - this = Master tracker miss)
+    slave_track_frames   of those, frames the Slave track covers (Slave frame ids)
+    paired_frames        frames both tracks cover, with GT          (gt - this = pair tracker miss)
+    mask_excluded        paired frames removed by the identity mask
+    evaluated            frames actually scored (= paired - mask_excluded)
+    Track counts are None when the pose export did not record track frame ids.
+    """
+    tracks = {}
+    tf = pose_dir / "track_frames.json"
+    if tf.exists():
+        try:
+            tracks = _load_json(tf) or {}
+        except (OSError, ValueError):
+            tracks = {}
+    gt1, gt2 = set(gt_cam1), set(gt_cam2)
+
+    def covered(cam, gt):
+        ids = tracks.get(cam)
+        return None if ids is None else len(set(int(f) for f in ids) & gt)
+
+    cov = {"gt_frames": len(gt1), "master_track_frames": covered("camera1", gt1),
+           "slave_track_frames": covered("camera2", gt2), "paired_frames": int(paired),
+           "mask_excluded": int(mask_excluded), "evaluated": int(evaluated)}
+    with (out_dir / "coverage.json").open("w", encoding="utf-8") as f:
+        json.dump(cov, f, indent=2)
+
+
 def _load_frame_map(frame_dir: Path, frame_offset: int = 0) -> dict[int, Path]:
     frame_map = {}
     for path in frame_dir.glob("*.json"):
@@ -428,10 +460,10 @@ def _load_npy_gt_cached(search_dir_abs: str, person_key: str, sig: tuple):
             matched_person = next(iter(d.keys())) if d else None
         if matched_person and matched_person in d:
             pdata = d[matched_person]
+            joints = None
             if isinstance(pdata, dict) and "joints" in pdata:
                 raw_j = pdata["joints"]
                 joints = {k: np.array(raw_j[i], dtype=float) for k, i in HUGGING_SMPL_INDICES.items() if i < len(raw_j)}
-                gt_map[fid] = {"joints": joints, "frame_id": fid}
             elif isinstance(pdata, np.ndarray) and pdata.ndim == 2:
                 coco_map = {
                     "nose": 0, "left_eye": 1, "right_eye": 2, "left_ear": 3, "right_ear": 4,
@@ -443,7 +475,12 @@ def _load_npy_gt_cached(search_dir_abs: str, person_key: str, sig: tuple):
                     "left_ankle": 15, "right_ankle": 16,
                 }
                 joints = {k: np.array(pdata[i, :3], dtype=float) for k, i in coco_map.items() if i < len(pdata)}
-                gt_map[fid] = {"joints": joints, "frame_id": fid}
+            if joints is not None:
+                # A NaN joint is a missing joint (e.g. AthletePose3D has no eyes/ears): drop it so
+                # the metrics score only the joints present; a frame left with none is no GT frame.
+                joints = {k: v for k, v in joints.items() if np.isfinite(v).all()}
+                if joints:
+                    gt_map[fid] = {"joints": joints, "frame_id": fid}
     return gt_map
 
 
@@ -760,6 +797,7 @@ def run_evaluation(config: dict) -> None:
         "camera2": _identity_excluded_ids(id_mask_cfg, cam2_gt_stem, target_person),
     }
     identity_skipped = 0
+    paired_with_gt = 0   # frames both tracks cover and the GT has (before the identity mask)
 
     for frame in frames:
         # Resolve actual frame_id from metadata
@@ -774,6 +812,7 @@ def run_evaluation(config: dict) -> None:
         
         if cam1_frame_id not in gt_cam1_data or cam2_frame_id not in gt_cam2_data:
             continue
+        paired_with_gt += 1
         if cam1_frame_id in identity_excluded["camera1"] or cam2_frame_id in identity_excluded["camera2"]:
             identity_skipped += 1
             continue
@@ -1144,6 +1183,8 @@ def run_evaluation(config: dict) -> None:
         os.environ["LEARNABLE_EXTRA_METRICS"] = summary_str
         print(f"[Evaluation] Đã lưu metrics vào os.environ['LEARNABLE_EXTRA_METRICS']: {summary_str}")
 
+    _write_coverage(out_dir, Path(paths["pose_output_dir"]), gt_cam1_data, gt_cam2_data,
+                    paired_with_gt, identity_skipped, len(evaluated_frames))
     if id_mask_cfg and id_mask_cfg.get("path"):
         print(f"[Evaluation] Identity mask: excluded {identity_skipped} frame(s) "
               f"(margin > {float(id_mask_cfg.get('margin_mm', 10.0))} mm)")
