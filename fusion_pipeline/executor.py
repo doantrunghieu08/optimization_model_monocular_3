@@ -140,6 +140,19 @@ def _extract_other_persons_by_frame(wham_raw, target_person=None, pkl_path=None)
     return by_frame
 
 
+def _mesh_visibility_enabled(fusion_cfg: dict) -> bool:
+    """fusion.occlusion.enabled, unless AOTR runs the ablation `fusion.aotr.use_mesh_visibility: false`.
+
+    The switch removes only the ray casting against the WHAM meshes (both people): every joint then
+    passes the mesh test, and the later 2D-confidence vote still marks low-score joints. Other methods
+    and the default AOTR (switch absent or true) are unchanged."""
+    enabled = bool(fusion_cfg["occlusion"]["enabled"])
+    method = str(fusion_cfg.get("method", "aotr")).strip().lower()
+    if method == "aotr" and not bool(fusion_cfg.get("aotr", {}).get("use_mesh_visibility", True)):
+        return False
+    return enabled
+
+
 def _load_verts_if_available(paths: dict, occlusion_enabled: bool, target_person=None, include_other_person=False):
     if not occlusion_enabled:
         return False, None, None, 0, 0, {}, {}, {}, {}
@@ -1077,7 +1090,7 @@ def run_fusion(config: dict) -> None:
 
     occlusion_cfg = fusion_cfg["occlusion"]
     belief_cfg = fusion_cfg["belief"]
-    occlusion_enabled = occlusion_cfg["enabled"]
+    occlusion_enabled = _mesh_visibility_enabled(fusion_cfg)
     if occlusion_enabled:
         require_ray_casting_backend()
         if load_torso_mask(paths["segmentation"]) is None:

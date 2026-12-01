@@ -24,11 +24,22 @@ Tổng hợp mọi sequence (tự dò output/method_comparison/*: run_meta.json 
 C1-J: MPJPE / PA-MPJPE theo 13 khớp (neck = trung điểm 2 vai, 2 vai, 2 khuỷu, 2 cổ tay, 2 hông,
 2 gối, 2 cổ chân) cho từng sequence, GỘP và MACRO; cần results_w*.csv do runner bản mới ghi.
 
+ĐỘ PHỦ FRAME: với mỗi cặp, % frame GT bị tracker bỏ sót (ở master, ở cặp), bị identity mask loại
+và được chấm; theo người, sequence, GỘP, MACRO. Đủ cột khi chạy bằng runner bản mới (coverage.json);
+dữ liệu cũ chỉ cho tỉ lệ mask/frame-cả-2-track (suy từ số frame hàng masked và unmasked).
+
+MASKED vs UNMASKED: cùng cặp, chấm có/không lọc identity mask (frame track bám nhầm người);
+MG/WG10/HR@1 từng pp, hiệu AOTR − baseline ở bản unmasked (CI95 cụm), theo sequence, GỘP, MACRO.
+
 ABLATION: mọi nhãn phương pháp khác 3 pp chính trong results (vd. aotr@fixed_alpha=0.5,
 naive@use_aotr_stability=false) được so với AOTR đầy đủ trên cùng cặp, theo sequence, GỘP và MACRO.
 
 Phần GỘP: C1, C2, C3a, C3b trên mọi cặp (cụm bootstrap = (sequence, person, master)), bảng sai số
 tuyệt đối, và trung bình MACRO (mỗi sequence trọng số bằng nhau) để sequence nhiều cặp không chi phối.
+
+GVHMR (kết quả ở output_gvhmr/, không bao giờ trộn với WHAM; đầu vào đọc từ run_meta.input_model):
+  venv311/bin/python output/method_comparison/analysis/scripts/report_c123.py --gvhmr
+  -> output_gvhmr/method_comparison/analysis/report_all.txt
 
 Ví dụ chỉ định tay:
   venv311/bin/python output/method_comparison/analysis/scripts/report_c123.py \
@@ -50,6 +61,7 @@ METRICS = ("pa", "mpjpe", "mble", "accel")
 TAU = 1.0
 OUTLIER_FACTOR = 3.0
 PERSON = {"a1": "aria01", "a2": "aria02"}
+WHAM_ROOT, GVHMR_ROOT = "output/method_comparison", "output_gvhmr/method_comparison"
 # Theo khớp (cột <met>_mono_<joint>, <met>_<joint> do run_method_comparison ghi; neck = trung điểm 2 vai).
 JOINTS = ("neck", "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
           "left_wrist", "right_wrist", "left_hip", "right_hip",
@@ -58,15 +70,16 @@ JMETRICS = ("pa", "mpjpe")
 
 
 # ----------------------------------------------------------------------------- load
-def load_dir(d):
-    """{(person, master, slave): {method: {metric: gain, metric_mono: value}}} + info."""
+def load_dir(d, mask="masked", quiet=False):
+    """{(person, master, slave): {method: {metric: gain, metric_mono: value}}} + info.
+    mask: "masked" (chính, bỏ frame track bám nhầm người) hoặc "unmasked" (mọi frame cả 2 track phủ)."""
     data, tags = collections.defaultdict(dict), collections.defaultdict(set)
     status = collections.Counter()
     for f in sorted(glob.glob(f"{d}/results_w*.csv")):
         for r in csv.DictReader(open(f)):
             status[str(r.get("status", ""))[:150]] += 1
             # Mọi nhãn phương pháp được đọc: 3 pp chính + biến thể ablation (vd. aotr@fixed_alpha=0.5).
-            if r.get("status") != "ok" or r.get("mask") != "masked" or not r.get("method"):
+            if r.get("status") != "ok" or r.get("mask") != mask or not r.get("method"):
                 continue
             k = (r["person"], r["master"], r["slave"])
             if r["method"] in data[k]:
@@ -87,7 +100,7 @@ def load_dir(d):
             tags[r["method"]].add(r.get("config_sha") or f"commit:{r.get('commit')}")
     data = {k: v for k, v in data.items() if all(m in v for m in METHODS)}
     bad = {s: n for s, n in status.items() if s != "ok" and not s.startswith("skip")}
-    if bad:
+    if bad and not quiet:
         print(f"  [{d}] hàng lỗi: " + "; ".join(f"{n} x {s}" for s, n in sorted(bad.items(), key=lambda x: -x[1])[:3]))
     return data, tags
 
@@ -153,7 +166,142 @@ def coverage(d, data):
     return total, len(data), bad
 
 
-def discover(root, only=None, skip=()):
+# ----------------------------------------------------------------------------- độ phủ frame
+FCOV = ("gt_frames", "master_track_frames", "slave_track_frames", "paired_frames", "mask_excluded", "evaluated")
+
+
+def _num(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if np.isfinite(x) else None
+
+
+def load_frame_cov(d, keys):
+    """{(person, master, slave): {G, M, S, P, X, E}} cho các cặp trong keys (đủ 3 pp).
+
+    Bản runner mới ghi cột coverage (từ coverage.json của evaluator): G = frame có GT của người đó,
+    M/S = frame có GT mà track master/slave phủ, P = frame cả 2 track phủ và có GT, X = bị identity
+    mask loại, E = được chấm. Dữ liệu cũ chỉ có 'frames' của hàng masked (E) và unmasked (= P),
+    nên X = P - E còn G, M, S = None (N/A). Lấy hàng aotr (mọi pp chấm cùng tập frame)."""
+    rows = {}
+    for f in sorted(glob.glob(f"{d}/results_w*.csv")):
+        for r in csv.DictReader(open(f)):
+            if r.get("status") != "ok" or r.get("method") != "aotr":
+                continue
+            k = (r["person"], r["master"], r["slave"])
+            if k in keys:
+                rows.setdefault(k, {}).setdefault(r.get("mask"), r)
+    cov = {}
+    for k, by in rows.items():
+        m, u = by.get("masked"), by.get("unmasked")
+        if m is None:
+            continue
+        c = {"G": _num(m.get("gt_frames")), "M": _num(m.get("master_track_frames")),
+             "S": _num(m.get("slave_track_frames")), "P": _num(m.get("paired_frames")),
+             "X": _num(m.get("mask_excluded")), "E": _num(m.get("evaluated"))}
+        if c["E"] is None:
+            c["E"] = _num(m.get("frames"))
+        if c["P"] is None and u is not None:
+            c["P"] = _num(u.get("frames"))
+        if c["X"] is None and c["P"] is not None and c["E"] is not None:
+            c["X"] = c["P"] - c["E"]
+        cov[k] = c
+    return cov
+
+
+def _fcov_stats(units):
+    """Tổng frame trên các cặp (mỗi cặp = một (person, master, slave), như trọng số của các bảng sai số)."""
+    def tot(key, sub=None):
+        us = sub if sub is not None else units
+        vals = [u[key] for u in us]
+        return None if not vals or any(v is None for v in vals) else float(sum(vals))
+    g = tot("G")
+    st = {"n": len(units), "G": g, "P": tot("P"), "X": tot("X"), "E": tot("E"),
+          "M": tot("M"), "S": tot("S")}
+    pct = lambda a, b: None if a is None or not b else 100.0 * a / b
+    st["miss_master"] = pct(None if g is None or st["M"] is None else g - st["M"], g)
+    st["miss_pair"] = pct(None if g is None or st["P"] is None else g - st["P"], g)
+    st["mask_g"] = pct(st["X"], g)
+    st["eval_g"] = pct(st["E"], g)
+    st["mask_p"] = pct(st["X"], st["P"])
+    per = [100.0 * u["E"] / u["G"] for u in units if u["G"] and u["E"] is not None]
+    st["eval_min"] = min(per) if per and len(per) == len(units) else None
+    st["E_mean"] = st["E"] / len(units) if st["E"] is not None and units else None
+    return st
+
+
+def _fp(v, w=8):
+    return f"{'N/A':>{w}s}" if v is None else f"{v:{w}.1f}"
+
+
+FCOV_HEAD = (f"{'':22s}{'cặp':>5s}{'GT/cặp':>8s} |{'sót@M%':>8s}{'sót@cặp%':>9s}{'mask%':>8s}{'chấm%':>8s}"
+             f"{'chấm min%':>10s} |{'mask/cặp2track%':>16s}{'frame chấm/cặp':>15s}")
+
+
+def _fcov_row(label, st):
+    g = None if st["G"] is None or not st["n"] else st["G"] / st["n"]
+    return (f"  {label:20s}{st['n']:5d}{_fp(g)} |{_fp(st['miss_master'])}{_fp(st['miss_pair'], 9)}"
+            f"{_fp(st['mask_g'])}{_fp(st['eval_g'])}{_fp(st['eval_min'], 10)} |{_fp(st['mask_p'], 16)}"
+            f"{_fp(st['E_mean'], 15)}")
+
+
+FCOV_NOTE = ("  (% của frame GT; sót@M = track master không có người, sót@cặp = master HOẶC slave không có,\n"
+             "   mask = bị identity mask loại, chấm = được tính MPJPE/PA = 100 - sót@cặp - mask.\n"
+             "   N/A = kết quả từ runner bản cũ, chưa có cột coverage: chỉ biết mask/cặp2track và số frame chấm.)")
+
+
+def frame_cov_table(name, cov, out):
+    """Độ phủ frame của một sequence, theo người và tổng."""
+    out(f"\n### ĐỘ PHỦ FRAME — {name}")
+    if not cov:
+        out("  (không có hàng aotr masked để đếm frame)")
+        return
+    out(FCOV_HEAD)
+    by_p = collections.defaultdict(list)
+    for k, c in cov.items():
+        by_p[k[0]].append(c)
+    for p in sorted(by_p):
+        out(_fcov_row(p, _fcov_stats(by_p[p])))
+    if len(by_p) > 1:
+        out(_fcov_row("tất cả", _fcov_stats(list(cov.values()))))
+    out(FCOV_NOTE)
+
+
+def frame_cov_summary(covs, out):
+    """covs: [(name, cov)]. Từng sequence, GỘP (tổng frame mọi cặp) và MACRO (TB các sequence)."""
+    out("\n### ĐỘ PHỦ FRAME — theo sequence, GỘP và MACRO")
+    out(FCOV_HEAD)
+    per = []
+    for name, cov in covs:
+        if cov:
+            st = _fcov_stats(list(cov.values()))
+            per.append(st)
+            out(_fcov_row(name, st))
+    if len(per) > 1:
+        out(_fcov_row("GỘP (tổng frame)", _fcov_stats([c for _, cov in covs for c in cov.values()])))
+        mac = {}
+        for key in ("miss_master", "miss_pair", "mask_g", "eval_g", "mask_p", "E_mean"):
+            vals = [st[key] for st in per if st[key] is not None]
+            mac[key] = float(np.mean(vals)) if vals else None
+        n_full = sum(st["eval_g"] is not None for st in per)
+        out(f"  {'MACRO (TB sequence)':20s}{'':5s}{'':8s} |{_fp(mac['miss_master'])}{_fp(mac['miss_pair'], 9)}"
+            f"{_fp(mac['mask_g'])}{_fp(mac['eval_g'])}{'':10s} |{_fp(mac['mask_p'], 16)}{_fp(mac['E_mean'], 15)}"
+            + (f"   (cột %GT: {n_full}/{len(per)} sequence có số liệu)" if n_full < len(per) else ""))
+    out(FCOV_NOTE)
+
+
+def run_input_model(d):
+    """'gvhmr' / 'wham' from <dir>/run_meta.json (runs older than the key are WHAM)."""
+    try:
+        with open(f"{d}/run_meta.json") as f:
+            return json.load(f).get("input_model") or "wham"
+    except (OSError, ValueError):
+        return None
+
+
+def discover(root, only=None, skip=(), input_model="wham"):
     """-> ({seq: ext_dir}, {seq: noext_dir}, {seq: feats_csv}, notes)."""
     ext, noext, notes = collections.defaultdict(list), {}, []
     for meta in sorted(glob.glob(f"{root}/*/run_meta.json")):
@@ -168,6 +316,10 @@ def discover(root, only=None, skip=()):
             continue  # needs the 3 main methods; extra labels (ablation variants) are fine
         seq = os.path.splitext(os.path.basename(str(m.get("brute") or d)))[0]
         if only and seq not in only:
+            continue
+        if (m.get("input_model") or "wham") != input_model:
+            notes.append(f"BỎ QUA {os.path.basename(d)}: đầu vào {m.get('input_model') or 'wham'}, "
+                         f"report này là {input_model}")
             continue
         if not glob.glob(f"{d}/results_w*.csv"):
             continue
@@ -223,6 +375,78 @@ def macro_c1(datasets, out):
                            (res[n]["aotr"][crit] < res[n][b][crit]) for n in res) for b in BASES}
             out(f"    {crit:5s} " + "  ".join(f"{m} {avg[m]:+7.2f}" for m in METHODS) + "   | AOTR tốt hơn "
                 + ", ".join(f"{b} ở {wins[b]}/{len(res)} seq" for b in BASES))
+
+
+# ----------------------------------------------------------------------------- masked vs unmasked
+MASK_METS = ("pa", "mpjpe")
+
+
+def _mask_keys(M, U, excl, met):
+    return [k for k in M if k in U and not (met == "mpjpe" and k[:2] in excl)]
+
+
+def mask_table(name, M, U, excl, out, boot=True):
+    """Cùng cặp (person, master, slave): kết quả chấm trên frame đã lọc identity mask (masked, chính)
+    và trên mọi frame cả 2 track phủ (unmasked, gồm frame track bám nhầm người)."""
+    out(f"\n### MASKED vs UNMASKED — {name}")
+    if not U:
+        out("  (không có hàng unmasked đủ 3 phương pháp)")
+        return
+    for met in MASK_METS:
+        ks = _mask_keys(M, U, excl, met)
+        if not ks:
+            continue
+        out(f"  {met.upper()} n={len(ks)} cặp có cả 2 bản; mono masked {np.mean([M[k]['aotr'][met + '_mono'] for k in ks]):.2f}"
+            f" | unmasked {np.mean([U[k]['aotr'][met + '_mono'] for k in ks]):.2f} mm")
+        out(f"    {'method':15s}{'MG m':>8s}{'MG u':>8s}{'WG10 m':>8s}{'WG10 u':>8s}{'HR@1 m':>8s}{'HR@1 u':>8s}")
+        for m in METHODS:
+            a, b = metrics([M[k][m][met] for k in ks]), metrics([U[k][m][met] for k in ks])
+            out(f"    {m:15s}{a['MG']:+8.2f}{b['MG']:+8.2f}{a['WG10']:+8.2f}{b['WG10']:+8.2f}"
+                f"{a['HR1']:7.1f}%{b['HR1']:7.1f}%")
+        if not boot:
+            continue
+        by = collections.defaultdict(list)
+        for k in ks:
+            by[k[:2]].append([U[k][m][met] for m in METHODS])
+        cl = [np.array(v) for v in by.values()]
+        for bi, bname in enumerate(BASES, start=1):
+            def delta(rows, bi=bi):
+                x, y = metrics(rows[:, 0]), metrics(rows[:, bi])
+                return [x["MG"] - y["MG"], x["WG10"] - y["WG10"], x["HR1"] - y["HR1"]]
+            o, lo, hi = cluster_bootstrap(cl, delta, B=1000)
+            dm = metrics([M[k]["aotr"][met] for k in ks])["MG"] - metrics([M[k][bname][met] for k in ks])["MG"]
+            out(f"    unmasked AOTR − {bname:15s} ΔMG {o[0]:+.2f} [{lo[0]:+.2f},{hi[0]:+.2f}]{sig(lo[0], hi[0]):3s}"
+                f" ΔWG10 {o[1]:+.2f} [{lo[1]:+.2f},{hi[1]:+.2f}]{sig(lo[1], hi[1]):3s}"
+                f" ΔHR@1 {o[2]:+.1f} [{lo[2]:+.1f},{hi[2]:+.1f}]{sig(lo[2], hi[2], False):3s}"
+                f" (masked ΔMG {dm:+.2f})")
+    out("    (m = masked, u = unmasked; gain > 0 = fusion tốt hơn mono; CI95 bootstrap theo cụm (person, master);"
+        " * = AOTR tốt hơn có ý nghĩa; kết luận vững nếu dấu Δ giữ nguyên khi bỏ mask)")
+
+
+def mask_macro(pairs, out):
+    """pairs: [(name, M, U, excl)]. MACRO masked vs unmasked + số sequence AOTR thắng baseline ở bản unmasked."""
+    pairs = [p for p in pairs if p[2]]
+    if len(pairs) < 2:
+        return
+    out(f"\n### MASKED vs UNMASKED MACRO: {len(pairs)} sequence, mỗi sequence trọng số bằng nhau")
+    for met in MASK_METS:
+        res = {}
+        for name, M, U, excl in pairs:
+            ks = _mask_keys(M, U, excl, met)
+            if ks:
+                res[name] = {(m, v): metrics([D[k][m][met] for k in ks]) for m in METHODS for v, D in (("m", M), ("u", U))}
+        if not res:
+            continue
+        out(f"  {met.upper()}")
+        for crit, hi_better in (("MG", True), ("WG10", True), ("HR1", False)):
+            avg = lambda m, v: np.mean([res[n][(m, v)][crit] for n in res])
+            better = lambda x, y: x > y if hi_better else x < y
+            wins = {(b, v): sum(better(res[n][("aotr", v)][crit], res[n][(b, v)][crit]) for n in res)
+                    for b in BASES for v in "mu"}
+            f = (lambda x: f"{x:6.1f}%") if crit == "HR1" else (lambda x: f"{x:+7.2f}")
+            out(f"    {crit:5s} " + "  ".join(f"{m} {f(avg(m, 'm'))}/{f(avg(m, 'u'))}" for m in METHODS)
+                + "   | AOTR thắng (m/u) " + ", ".join(f"{b} {wins[(b, 'm')]}/{wins[(b, 'u')]} của {len(res)}" for b in BASES))
+    out("    (mỗi ô: masked/unmasked)")
 
 
 # ----------------------------------------------------------------------------- C1
@@ -497,8 +721,12 @@ def c3_hoe(name, ext, noext, excl, out):
 # ----------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description="Bảng C1/C2/C3 (từng sequence + gộp)")
-    ap.add_argument("--auto", nargs="?", const="output/method_comparison", metavar="ROOT",
-                    help="tự dò mọi sequence trong ROOT (mặc định output/method_comparison)")
+    ap.add_argument("--auto", nargs="?", const="", metavar="ROOT",
+                    help="tự dò mọi sequence trong ROOT (mặc định output/method_comparison; "
+                         "với --gvhmr là output_gvhmr/method_comparison)")
+    ap.add_argument("--gvhmr", action="store_true",
+                    help="report của kết quả GVHMR trong output_gvhmr/ (tự bật --auto; --txt mặc định "
+                         "<ROOT>/analysis/report_all.txt)")
     ap.add_argument("--only", nargs="+", default=None, metavar="SEQ")
     ap.add_argument("--skip-dir", nargs="+", default=[], metavar="DIRNAME")
     ap.add_argument("--seq", nargs=2, action="append", default=[], metavar=("NAME", "EXT_DIR"))
@@ -510,8 +738,21 @@ def main():
     def out(s=""):
         print(s); lines.append(s)
     seqs, noext, feats = {}, {}, {}
+    model = "gvhmr" if a.gvhmr else "wham"
+    default_root = GVHMR_ROOT if a.gvhmr else WHAM_ROOT
+    if a.auto == "" or (a.gvhmr and a.auto is None and not a.seq):
+        a.auto = default_root
+    if a.gvhmr:
+        if a.txt is None:
+            a.txt = f"{a.auto or default_root}/analysis/report_all.txt"
+        if os.path.abspath(a.txt).startswith(os.path.abspath("output") + os.sep):
+            ap.error("report GVHMR không được ghi vào output/ (kết quả WHAM); dùng đường dẫn trong output_gvhmr/")
+        out("[đầu vào] GVHMR")
+    wrong = [d for _, d in a.seq + a.noext if run_input_model(d) not in (None, model)]
+    if wrong:
+        ap.error(f"không trộn WHAM và GVHMR trong một report; sai loại đầu vào (--gvhmr={a.gvhmr}): {wrong}")
     if a.auto:
-        seqs, noext, feats, notes = discover(a.auto, a.only, set(a.skip_dir))
+        seqs, noext, feats, notes = discover(a.auto, a.only, set(a.skip_dir), model)
         out(f"[auto] {a.auto}: {len(seqs)} sequence EXT=1, {len(noext)} có EXT=0 (C3b), {len(feats)} có đặc trưng (C2)")
         for n in notes:
             out(f"[auto] {n}")
@@ -519,7 +760,8 @@ def main():
     if not seqs:
         ap.error("cần --seq hoặc --auto")
 
-    done, cover, all_tags = [], [], collections.defaultdict(set)
+    done, cover, all_tags, fcovs, mpairs = [], [], collections.defaultdict(set), [], []
+    PU = {}   # pooled unmasked
     P, PF, PN, PX = {}, {}, {}, set()   # pooled data / features / EXT=0 data / excluded (seq/person, master)
     for name, d in sorted(seqs.items()):
         data, tags = load_dir(d)
@@ -546,9 +788,20 @@ def main():
                 f"{feats[name]} configs/{name}.yml")
         elif name in feats:
             F = load_feats(feats[name]); c2(name, data, F, out)
+        else:
+            root = a.auto or default_root
+            out(f"\n### C2 — {name}: BỎ QUA, chưa có file đặc trưng. Tạo bằng:\n"
+                f"  venv311/bin/python output/method_comparison/analysis/scripts/prefusion_feats_any.py "
+                f"{root}/analysis/prefusion_features_{name}.csv configs/{name}.yml")
         c3_ranking(name, data, excl, out)
         joint_table(name, data, excl, out)
         ablation_table(name, data, excl, out)
+        U = load_dir(d, "unmasked", quiet=True)[0]
+        mask_table(name, data, U, excl, out)
+        mpairs.append((name, data, U, excl))
+        fcov = load_frame_cov(d, set(data))
+        frame_cov_table(name, fcov, out)
+        fcovs.append((name, fcov))
         N = load_dir(noext[name])[0] if name in noext else None
         if N is not None:
             c3_hoe(name, data, N, excl, out)
@@ -556,6 +809,7 @@ def main():
         pk = lambda k: (f"{name}/{k[0]}", k[1], k[2])   # cụm gộp = (sequence/person, master)
         for k, v in data.items():
             P[pk(k)] = v
+        PU.update({pk(k): v for k, v in U.items()})
         PX |= {(f"{name}/{c[0]}", c[1]) for c in excl}
         if F:
             PF.update({pk(k): v for k, v in F.items()})
@@ -567,6 +821,7 @@ def main():
         pct = f"{100 * n_ok / total:.0f}%" if total else "?"
         worst = ", ".join(f"{c}:{n}" for c, n in bad.most_common(3) if n)
         out(f"  {name:18s} {n_ok:4d}/{total or '?':>4} cặp ({pct})" + (f"   camera có unit lỗi: {worst}" if worst else ""))
+    frame_cov_summary(fcovs, out)
     multi = {m: t for m, t in all_tags.items() if len(t) > 1}
     if multi:
         out("  CẢNH BÁO: các sequence dùng cấu hình khác nhau: " + "; ".join(f"{m}: {sorted(t)}" for m, t in multi.items())
@@ -582,12 +837,15 @@ def main():
         c3_ranking("gộp", P, PX, out)
         joint_table("gộp", P, PX, out)
         ablation_table("gộp", P, PX, out)
+        mask_table("gộp", P, PU, PX, out)
         if PN:
             c3_hoe(f"gộp ({len({k[0].split('/')[0] for k in PN})} sequence có EXT=0)", P, PN, PX, out)
         macro_c1(done, out)
         joint_macro(done, out)
         ablation_macro(done, out)
+        mask_macro(mpairs, out)
     if a.txt:
+        os.makedirs(os.path.dirname(a.txt) or ".", exist_ok=True)
         open(a.txt, "w", encoding="utf-8").write("\n".join(lines) + "\n")
         print(f"\n-> {a.txt}")
 
