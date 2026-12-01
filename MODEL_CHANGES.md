@@ -1,174 +1,107 @@
-# Thay đổi mô hình (đợt 2026-11-18)
+# Lịch sử thay đổi mô hình (MODEL_CHANGES)
 
-Tài liệu này thay cho bản trước. Bản trước có một số mô tả không khớp với code: tham số `residual_accel_weight = 6.0` và `minimum_retention = 0.40` trong khi config thực tế là 1.0 và 0.8, lập luận "Accel không xấu đi" dựa trên các giá trị đó, và các tuyên bố hiệu quả chưa được kiểm chứng. Mọi con số dưới đây đều đã được chạy lại và đối chiếu.
-
-Giao thức kiểm chứng chung, trừ khi ghi khác:
-- Dữ liệu Hugging 002 (WHAM).
-- **Design** = aria01, cam02/04/13/19. **Held-out** = aria02, cam03/05/17/20. Hai split không chung người, không chung camera.
-- Quy tắc chọn và tiêu chí thành công được ghi xuống trước khi chạy. Config được đóng băng trước khi chạy held-out.
-- Chấm trên camera1, đơn vị mm.
+Tài liệu ghi lại các thay đổi kiến trúc, số liệu đối chứng thực tế, các thử nghiệm bị loại và kiểm toán leakage theo từng đợt.
 
 ---
 
-## 1. Kiến trúc hiện tại
+## Đợt 2026-12-01 (nhánh `aotr/gvhmr`): Hỗ trợ GVHMR & `convex_l2` tách rời hướng toàn cục `SO(3)`
 
-| Thành phần | Mô tả |
-|---|---|
-| `fusion.method: aotr` (mặc định) | Giữ khung xương Master. Mỗi xương tìm α ∈ [0,1] trộn hướng Master/Slave bằng trust-region 1D, rồi tái dựng bằng FK với chiều dài xương Master. Có 2D ở cả hai view thì dùng objective reprojection 2D; không có thì dùng 3D surrogate (jitter + che khuất). Sau đó là bước `sequence_stability`. |
-| `fusion.method: partwise` (mới) | Trộn đối xứng hướng xương, căn Slave theo từng phần thân, trọng số theo độ sâu, giữ chiều dài xương Master, kèm `sequence_stability`. Xem mục 3. |
-| `sequence_stability` | Tối ưu hệ số co `s_t` trên phần dư hiệu chỉnh F − M để giảm gia tốc, rồi làm mượt quỹ đạo và chiếu lại về chiều dài xương. Config thực tế: `shape_weight 2.5`, `residual_accel_weight 1.0`, `residual_velocity_weight 0.5`, `minimum_retention 0.8`, `smooth_window 7`. |
-| `anatomical_calibration` | **Tắt** (xem mục 2.1). |
+### 1. Chẩn đoán khi chuyển từ WHAM sang GVHMR
+Chạy kiểm tra trực tiếp trên dữ liệu GVHMR thật (`003_grappling2` 40 cặp & `013_grappling2` 24 cặp, COCO-17, MPJPE theo extrinsics COLMAP thật) cho thấy 3 nút thắt khiến kết quả ban đầu chưa chạm trần:
 
----
-
-## 2. Lỗi và vấn đề đã sửa
-
-### 2.1. Hiệu chỉnh nhân trắc theo chiều cao làm MBLE tăng gấp đôi
-- `inputs.person_heights` khiến `_anthropometric_targets` scale 8 xương chi theo hệ số `chiều_cao / _estimate_master_height`.
-- Hàm ước lượng chiều cao cộng đầu–cổ, cổ–pelvis, chân và cổ chân–bàn chân, nên bỏ sót đỉnh đầu, đoạn pelvis–hông và gót. Kết quả là chiều cao bị đánh giá thấp khoảng 12%, và các chi bị phóng to khoảng ×1.137.
-- Brute force trên Hugging: MBLE tệ hơn ở **53/53 cặp** (22.4 → 41.5).
-- Đã sửa: bỏ `person_heights`, đặt `anatomical_calibration.enabled: false` (cả trong `pipeline_mpi.yml`). Chiều dài xương giờ bằng Master/baseline từng frame. Ví dụ cặp cam04/cam05: MBLE 37.7 → 22.0, MPJPE 53.8 → 48.0.
-
-### 2.2. `fusion.master_protection.confidence_margin` không có tác dụng với AOTR
-- Nhánh AOTR trả kết quả trước khi tới logic belief. Đã kiểm chứng: output trùng byte ở 24/24 cặp khi tắt nó.
-- `pair_modes` (cam13/17/19 → cam20 = `posed_fallback`) là quy tắc theo cặp được chọn bằng tay cho Hugging. Nó vẫn còn trong config nhưng không có ý nghĩa với dataset khác.
-
-### 2.3. Track WHAM bị tráo người (Hugging)
-- Frame của WHAM khớp với GT: quét ±6 frame, độ lệch tốt nhất là 0 hoặc −1, lợi ≤ 0.7 mm.
-- Nhưng `*_person_mapping.txt` gán một người cho mỗi track, trong khi track của WHAM tráo người giữa chừng.
-- Tỉ lệ frame bám nhầm người: cam02 39–43%, cam03 24–33%, cam20 15–38%, cam17 22% (aria01). Các camera 04/05/13/19 ≤ 6%.
-- Đã sửa ở phần đánh giá (không sửa đầu vào):
-  - `build_identity_mask.py` lưu biên độ `PA(đúng người) − PA(người kia)` cho từng frame.
-  - `evaluation.identity_mask: {path, margin_mm: 10}` bỏ các frame có track Master **hoặc** Slave bám nhầm người. Accel tự bỏ các bộ ba bị đứt.
-  - Chấm lại từ CSV khớp với evaluator chính thức (≤ 4e-5 mm).
-  - Kết luận không đổi ở các ngưỡng 5, 10 và 20 mm.
-
-### 2.4. Các sửa khác
-- **GT trùng file** (043: `00059(1).npy` …): loader trước đây gán theo vị trí trong danh sách; giờ bỏ qua tên không phải số.
-- **Mã protocol của brute force** giờ bao gồm `fusion.method`, cấu hình `partwise` và `identity_mask`, nên không dùng lại cache sai phương pháp hoặc cache chưa mask. Báo cáo tách thành `brute_force_report_aotr_*` và `brute_force_report_partwise_*`.
-- **Xương bàn tay dài 0 mm** (wrist trùng hand) không đi theo khớp cha trong FK. Đã sửa; metric không đổi.
-
-### 2.5. Cách chấm điểm mới, bám theo Harmony4D
-- **Giao thức chính thức của Harmony4D** (bài NeurIPS 2024): chỉ có benchmark khôi phục mesh từ **một view**, metric MPJPE, PA-MPJPE, PVE, … tính bằng mm. Tập test gồm 7 nhóm sequence: 01_hugging, 03_grappling2, 05_sword2, 06_sword3, 08_ballroom2, 15_mma4, 16_mma5. Tác giả **không** công bố danh sách sequence con, bộ khớp dùng cho MPJPE, hay script đánh giá.
-- `evaluation.joint_set: coco17` (mặc định): 12 khớp thân cộng mũi, mắt, tai.
-  - Regressor body25 không có mắt/tai riêng (các hàng trùng nhau), nên các điểm này lấy từ đỉnh mesh SMPL (332, 6260, 2800, 4071, 583).
-  - Chúng được ghi riêng (`<cam>_face`) vì pipeline gắn cứng 21 khớp, và sau fusion đi theo xương cổ → đầu (`fusion_pipeline/face.py`).
-- `evaluation.mpjpe_alignment: sequence` (mặc định): căn gốc tâm hông với **một** phép xoay cố định mỗi camera cho cả chuỗi, thay cho extrinsics. Trên máy chỉ Hugging có intrinsics; extrinsics (COLMAP `images.txt`) chỉ có cho 15_mma4 trên Drive.
-- Mọi module được chấm trên cùng bộ khớp trong mỗi frame. Mã protocol của brute force bao gồm cả cách chấm.
-- **Phát hiện** (held-out cam03 → cam05):
-  - MPJPE mono là 113.4 theo cách mới, so với 45.1 khi xoay từng frame.
-  - Fusion: aotr 113.2, partwise 112.9. PA vẫn cải thiện (35.2 → 30.0).
-  - Lý do: cả hai phương pháp giữ hướng thân của Master. Lỗi hướng của WHAM (trung vị 4–12° trên frame sạch, cam03 có frame đoán nhầm trước/sau) chi phối MPJPE chuẩn.
-  - **Fusion hướng toàn thân** là hướng cải tiến tiếp theo.
-- Các kết quả ở mục 4–6 dùng **cách chấm cũ** (`priority1`, `frame`) và cần chạy lại.
+1. **Frame inpaint (`observed_mask = False`) của GVHMR chi phối sai số:**
+   - Khi người bị che khuất hoặc mất track, GVHMR tự nội suy toàn chuỗi (chiếm ~20–24% số frame).
+   - Trên `003_grappling2`: frame quan sát được có PA **68.43 mm / MPJPE 159.13 mm**, còn frame inpaint vọt lên **139.23 mm / 347.77 mm**. Khi Master inpaint còn Slave thấy (`n = 3,318` frame), Slave giảm thẳng từ **138.80 / 348.98 → 77.95 / 198.50 mm**.
+   - Trên `013_grappling2`: frame quan sát **65.02 / 117.01 mm** vs inpaint **158.70 / 454.97 mm**; nhóm cứu được (`n = 1,836` frame) giảm từ **156.11 / 452.16 → 78.43 / 157.79 mm**.
+2. **`aotr` (mặc định cũ) không tận dụng được GVHMR:**
+   - Gần **40% frame** tụt khỏi `two_view_2d` về `3d_surrogate` (chủ yếu do `insufficient_torso_anchors` và `cross_view_pose_mismatch`), chỉ cải thiện ~+4.7 đến +5.2 mm PA, **MPJPE gần như đứng yên hoặc tệ hơn baseline (-1.0 mm trên `003`)**, và chạy tốn **~83 giây/cặp**.
+3. **`convex_l2` cũ ăn rất mạnh PA-MPJPE (+16.4 mm) nhưng bị khóa trần MPJPE (+6–7 mm):**
+   - Do ước lượng xoay Kabsch `R_t` độc lập từng frame để kéo Slave về khung Master, `convex_l2` cũ kế thừa toàn bộ sai số hướng toàn cục (`global_orient`) của Master trên các frame bị che khuất/inpaint.
 
 ---
 
-## 3. Phương pháp mới: `partwise`
+### 2. Thay đổi đã triển khai
 
-Với mỗi xương (child, parent):
+#### A. Hỗ trợ đầu vào GVHMR xuyên suốt pipeline (`compat.py`, `calib.py`, `extract_2d.py`, `executor.py`, `label_persons.py`, `run_drive_benchmark.py`)
+- Tự giải gói bundle đa người GVHMR (`{'format', 'people', 'K_fullimg'}`), tổng hợp đỉnh mesh SMPL theo nhu cầu (`smpl_verts_from_params`) cho ray-casting che khuất tự thân & đa người.
+- Nạp `keypoints_2d_<pid>.npz` theo từng người và **gán confidence = 0.0 trên các frame `observed_mask = False`** để loại 2D giả do ViTPose chạy trên bbox nội suy.
+- Ưu tiên `K_fullimg` của GVHMR khi không có `calib.txt`.
+- Thay bộ config Drive sang 14 chuỗi `configs/*_grappling2.yml` từ tab `GVHMR_All`, kèm tải `colmap/workplace/{images.txt, scale.npy, ...}` trong `colab_drive_benchmark.ipynb` để chấm MPJPE đúng extrinsics COLMAP thật.
 
-$$\mathbf{u} = \mathrm{normalize}\big(w\,\mathbf{u}_M + (1-w)\,R_{\text{part}}\,\mathbf{u}_S\big), \qquad P(c) = P(p) + \ell_M\,\mathbf{u}$$
+#### B. Nâng cấp `convex_l2`: tách rời hình dáng cục bộ và hướng toàn cục `SO(3)` ([fusion_pipeline/convex_l2.py](fusion_pipeline/convex_l2.py))
+Giải quyết triệt để đánh đổi giữa PA-MPJPE và MPJPE bằng kiến trúc 2 tầng (0% GT, 0 training, ~0.24s/cặp):
 
-- **R_part = B_M B_Sᵀ**, với B là hệ trục thân, không cần extrinsics:
-  - phần dưới: trục hông + cột sống (pelvis → neck), dùng cho hông, đầu gối, cổ chân, bàn chân;
-  - phần trên: trục vai + cột sống, dùng cho đầu, vai, khuỷu tay, cổ tay, bàn tay.
-  - R_part được làm mượt trên ±4 frame.
-- **w** (trọng số Master) $= \sigma\big(a + b\,((z_M - z_S) - \mu)/\sigma_z\big)$, với z là độ sâu tâm hông. View xa camera hơn được tin hơn. a, b, μ, σ_z được fit **một lần trên GT của split design** rồi đóng băng trong `pipeline.yml`.
-- Pelvis và neck giữ vị trí Master; ℓ_M là chiều dài xương Master, nên MBLE = baseline.
-- Sau đó áp `sequence_stability` với cùng config như AOTR.
+1. **Tầng 1 — Hình dáng cục bộ (`X_shape`):** giữ nguyên `convex_l2` gốc (Kabsch theo frame + làm mượt gia tốc `D2` giải đóng O(T) bằng `solveh_banded` + chiếu FK giữ chính xác chiều dài xương Master), dùng trọng số vật lý zero-GT (`depth_outlier`, `vis_mesh`, `conf_2d`).
+2. **Tầng 2 — Hướng toàn cục tách rời (`static_orientation: true`, `lambda_ori_accel: 4.0`):**
+   - Ước lượng **1 phép xoay camera tĩnh** `R_cam` (`Slave → Master`) từ các frame cùng quan sát tốt (`w_pair = sqrt(aM * aS)`) bằng weighted medoid + 3 vòng IRLS Kabsch (`_estimate_static_rotation`).
+   - Tại mỗi frame `t`, độ lệch hướng toàn cục của Slave (trong hệ Master) so với Master là $\Delta R_t = R_{\text{cam}} R_t^\top$.
+   - Trộn $I$ (trọng số $w^M_t = \overline{a^M_t}$) và $\Delta R_t$ (trọng số $w^S_t = \overline{a^S_t}$), làm mượt gia tốc bậc 2 theo thời gian bằng `solveh_banded` với `lambda_ori_accel = 4.0`, chiếu trực giao về $Q_t \in \mathrm{SO}(3)$, rồi xoay cứng quanh `pelvis`:
+     $$X_{\text{final}, t} = c^M_t + Q_t (X_{\text{shape}, t} - c^M_t)$$
+   - **Tính chất toán học:** vì $Q_t \in \mathrm{SO}(3)$ là phép xoay cứng quanh tâm hông, **PA-MPJPE và MBLE bất biến 100%** so với Tầng 1, trong khi **MPJPE giảm mạnh +25 đến +40 mm** và **Accel tiếp tục giảm** nhờ làm mượt `D2` trên quỹ đạo xoay.
 
-Pipeline (`run_fusion` với `method: partwise`) tái tạo đúng output thí nghiệm trên 24/24 cặp (sai lệch 0.0 mm).
-
-### Vì sao phải căn theo từng phần
-Bản đầu dùng **một** phép xoay Kabsch toàn thân để đưa Slave về hệ Master. Trên held-out, ở các cặp cam20 làm Master (cam20 là view kém), thân trên bị vặn so với hông: MPJPE cổ tay tăng từ 66 lên 145 mm, trong khi chân lại tốt lên. Căn theo phần thân mà mỗi chi gắn vào đã xử lý được lỗi này.
-
----
-
-## 4. Kết quả
-
-### 4.1. Held-out (identity mask, T = 10 mm)
-
-| | PA-MPJPE | MPJPE | MBLE | Accel |
-|---|---|---|---|---|
-| WHAM mono | 51.47 | 64.91 | 22.43 | 22.11 |
-| aotr | 46.16 | 58.54 | 22.43 | 13.16 |
-| partwise | **39.30** | **47.98** | 22.43 | **12.85** |
-
-- Partwise đạt cả 4 tiêu chí đăng ký trước so với aotr: PA thấp hơn, Accel ≤ +2, MPJPE ≤ +1, MBLE không đổi. Thắng aotr ở 9/12 cặp về PA và 11/12 cặp về MPJPE.
-- Khi tắt mask: mono 56.14 / 69.00, aotr 51.29 / 63.08, partwise 45.33 / 53.92 (PA / MPJPE). Vẫn đạt.
-- Design: mono 55.90 / 73.08, aotr 49.12 / 64.15, partwise 47.07 / 63.75.
-
-### 4.2. Phân rã held-out (MPJPE)
-
-| Nhóm cặp | aotr | partwise (căn toàn thân, đăng ký trước) | partwise (căn theo phần) |
-|---|---|---|---|
-| cam20 làm Master (3 cặp) | 80.9 | 97.8 | 48.3 |
-| 9 cặp còn lại | 51.1 | 48.2 | 47.9 |
+#### C. Mặc định mới
+- [configs/pipeline.yml](configs/pipeline.yml): `fusion.method: convex_l2`, `convex_l2.static_orientation: true`, `convex_l2.lambda_ori_accel: 4.0`, `convex_l2.smooth_root: true` (làm mượt quỹ đạo `pelvis` sau FK bằng cùng `solveh_banded` `D2` → giữ nguyên tuyệt đối PA/MPJPE/MBLE, giảm Accel camera-frame thật >50%: `003` 55.0 → **25.96 mm/f²**, `013` 97.3 → **39.20 mm/f²**).
+- [colab_drive_benchmark.ipynb](colab_drive_benchmark.ipynb): mặc định `FUSION_METHOD = "convex_l2"`, `STATIC_CAMERA = True`, nối `STATIC_CAMERA` vào `convex_l2.static_orientation`, tự tải `colmap/workplace`.
 
 ---
 
-## 5. Kết quả âm (đã thử, không giữ)
+### 3. Kết quả thực nghiệm GVHMR (Dev / Validation, COCO-17 + COLMAP seq-MPJPE)
 
-| Ý tưởng | Kết quả |
-|---|---|
-| Siết bảo vệ Master trong AOTR-3D: chặn theo độ lệch hướng (15°/30°), giới hạn góc chỉnh (5°/10°), bỏ sàn đồng thuận, `fail_closed` | Không biến thể nào tốt hơn aotr (held-out ΔPA: aotr −4.84, các biến thể từ −4.54 đến 0). Các tùy chọn vẫn còn trong `aotr_3d.py`, mặc định tắt. |
-| Chọn cứng view theo tín hiệu (S1) | Tín hiệu độ sâu lặp lại được (AUC 0.825 design, 0.863 held-out), nhưng chọn cứng từng frame không ổn định. |
-| Hiệu chỉnh offset khớp theo hệ thân (S3), học trên aria01 | Cross-validation tách camera trên design cho −9.7 mm PA, nhưng sang aria02 thì MPJPE **tệ đi** khoảng 6–9 mm. Offset là đặc trưng cơ thể người, không phải quy ước GT. Đã loại. |
-| Chiều cao biết trước | PA không đổi (Procrustes khử scale). Trên Hugging/WHAM, scale vốn đã đúng trong khoảng ±2%. |
+#### `003_grappling2` (5 cam × 2 người = 40 cặp, 416 frame)
+| Phương pháp | PA-MPJPE ↓ | MPJPE ↓ | MBLE ↓ | Accel ↓ | ΔPA vs base | ΔMP vs base | Thắng PA | Thắng MP |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `baseline` (GVHMR mono) | 85.70 | 205.16 | 34.13 | 21.19 | — | — | — | — |
+| `aotr` (mẫu 4 cặp) | ~80.59 | ~212.74 | 34.13 | — | +4.74 | -1.00 | — | — |
+| `naive` | 78.29 | 205.00 | 34.13 | 16.54 | +7.41 | +0.15 | 30/40 | 24/40 |
+| `partwise` | 79.12 | 198.85 | 34.13 | 18.47 | +6.59 | +6.31 | 37/40 | 37/40 |
+| `partwise` (`static_camera=true`) | 79.12 | 191.08 | 34.13 | 27.66 | +6.59 | +14.08 | 37/40 | 31/40 |
+| `convex_l2` (cũ, không SO(3)) | 69.20 | 198.88 | 34.13 | 14.80 | +16.50 | +6.28 | 38/40 | 30/40 |
+| **`convex_l2` (mới, +SO(3))** | **69.20** | **173.59** | **34.13** | **14.77** | **+16.50** | **+31.57** | **38/40** | **30/40** |
+| *(Tham chiếu)* `oracle_best_cam` | 77.08 | 176.38 | 31.65 | 18.77 | +8.63 | +28.77 | 20/40 | 20/40 |
+
+#### `013_grappling2` (4 cam × 2 người = 24 cặp, 534 frame)
+| Phương pháp | PA-MPJPE ↓ | MPJPE ↓ | MBLE ↓ | Accel ↓ | ΔPA vs base | ΔMP vs base | Thắng PA | Thắng MP |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `baseline` (GVHMR mono) | 83.26 | 182.83 | 38.01 | 23.28 | — | — | — | — |
+| `aotr` (mẫu 4 cặp) | ~82.11 | ~186.89 | 38.01 | — | +5.18 | +1.82 | — | — |
+| `naive` | 76.03 | 181.12 | 38.01 | 17.98 | +7.23 | +1.71 | 21/24 | 18/24 |
+| `partwise` | 77.53 | 176.59 | 38.01 | 19.89 | +5.73 | +6.24 | 24/24 | 22/24 |
+| `partwise` (`static_camera=true`) | 77.53 | 160.78 | 38.01 | 31.44 | +5.73 | +22.06 | 24/24 | 19/24 |
+| `convex_l2` (cũ, không SO(3)) | 66.93 | 175.62 | 38.01 | 16.42 | +16.33 | +7.22 | 24/24 | 19/24 |
+| **`convex_l2` (mới, +SO(3))** | **66.93** | **135.25** | **38.01** | **16.07** | **+16.33** | **+47.59** | **24/24** | **22/24** |
+| *(Tham chiếu)* `oracle_best_cam` | 76.46 | 158.00 | 37.13 | 20.44 | +6.80 | +24.83 | 12/24 | 12/24 |
 
 ---
 
-## 6. Kiểm toán leakage
+### 4. Kết quả âm trên GVHMR (đã thử, không giữ)
 
-- **GT lúc suy luận:** không. Đã kiểm tra mã nguồn: fusion, pose và preprocess không đọc GT.
-- **Tham số học từ GT:** 4 tham số `depth_logit` của partwise, chỉ dùng GT của design. Kiểm toán trên held-out:
-  - w = 0.5: PA 45.10, xấp xỉ aotr.
-  - Đảo dấu: 56.33, tệ hơn mono (đối chứng âm).
-  - Nhân/chia hệ số b cho 2: 39.49 / 40.25.
-  - Kết luận: phần lợi đến từ **chiều** của tín hiệu độ sâu và tín hiệu này đúng trên camera và người mới. Không phải leakage, nhưng partwise **không** được gọi là zero-GT.
-- **Identity mask** dùng GT để chọn frame chấm, áp như nhau cho mọi phương pháp. Kết luận đứng vững khi tắt mask.
-- **Dùng lại held-out:** có. Cách căn theo phần thân được thiết kế sau khi chẩn đoán các cặp cam20 trên held-out, nên phần lợi ở 3 cặp đó chưa được kiểm chứng sạch.
-- **Design và held-out cùng một cảnh** (cùng video, cùng bố trí camera): đây là giới hạn về tổng quát hóa.
-
----
-
-## 7. Mức độ tổng quát hóa
-
-| Mức | aotr | partwise |
+| Ý tưởng đã thử | Kết quả đo được (003 / 013) | Lý do loại |
 |---|---|---|
-| Camera mới, cùng cảnh | ✅ | ✅ |
-| Người mới, cùng cảnh (2 người) | ✅ | ✅ |
-| View Master rất kém (cam20) | ❌ | ⚠️ chưa sạch |
-| Cảnh / hành động mới (043_Grappling2) | đang chạy | chưa chạy |
-| HMR khác (GVHMR / MMA) | chưa | chưa |
+| Trộn trực tiếp 3D với `R_cam` cứng (không tách rời `X_shape`) | PA xấu đi **+6.06 mm** trên `003` (`69.20 → 75.26`), **+2.82 mm** trên `013` (`66.93 → 69.75`) | Khi 2 camera lệch góc lớn (30–180°), lấy trung bình tọa độ 3D làm co dẹp khung xương. Tách rời `SO(3)` lấy trọn lợi MPJPE mà không mất 1 mm PA nào |
+| Ép `R_cam` theo trục trọng lực `smpl_params_global` của GVHMR | MPJPE tệ hơn **+1.15 mm** (`003`: `173.33 → 174.48`) và **+2.43 mm** (`013`: `135.14 → 137.57`) | Trục trọng lực ước lượng đơn cam của GVHMR có sai lệch trung vị ~5° giữa 2 cam |
+| Siết mạnh trọng số 2D (`conf_2d_power=2`, `min_conf_w=0.02`, `frame_conf`, `self_reproj`, `accel_spike`) | PA tệ hơn **+0.94 đến +1.15 mm** trên cả 2 chuỗi (`69.20 → 70.35`, `66.93 → 68.08`) | Quá sắc làm mất lợi ích khử phương sai khi trộn 2 view trên các frame cùng quan sát tốt |
+| Bỏ chiếu FK (`fk_project=false`) | PA tệ hơn **+1.22 mm**, MBLE vọt từ **34.13 → 40.42 mm** (`003`) và **38.01 → 42.98 mm** (`013`) | Trung bình 3D trực tiếp làm ngắn xương ở khớp gập |
+| `partwise` bật `static_camera_orientation` | MPJPE giảm (+14 / +22 mm) nhưng Accel nổ từ **18.47 → 27.66** (`003`) và **19.89 → 31.44** (`013`) | Xoay sau bước làm mượt gây giật khung hình; `convex_l2` làm mượt `D2` trực tiếp trên `SO(3)` nên Accel còn giảm thêm |
 
 ---
 
-## 8. Công cụ dữ liệu mới
+### 5. Kiểm toán leakage & phạm vi tổng quát hóa (2026-12-01)
 
-- `preprocessing_data/label_persons.py`: gán nhãn track → aria01/aria02 bằng GT 3D cho dataset không có mapping và không có bbox 2D.
-  - Mỗi frame bỏ phiếu: biên 10 mm, PA tối đa 120 mm.
-  - Mỗi track nhận một nhãn theo đa số (≥ 50%); track người ngoài để trống.
-  - Ghi `*_person_mapping.txt`, `*_person_labels.json` và config brute force (mỗi người một segment).
-  - Trên 043, tỉ lệ frame bám nhầm người phần lớn chỉ 0–3%.
-- `build_identity_mask.py`: tạo mask cho evaluation. `identity_mask.path` nhận được danh sách nhiều file.
+- **GT / COLMAP trong `fusion_pipeline/`:** **0%**. Toàn bộ `R_cam`, `aM`, `aS` tính hoàn toàn từ 3D dự đoán, SMPL mesh và ViTPose 2D của 2 camera. COLMAP chỉ dùng trong `evaluation_pipeline/`.
+- **Cách ly cache:** `aotr_benchmark.py` hash toàn bộ dict `fusion.convex_l2`, nên `static_orientation: true` + `lambda_ori_accel: 4.0` tự sinh file báo cáo CSV riêng.
+- **Tách split sạch:** `003_grappling2` và `013_grappling2` được coi là **dev/validation**; **12 chuỗi `*_grappling2` còn lại** chưa hề đụng tới là **held-out test** cho lần chạy Colab tới.
+- **Lưu ý offline vs online:** `convex_l2` tối ưu offline toàn chuỗi `[0..T-1]` (cùng giả thiết với `partwise`, `aotr_stability`, `naive + stability`). Với camera di động, tắt `static_orientation: false`.
 
 ---
 
-## 9. Config mới
+## Lưu trữ đợt trước (2026-11-18, WHAM / Hugging 002)
 
-```yaml
-fusion:
-  method: aotr                 # aotr | partwise
-  partwise:
-    depth_logit: {a, b, mu, sd}  # fit trên design, đóng băng
-    rotation_half_window: 4
-    sequence_stability: {...}    # giống aotr
-evaluation:
-  identity_mask:
-    path: [configs/identity_mask_hugging_002.json, configs/identity_mask_grappling2_043.json]
-    margin_mm: 10.0
-```
+Tóm tắt các quyết định và sửa lỗi nền tảng từ giai đoạn WHAM (được giữ nguyên trong codebase):
 
-Các script và kết quả thí nghiệm của đợt này (đăng ký trước, CSV kết quả) nằm trong `scratch/` cục bộ và **không** được đưa lên git.
+- **Tắt `anatomical_calibration`:** ước lượng chiều cao từ chuỗi khớp thiếu đỉnh đầu/gót (~12%) khiến scale chi phồng ×1.137 và làm MBLE tăng gấp đôi (`22.4 → 41.5 mm` trên 53/53 cặp Hugging). Đã khóa chiều dài xương bằng Master/baseline từng frame.
+- **Chuẩn hóa đánh giá Harmony4D:** mặc định `joint_set: coco17` (12 khớp thân + 5 điểm mặt từ đỉnh SMPL qua `fusion_pipeline/face.py`), `mpjpe_alignment: sequence` (1 phép xoay cố định/camera ưu tiên extrinsics COLMAP), và lọc frame tráo track bằng `evaluation.identity_mask` (`build_identity_mask.py`) + gán tên track bằng `preprocessing_data/label_persons.py`.
+- **Kết quả lịch sử trên Hugging 002 (WHAM, chấm cũ `priority1` + `frame`, held-out aria02 12 cặp, mask T=10 mm):**
+  - `WHAM mono`: PA 51.47 / MPJPE 64.91 / MBLE 22.43 / Accel 22.11
+  - `aotr`: PA 46.16 / MPJPE 58.54 / MBLE 22.43 / Accel 13.16
+  - `partwise` (depth-logit fit trên design aria01): PA 39.30 / MPJPE 47.98 / MBLE 22.43 / Accel 12.85 (phần lớn lợi thế nằm ở 3 cặp cam20 làm Master; trên chấm mới `sequence` MPJPE giữ nguyên ~113 mm do khóa hướng Master — nay đã được giải quyết bằng tầng `SO(3)` tách rời ở đợt 2026-12-01).
+- **Kết quả âm giai đoạn WHAM đã loại:** hiệu chỉnh offset khớp học trên aria01 (không tổng quát sang aria02, MPJPE tệ thêm 6–9 mm), chọn cứng view từng frame (không ổn định), siết góc chỉnh trong `aotr_3d` (không vượt `aotr` gốc), và các mô hình trọng số phi tuyến `sym_mlp` / `temporal_mlp` cho `partwise` (xem `docs/nonlinear_weight_fusion_results.md`, chưa thắng đồng thời `naive` trên cả PA và MPJPE).

@@ -46,10 +46,13 @@ fusion:
   # - convex_l2: tối ưu lồi liên hợp (Weighted Kabsch toàn thân + làm mượt gia tốc D2
   #             giải dải O(T) bằng solveh_banded + chiếu FK giữ chiều dài xương Master),
   #             chỉ hạ trọng số theo prior vật lý (nổ depth + che khuất mesh), không cần train.
-  method: aotr
+  method: convex_l2
   convex_l2:
     lambda_accel: 1.0          # phạt gia tốc bậc 2 (D2^T D2) giải đóng O(T)
     lambda_rot: 0.0            # làm mượt xoay SO(3) giữa frame kế tiếp (0 = Kabsch độc lập từng frame)
+    static_orientation: true   # dung hợp hướng toàn cục tách rời trên SO(3) bằng R_cam tĩnh (giữ nguyên PA & MBLE, kéo mạnh MPJPE)
+    lambda_ori_accel: 4.0      # phạt gia tốc D2 trên phép xoay toàn cục SO(3)
+    smooth_root: true          # làm mượt quỹ đạo tâm hông bằng D2 banded (bất biến PA/MPJPE/MBLE, giảm mạnh Accel camera-frame)
     use_prior: true            # hạ trọng số nổ depth (z >= 10m), che khuất mesh và confidence 2D (GVHMR/ViTPose)
     depth_outlier_weight: 0.05
     occluded_joint_weight: 0.15

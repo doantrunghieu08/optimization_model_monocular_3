@@ -53,10 +53,42 @@ def _project_fk(X, M, names, bones_idx):
     return out
 
 
+def _estimate_static_rotation(Mc, Sc, w_pair, inlier_deg=20.0):
+    """Zero-GT robust static camera rotation R_cam (Slave -> Master) via weighted medoid + IRLS."""
+    T = len(Mc)
+    fw = np.mean(w_pair, axis=1)
+    R_per = np.empty((T, 3, 3), dtype=float)
+    for t in range(T):
+        H = (w_pair[t, :, None] * Mc[t]).T @ Sc[t]
+        R_per[t] = _orthonormalize(H) if np.linalg.norm(H) > 1e-9 else kabsch_rotation(Sc[t], Mc[t])
+    good = np.where(fw >= max(1e-6, 0.25 * float(np.max(fw))))[0]
+    if len(good) < 3:
+        good = np.arange(T)
+    cands = good[::max(1, len(good) // 50)]
+    best_R, best_score = R_per[cands[0]], float("inf")
+    for idx in cands:
+        R0 = R_per[idx]
+        ang = np.degrees(np.arccos(np.clip((np.einsum("tij,ij->t", R_per[good], R0) - 1.0) / 2.0, -1.0, 1.0)))
+        score = float(np.sum(fw[good] * np.minimum(ang, 45.0)))
+        if score < best_score:
+            best_score, best_R = score, R0
+    R_cam = best_R
+    for _ in range(3):
+        ang = np.degrees(np.arccos(np.clip((np.einsum("tij,ij->t", R_per, R_cam) - 1.0) / 2.0, -1.0, 1.0)))
+        inl = fw * (ang <= inlier_deg)
+        if np.sum(inl) <= 1e-9:
+            inl = fw * np.exp(-(ang / max(inlier_deg, 1.0)) ** 2)
+        H = np.einsum("tj,tji,tjk->ik", w_pair * (inl[:, None] / max(float(np.max(inl)), 1e-9)), Mc, Sc)
+        if np.linalg.norm(H) > 1e-9:
+            R_cam = _orthonormalize(H)
+    return R_cam
+
+
 def _validate_config(config):
     cfg = dict(config or {})
     lambda_accel = float(cfg.get("lambda_accel", 1.0))
     lambda_rot = float(cfg.get("lambda_rot", 0.0))
+    lambda_ori_accel = float(cfg.get("lambda_ori_accel", 4.0))
     depth_w = float(cfg.get("depth_outlier_weight", 0.05))
     occ_w = float(cfg.get("occluded_joint_weight", 0.15))
     depth_ratio = float(cfg.get("depth_outlier_ratio", 1.5))
@@ -68,6 +100,8 @@ def _validate_config(config):
         raise ValueError(f"convex_l2.lambda_accel must be finite and >= 0, got {lambda_accel}")
     if not np.isfinite(lambda_rot) or lambda_rot < 0.0:
         raise ValueError(f"convex_l2.lambda_rot must be finite and >= 0, got {lambda_rot}")
+    if not np.isfinite(lambda_ori_accel) or lambda_ori_accel < 0.0:
+        raise ValueError(f"convex_l2.lambda_ori_accel must be finite and >= 0, got {lambda_ori_accel}")
     if not (np.isfinite(depth_w) and 0.0 < depth_w <= 1.0):
         raise ValueError(f"convex_l2.depth_outlier_weight must be in (0, 1], got {depth_w}")
     if not (np.isfinite(occ_w) and 0.0 < occ_w <= 1.0):
@@ -81,6 +115,9 @@ def _validate_config(config):
     return dict(
         lambda_accel=lambda_accel,
         lambda_rot=lambda_rot,
+        static_orientation=bool(cfg.get("static_orientation", True)),
+        lambda_ori_accel=lambda_ori_accel,
+        smooth_root=bool(cfg.get("smooth_root", True)),
         use_prior=bool(cfg.get("use_prior", True)),
         depth_outlier_weight=depth_w,
         occluded_joint_weight=occ_w,
@@ -204,6 +241,31 @@ def _fuse_segment(master_frames, slave_frames, opts, vis_master=None, vis_slave=
                      if c in shared_set and p in shared_set]
         X_world = _project_fk(X_world, M, shared, bones_idx)
 
+    if opts["static_orientation"] and T >= 2:
+        # ponytail: decoupled static-camera SO(3) orientation fusion — PA-MPJPE & MBLE strictly invariant,
+        # recovers global orientation from Slave on occluded/unobserved Master frames via banded D2 smoothing.
+        R_cam = _estimate_static_rotation(Mc, Sc, np.sqrt(aM * aS))
+        wm, ws = np.mean(aM, axis=1), np.mean(aS, axis=1)
+        DeltaR = np.einsum("ij,tkj->tik", R_cam, R)  # R_cam @ R[t]^T
+        rhs_R = wm[:, None, None] * np.eye(3)[None] + ws[:, None, None] * DeltaR
+        diag_r = np.maximum(wm + ws, 1e-6)
+        lo = opts["lambda_ori_accel"]
+        if lo > 0.0 and T >= 3:
+            ab_o = _d2t_d2_banded(T) * lo
+            ab_o[2, :] += diag_r
+            M_rot = solveh_banded(ab_o, rhs_R.reshape(T, 9), lower=False, overwrite_ab=True, overwrite_b=True).reshape(T, 3, 3)
+        else:
+            M_rot = rhs_R / diag_r[:, None, None]
+        Q = np.array([_orthonormalize(M_rot[t]) for t in range(T)], dtype=float)
+        X_world = np.einsum("tij,tkj->tki", Q, X_world - cm) + cm
+
+    if opts["smooth_root"] and la > 0.0 and T >= 3:
+        # ponytail: smooth raw pelvis translation with the same banded D2 penalty (PA/MPJPE/MBLE invariant, cuts camera-frame Accel jitter)
+        ab_r = ab_base.copy()
+        ab_r[2, :] += 1.0
+        cm_smooth = solveh_banded(ab_r, cm[:, 0, :], lower=False, overwrite_ab=True, overwrite_b=False)[:, None, :]
+        X_world = X_world + (cm_smooth - cm)
+
     out = []
     for t, m_frame in enumerate(master_frames):
         pose = {k: np.asarray(m_frame[k], dtype=float).tolist() for k in all_names}
@@ -217,6 +279,9 @@ def _fuse_segment(master_frames, slave_frames, opts, vis_master=None, vis_slave=
         "segments": 1,
         "lambda_accel": la,
         "lambda_rot": lr,
+        "static_orientation": opts["static_orientation"],
+        "lambda_ori_accel": opts["lambda_ori_accel"],
+        "smooth_root": opts["smooth_root"],
         "use_prior": opts["use_prior"],
         "fk_project": opts["fk_project"],
         "iterations": opts["iterations"],

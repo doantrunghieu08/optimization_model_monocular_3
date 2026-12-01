@@ -104,6 +104,41 @@ class ConvexL2FusionTests(unittest.TestCase):
         self.assertLess(max_diff(out[5], seg1[5]), 1e-9)
         self.assertLess(max_diff(out[6], seg2[0]), 1e-9)
 
+    def test_static_orientation_fixes_occluded_global_rotation_preserving_bones(self):
+        # 12 frames: first 8 clean (cam2 = rotate(+40 deg)), last 4 Master occluded & flipped +90 deg
+        clean_gt = [skeleton(depth=4.0, elbow_lift=0.05 * (t % 2)) for t in range(12)]
+        master = [p if t < 8 else rotate(p, 90) for t, p in enumerate(clean_gt)]
+        slave = [rotate(p, 40, shift=(0.8, 0.0, 0.5)) for p in clean_gt]
+        vis_m = [{} if t < 8 else {k: False for k in clean_gt[0]} for t in range(12)]
+        conf_m = [{k: [0, 0, 0.95] for k in clean_gt[0]} if t < 8 else {k: [0, 0, 0.0] for k in clean_gt[0]} for t in range(12)]
+        conf_s = [{k: [0, 0, 0.95] for k in clean_gt[0]} for _ in range(12)]
+        no_ori, _ = fuse_convex_l2(master, slave, {"static_orientation": False}, vis_master=vis_m, conf_master=conf_m, conf_slave=conf_s)
+        with_ori, diag = fuse_convex_l2(master, slave, {"static_orientation": True, "lambda_ori_accel": 2.0}, vis_master=vis_m, conf_master=conf_m, conf_slave=conf_s)
+        self.assertTrue(diag["static_orientation"])
+        err_no = np.mean([max_diff(no_ori[t], clean_gt[t]) for t in range(8, 12)])
+        err_with = np.mean([max_diff(with_ori[t], clean_gt[t]) for t in range(8, 12)])
+        self.assertLess(err_with, 0.25 * err_no)
+        for o, m in zip(with_ori, master):
+            o = {k: np.asarray(v) for k, v in o.items()}
+            for child, parent in _ordered_bones(m):
+                self.assertAlmostEqual(np.linalg.norm(o[child] - o[parent]), np.linalg.norm(m[child] - m[parent]), places=9)
+
+    def test_smooth_root_reduces_pelvis_accel_without_changing_local_pose(self):
+        master = [skeleton(depth=4.0 + 0.15 * (t % 2)) for t in range(16)]
+        slave = [skeleton(depth=4.0) for _ in range(16)]
+        raw, _ = fuse_convex_l2(master, slave, {"lambda_accel": 1.0, "smooth_root": False})
+        sm, diag = fuse_convex_l2(master, slave, {"lambda_accel": 1.0, "smooth_root": True})
+        self.assertTrue(diag["smooth_root"])
+        def pel_accel(seq):
+            arr = np.array([f["pelvis"] for f in seq])
+            return float(np.linalg.norm(arr[2:] - 2 * arr[1:-1] + arr[:-2], axis=-1).mean())
+        self.assertLess(pel_accel(sm), 0.35 * pel_accel(raw))
+        # Pelvis-centered local pose must be bit-exact invariant
+        for r, s in zip(raw, sm):
+            pr, ps = np.asarray(r["pelvis"]), np.asarray(s["pelvis"])
+            for k in r:
+                np.testing.assert_allclose(np.asarray(r[k]) - pr, np.asarray(s[k]) - ps, atol=1e-12)
+
     def test_invalid_inputs_raise_value_error(self):
         seq = [skeleton() for _ in range(4)]
         with self.assertRaises(ValueError):
