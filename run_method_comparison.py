@@ -23,6 +23,14 @@ from the segment's target_person (or --persons).
 Summarize (means, win counts, paired Wilcoxon, bootstrap CI):
   python run_method_comparison.py summarize --out output/method_comparison/hugging_002
 
+GVHMR input (configs/*_grappling2.yml) is detected from the pkl and takes the same arguments.
+Prepare it once, then run; results go to output_gvhmr/method_comparison/<sequence>[_ext]:
+  python -m preprocessing_data.label_persons configs/013_grappling2.yml --persons 2 \\
+      --data-dir inputs/drive_gvhmr
+  python build_identity_mask.py configs/013_grappling2.yml configs/identity_mask_013_grappling2.json
+  EXT=1 python run_method_comparison.py run --brute configs/013_grappling2.yml \\
+      --mask configs/identity_mask_013_grappling2.json --methods aotr naive adaptive_naive
+
 A method may carry parameter overrides for fusion.<method>, which is how a grid is run
 on a train split (each variant is its own row label and its own protocol hash):
   --methods aotr adaptive_naive adaptive_naive@confidence_power=2,jitter_scale=0.5
@@ -52,6 +60,9 @@ METRICS = ("pa", "mpjpe", "mble", "accel")
 REPORT_JOINTS = ("neck", "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
                  "left_wrist", "right_wrist", "left_hip", "right_hip",
                  "left_knee", "right_knee", "left_ankle", "right_ankle")
+# Frame accounting per pair from the evaluator's coverage.json (see evaluation_pipeline._write_coverage).
+COVERAGE_COLS = ("gt_frames", "master_track_frames", "slave_track_frames",
+                 "paired_frames", "mask_excluded", "evaluated")
 
 
 # ----------------------------------------------------------------------------- units
@@ -127,6 +138,92 @@ def unit_key(u):
     return (u["segment"], u["split"], u["person"], u["A"]["id"], u["B"]["id"])
 
 
+# ----------------------------------------------------------------------------- GVHMR input
+GVHMR_OUT_ROOT = ROOT / "output_gvhmr" / "method_comparison"  # never mixed with WHAM's output/
+
+
+def detect_input_model(units):
+    """'gvhmr' or 'wham', from the first camera's pkl (a GVHMR config also declares keypoints_2d)."""
+    from compat import is_gvhmr_payload, load_joblib_compat
+
+    camera = units[0]["A"]
+    pkl = _local_or(camera, "pkl")
+    if not (pkl and Path(str(pkl)).is_file()):
+        return "gvhmr" if camera.get("keypoints_2d") else "wham"
+    raw = load_joblib_compat(pkl)
+    entries = [raw, *(raw.values() if isinstance(raw, dict) else [])]
+    return "gvhmr" if any(is_gvhmr_payload(e) for e in entries) else "wham"
+
+
+def resolve_out_dir(out, input_model, units, ext):
+    if input_model != "gvhmr":
+        if not out:
+            raise SystemExit("--out is required")
+        return Path(out)
+    if not out:
+        sequences = sorted({u["sequence"] for u in units})
+        if len(sequences) != 1:
+            raise SystemExit(f"--out is required for several sequences: {sequences}")
+        return GVHMR_OUT_ROOT / (sequences[0] + ("_ext" if ext else ""))
+    resolved = Path(out).resolve()
+    if resolved == ROOT / "output" or ROOT / "output" in resolved.parents:
+        raise SystemExit(f"GVHMR results must not go under output/ (WHAM results): use "
+                         f"--out output_gvhmr/method_comparison/<name>, or omit --out")
+    return Path(out)
+
+
+def check_gvhmr_inputs(units, ext, allow_gvhmr_k=False):
+    """Stop before any fusion when an input is missing in a way that would NOT fail the pair
+    (AOTR silently drops to its 3D surrogate; EXT=1 silently skips a missing scale.npy), or
+    when the K shipped with GVHMR is not the size-based estimate (it may be real calibration,
+    which fusion must not use)."""
+    from compat import load_joblib_compat, parse_person_mapping, resolve_person_payload
+    from evaluation_pipeline.extrinsics import find_colmap_workplace
+    from preprocess_pipeline.calib import resolve_intrinsics
+
+    cameras = {}
+    for u in units:
+        for side in ("A", "B"):
+            cameras.setdefault((u["segment"], u[side]["id"]), (u, u[side]))
+    problems, checked_k = [], set()
+    for (segment, cam_id), (u, entry) in cameras.items():
+        where = f"{segment}/{cam_id}"
+        pkl = _local_or(entry, "pkl")
+        if not (pkl and Path(str(pkl)).is_file()):
+            problems.append(f"{where}: pkl is not on this machine")
+            continue
+        pkl = Path(str(pkl))
+        mapping = parse_person_mapping(pkl)
+        if not mapping:
+            problems.append(f"{where}: no person mapping next to {pkl.name}")
+        for pid in (entry.get("keypoints_2d") or {}):
+            if pid in mapping and not (pkl.parent / f"keypoints_2d_{pid}.npz").is_file():
+                problems.append(f"{where}: keypoints_2d_{pid}.npz missing next to the pkl")
+        if str(pkl) not in checked_k:
+            checked_k.add(str(pkl))
+            person = resolve_person_payload(load_joblib_compat(pkl), pkl_path=pkl, target_person=u["person"])
+            K = (person or {}).get("intrinsics")
+            video = _local_video(entry)
+            estimate, source = resolve_intrinsics(video, pkl, entry.get("image_size"))
+            if K is not None and source != "calib.txt" and not allow_gvhmr_k \
+                    and not np.allclose(np.asarray(K, float), np.asarray(estimate, float), rtol=0, atol=1.0):
+                problems.append(f"{where}: GVHMR K (f={K[0][0]:.1f}, c=({K[0][2]:.1f},{K[1][2]:.1f})) differs from "
+                                f"the size-based estimate (f={estimate[0][0]:.1f}); it may be real calibration "
+                                "(--allow-gvhmr-k only if you know it is not)")
+        if ext and not entry.get("extrinsic"):
+            try:
+                wp = find_colmap_workplace(u["gt_dir"], str(pkl))
+                if not (wp / "scale.npy").is_file():
+                    problems.append(f"{where}: EXT=1 but {wp / 'scale.npy'} is missing")
+            except FileNotFoundError:
+                problems.append(f"{where}: EXT=1 but no colmap/workplace/images.txt was found")
+    if problems:
+        shown = "\n  ".join(problems[:15]) + (f"\n  ... {len(problems) - 15} more" if len(problems) > 15 else "")
+        raise SystemExit(f"GVHMR inputs are not ready ({len(problems)} problem(s)):\n  {shown}\n"
+                         "Prepare them with: python -m preprocessing_data.label_persons <config.yml> "
+                         "--persons 2 --data-dir inputs/drive_gvhmr")
+
+
 # ----------------------------------------------------------------------------- scoring
 def _numeric(d):
     d = d[pd.to_numeric(d.Frame, errors="coerce").notna()].copy()
@@ -146,6 +243,11 @@ def score_eval_dir(eval_dir):
         for j in REPORT_JOINTS:
             if f"posed_{j}_mm" in d and f"fused_{j}_mm" in d:
                 out[f"{key}_{j}"] = (d[f"posed_{j}_mm"].mean(), d[f"fused_{j}_mm"].mean())
+    cov = e / "coverage.json"   # frame accounting written by the evaluator (report-only)
+    if cov.exists():
+        c = json.loads(cov.read_text(encoding="utf-8"))
+        for k in COVERAGE_COLS:
+            out[k] = c.get(k)
     for fname, col, key in (("MBLE_cam1.csv", "Frame_MBLE_mm", "mble"),
                             ("Accel_cam1.csv", "Frame_Accel_Error_mm_frame2", "accel")):
         d = _numeric(pd.read_csv(e / fname))
@@ -178,7 +280,13 @@ def cmd_run(a):
     units = build_units(brute, splits, a.persons, a.segments)
     methods = [(spec, *parse_method(spec)) for spec in a.methods]
     mine = units[a.worker::a.n_workers]
-    out_dir = Path(a.out)
+    from evaluation_pipeline.extrinsics import ext_enabled
+    ext = ext_enabled()
+    input_model = detect_input_model(units)
+    out_dir = resolve_out_dir(a.out, input_model, units, ext)
+    if input_model == "gvhmr":
+        check_gvhmr_inputs(units, ext, a.allow_gvhmr_k)
+        print(f"[compare w{a.worker}] GVHMR input, EXT={int(ext)}, results in {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
     out_csv = out_dir / f"results_w{a.worker}.csv"
     if a.fresh and out_csv.exists():  # start over, but never delete: move the old CSV aside
@@ -205,8 +313,6 @@ def cmd_run(a):
                          "word after it (e.g. 'summarize') is read as a mask path.")
     mask = {"path": a.mask, "margin_mm": a.mask_margin} if a.mask else None
     commit = _git_commit()
-    from evaluation_pipeline.extrinsics import ext_enabled
-    ext = ext_enabled()
     meta_path = out_dir / "run_meta.json"
     if rows and meta_path.exists():
         prev = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -222,7 +328,7 @@ def cmd_run(a):
             raise SystemExit(f"{out_dir} was run with a different {a.config} (config_sha {prev_sha} != {config_sha}). "
                              "Resuming would mix two parameter sets in one table: pass --fresh to rerun all "
                              "pairs (old CSVs are moved to <out>/old/), or use another --out.")
-    meta = {"commit": commit, "ext": ext, "config": a.config, "config_sha": config_sha,
+    meta = {"commit": commit, "ext": ext, "input_model": input_model, "config": a.config, "config_sha": config_sha,
             "brute": a.brute, "mask": a.mask,
             "mask_margin_mm": a.mask_margin, "splits": a.split, "methods": a.methods,
             "use_pair_modes": a.use_pair_modes, "units_total": len(units)}
@@ -240,6 +346,11 @@ def cmd_run(a):
                               "cam2_pkl": _local_or(B, "pkl"), "camera2_video": _local_video(B),
                               "ground_truth_dir": u["gt_dir"], "target_person": u["person"]})
         cfg["inputs"].pop("person_heights", None)
+        if input_model == "gvhmr":  # frame size of the K estimate (no video is needed)
+            for cam, entry in (("camera1", A), ("camera2", B)):
+                cfg["inputs"].pop(f"{cam}_image_size", None)
+                if entry.get("image_size"):
+                    cfg["inputs"][f"{cam}_image_size"] = entry["image_size"]
         for cam, entry in (("camera1", A), ("camera2", B)):  # YAML extrinsic (used only under EXT=1)
             cfg["inputs"].pop(f"{cam}_extrinsic", None)
             if entry.get("extrinsic"):
@@ -285,6 +396,9 @@ def cmd_run(a):
                     s = score_eval_dir(ec["paths"]["evaluation_output_dir"])
                     rec = {**rec_base, "method": method, "mask": tag, "frames": s["frames"],
                            "protocol": evaluation_protocol(vc)}
+                    for k in COVERAGE_COLS:
+                        if k in s:
+                            rec[k] = s[k]
                     for k in METRICS:
                         rec[f"{k}_mono"], rec[k] = s[k]
                     for k in ("pa", "mpjpe"):
@@ -621,7 +735,9 @@ def main():
     r = sub.add_parser("run")
     r.add_argument("--brute", required=True, help="brute-force segment config (cameras, GT dir)")
     r.add_argument("--config", default="configs/pipeline.yml")
-    r.add_argument("--out", required=True)
+    r.add_argument("--out", help="required for WHAM; GVHMR default: output_gvhmr/method_comparison/<sequence>[_ext]")
+    r.add_argument("--allow-gvhmr-k", action="store_true",
+                   help="GVHMR: accept a K_fullimg that differs from the size-based estimate")
     r.add_argument("--split", action="append", help="NAME=PERSON:camA,camB,... (repeatable)")
     r.add_argument("--persons", nargs="+", help="persons when no --split (default: segment target_person)")
     r.add_argument("--segments", nargs="+", help="only these segment names from --brute")
