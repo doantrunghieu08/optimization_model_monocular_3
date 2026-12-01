@@ -6,6 +6,7 @@ import numpy as np
 from fusion_pipeline.adaptive_naive import fuse_adaptive_naive
 from fusion_pipeline.aotr import optimize_aotr
 from fusion_pipeline.aotr_3d import optimize_aotr_3d
+from fusion_pipeline.executor import _mesh_visibility_enabled
 from test_aotr import _fixture
 from test_partwise import max_diff, skeleton
 
@@ -68,6 +69,26 @@ class AotrFixedAlphaTests(unittest.TestCase):
         _, diag = optimize_aotr_3d(M, S, config={"fixed_alpha": 0.5})
         self.assertTrue(diag["accepted_bones"])
         self.assertTrue(all(abs(b["alpha"] - 0.5) < 1e-9 or b["alpha"] < 0.5 for b in diag["accepted_bones"]))
+
+
+class AotrMeshVisibilitySwitchTests(unittest.TestCase):
+    """aotr@use_mesh_visibility=false: AOTR only, ray casting off; occlusion.enabled stays the default."""
+
+    @staticmethod
+    def _cfg(method, aotr=None, occlusion=True):
+        return {"method": method, "occlusion": {"enabled": occlusion}, "aotr": dict(aotr or {})}
+
+    def test_default_follows_occlusion_enabled(self):
+        self.assertTrue(_mesh_visibility_enabled(self._cfg("aotr")))
+        self.assertFalse(_mesh_visibility_enabled(self._cfg("aotr", occlusion=False)))
+
+    def test_switch_turns_mesh_visibility_off_for_aotr(self):
+        self.assertFalse(_mesh_visibility_enabled(self._cfg("aotr", {"use_mesh_visibility": False})))
+        self.assertTrue(_mesh_visibility_enabled(self._cfg("aotr", {"use_mesh_visibility": True})))
+
+    def test_switch_does_not_touch_other_methods(self):
+        for method in ("naive", "adaptive_naive", "partwise"):
+            self.assertTrue(_mesh_visibility_enabled(self._cfg(method, {"use_mesh_visibility": False})))
 
 
 if __name__ == "__main__":

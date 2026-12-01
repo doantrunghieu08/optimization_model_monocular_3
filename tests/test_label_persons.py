@@ -78,8 +78,16 @@ class SourceTests(unittest.TestCase):
             lp.resolve_source("", "x")
 
 
+def no_drive_folder(test):
+    """Drive IDs in these tests are zip/file IDs: never ask the real Drive for a folder listing."""
+    patcher = mock.patch.object(lp.gdrive_folder, "list_folder", return_value=[])
+    test.list_folder = patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class GtZipTests(unittest.TestCase):
     def setUp(self):
+        no_drive_folder(self)
         self.tmp = Path(tempfile.mkdtemp())
 
     def tearDown(self):
@@ -149,6 +157,7 @@ class YamlRunTests(unittest.TestCase):
     build_identity_mask.py (no other YAML file)."""
 
     def setUp(self):
+        no_drive_folder(self)
         self.tmp = Path(tempfile.mkdtemp()).resolve()  # macOS: /var -> /private/var
         self.data = self.tmp / "data"
         self.seq = self.data / "005_sword3"
