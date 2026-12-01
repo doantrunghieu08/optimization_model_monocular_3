@@ -9,12 +9,19 @@ cams={c["id"]:c for c in cfg["segments"][0]["cameras"]}
 J=np.load("models/smpl/J_regressor_body25.npy",allow_pickle=True); J=np.asarray(J.todense() if hasattr(J,"todense") else J)
 BODY=[1,2,3,4,5,6,7,8,9,10,11,12,13,14]  # neck..ankles
 def load(cam,person):
-    c=cams[cam]; w=load_joblib_compat(c["pkl_local"]); import os; t=load_joblib_compat(c.get("tracking_result_local") or os.path.join(os.path.dirname(c["pkl_local"]),"tracking_results.pth"))
-    pw=resolve_person_payload(w,c["pkl_local"],person); pt=resolve_person_payload(t,c["pkl_local"],person)
+    c=cams[cam]; w=load_joblib_compat(c["pkl_local"])
+    pw=resolve_person_payload(w,c["pkl_local"],person)
+    if pw.get("source_model")=="gvhmr":  # 2D: keypoints_2d_<pid>.npz (conf 0 on inpainted frames); no bbox
+        pt=pw["tracking_results_for_reproj"]
+        if pt is None: raise ValueError("GVHMR 2D keypoints missing next to the pkl")
+    else:
+        import os; t=load_joblib_compat(c.get("tracking_result_local") or os.path.join(os.path.dirname(c["pkl_local"]),"tracking_results.pth"))
+        pt=resolve_person_payload(t,c["pkl_local"],person)
     fid=np.asarray(pw["frame_ids"]).astype(int)
     X=np.einsum("jv,fvc->fjc",J,np.asarray(pw["verts"]))[:,BODY]          # camera frame, m
-    tf=np.asarray(pt["frame_id"]).astype(int); kp=np.asarray(pt["keypoints"]); bb=np.asarray(pt["bbox"])
-    conf={int(f):float(kp[i,:,2].mean()) for i,f in enumerate(tf)}; size={int(f):float(bb[i,2]) for i,f in enumerate(tf)}
+    tf=np.asarray(pt["frame_id"]).astype(int); kp=np.asarray(pt["keypoints"]); bb=pt.get("bbox")
+    conf={int(f):float(kp[i,:,2].mean()) for i,f in enumerate(tf)}
+    size={} if bb is None else {int(f):float(np.asarray(bb)[i,2]) for i,f in enumerate(tf)}
     R=extrinsic_from_config(c["extrinsic"],cam)[0] if c.get("extrinsic") else np.full((3,3),np.nan)
     return dict(fid=fid,X=X,conf=conf,size=size,R=R,pos=np.median(np.asarray(pw["trans"]),0))
 def pa(a,b):
@@ -46,9 +53,10 @@ for sp,(person,cl) in splits.items():
             out.append(dict(split=person,master=m,slave=s,n_common=len(common),
                 coverage_slave=len(B["fid"]),slave_conf=np.mean([B["conf"].get(f,np.nan) for f in common]) if common else np.nan,
                 master_conf=np.mean([A["conf"].get(f,np.nan) for f in common]) if common else np.nan,
-                slave_bbox=np.mean([B["size"][f] for f in common if f in B["size"]]) if common else np.nan,
+                slave_bbox=np.mean([B["size"][f] for f in common if f in B["size"]]) if common and B["size"] else np.nan,
                 slave_dist=float(np.linalg.norm(B["pos"])), view_angle=ang,
                 disagree_pa=dis, disagree_ext=np.mean(orient) if orient else np.nan,
                 slave_jitter=accel(B["X"]), master_jitter=accel(A["X"])))
     print(sp,"done",file=sys.stderr)
+import os; os.makedirs(os.path.dirname(sys.argv[1]) or ".",exist_ok=True)
 w=csv.DictWriter(open(sys.argv[1],"w"),fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
