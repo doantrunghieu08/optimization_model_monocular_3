@@ -76,6 +76,7 @@ import numpy as np
 import yaml
 
 from compat import load_joblib_compat
+from preprocessing_data import gdrive_folder
 from evaluation_pipeline.executor import (
     _compute_mpjpe_fixed_rotation, _compute_pa_mpjpe, _load_ground_truth,
     _parse_new_gt, _sequence_rotation,
@@ -90,6 +91,7 @@ DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{20,}")
 DRIVE_LINK = re.compile(r"drive\.google\.com/\S*?(?:/d/|[?&]id=)([A-Za-z0-9_-]{20,})")
 DRIVE_MARKER = ".drive_source.json"  # in exo/<cam id>/: Drive IDs of the kept pkl / video
 GT_MARKER = ".gt_source"             # in processed_data/: which zip poses3d/ was extracted from
+GT_PARTIAL = ".gt_partial"           # in processed_data/: Drive GT folder download in progress
 # YAML keys that may hold a Drive File ID; label_persons writes <key>_local (absolute path)
 # next to them, which build_identity_mask.py reads.
 LOCAL_KEYS = ("ground_truth_dir", "pkl", "video", "tracking_result")
@@ -452,6 +454,30 @@ def fetch_ground_truth(source, seq_dir):
         return ref
     poses_dir = seq_dir / "processed_data" / "poses3d"
     marker = poses_dir.parent / GT_MARKER
+    cached_zip = kind == "drive" and marker.is_file() and marker.read_text(encoding="utf-8") == f"drive:{ref}"
+    if kind == "drive" and not cached_zip:  # GVHMR configs: a folder of <frame>.npy instead of a zip
+        tag = f"drive-folder:{ref}"
+        if marker.is_file() and marker.read_text(encoding="utf-8") == tag and any(poses_dir.glob("*.npy")):
+            print(f"[cache] GT: reuse {config_path_str(poses_dir)}")
+            return poses_dir
+        entries = gdrive_folder.list_folder(ref)
+        if entries:
+            if marker.is_file():  # extracted from another source: replace it
+                shutil.rmtree(poses_dir, ignore_errors=True)
+                marker.unlink()
+            elif poses_dir.exists() and not (poses_dir.parent / GT_PARTIAL).is_file():
+                raise FileExistsError(f"{poses_dir} exists but was not downloaded by label_persons; "
+                                      "use another --data-dir")
+            poses_dir.parent.mkdir(parents=True, exist_ok=True)
+            partial = poses_dir.parent / GT_PARTIAL
+            if partial.is_file() and partial.read_text(encoding="utf-8") != tag:
+                shutil.rmtree(poses_dir, ignore_errors=True)
+            partial.write_text(tag, encoding="utf-8")  # an interrupted download can be resumed
+            gdrive_folder.fetch_gt_folder(entries, poses_dir)
+            marker.write_text(tag, encoding="utf-8")
+            partial.unlink()
+            print(f"[gt] kept {config_path_str(poses_dir)}")
+            return poses_dir
     if kind == "drive":
         tag = f"drive:{ref}"
     else:
@@ -614,7 +640,10 @@ def load_config(config_path):
                 raise ValueError(f"{where}: camera {cam_id} has another pkl than in an earlier "
                                  "segment with the same ground_truth_dir")
             seq["cameras"][cam_id] = {"id": cam_id, "pkl": pkl, "video": optional_source(cam.get("video")),
-                                      "tracking": optional_source(cam.get("tracking_result"))}
+                                      "tracking": optional_source(cam.get("tracking_result")),
+                                      "keypoints_2d": cam.get("keypoints_2d") or {}}
+        if seg.get("colmap_dir"):
+            seq["colmap_dir"] = str(seg["colmap_dir"])
     sequences, used = [], set()
     for seq in groups.values():
         name, k = seq["name"], 2
@@ -926,6 +955,30 @@ def _attach_tracking(cam, pkl, own_pkl, cam_dir, wham_frames, local, entry):
                   "tracking_results of this video? AOTR falls back to the 3D surrogate")
 
 
+def place_keypoints_2d(sources, pkl, cam_dir, cam_id, own_pkl):
+    """GVHMR: put each person's 2D keypoints next to the pkl as keypoints_2d_<person_id>.npz,
+    the name compat._find_gvhmr_2d_tracking looks for. -> {person_id: path}"""
+    if not isinstance(sources, dict):
+        raise ValueError("keypoints_2d must map person_id (p0, p1, ...) to a path or Drive ID")
+    placed = {}
+    for pid, value in sources.items():
+        if not re.fullmatch(r"\w+", str(pid)):
+            raise ValueError(f"invalid person id {pid!r} in keypoints_2d")
+        kind, ref = resolve_source(value, f"{cam_id}.keypoints_2d.{pid}")
+        dest = Path(pkl).parent / f"keypoints_2d_{pid}.npz"
+        if not own_pkl:  # a local pkl folder is only read
+            if kind == "local" and ref.resolve() == dest.resolve():
+                placed[pid] = dest
+                continue
+            raise ValueError(f"{cam_id}: pkl is a local file; copy {dest.name} next to it yourself")
+        if kind == "drive":
+            placed[pid] = fetch_drive_file(ref, cam_dir, cam_id, f"keypoints_2d_{pid}", dest=dest)
+        else:
+            shutil.copy2(ref, dest)
+            placed[pid] = dest
+    return placed
+
+
 def _brute_force_runs(config_path):
     segs = (yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}).get("segments") or []
     per = [(s.get("name"), s.get("target_person"), len(s.get("cameras") or [])) for s in segs]
@@ -964,6 +1017,13 @@ def run_config(config_path, persons=None, margin_mm=10.0, max_pa_mm=120.0, min_v
             gt = labeller.load_gt(truth_dir, seq["persons"])
             local[seq["gt"]] = truth_dir
             report["local_ground_truth"] = config_path_str(truth_dir)
+            if seq.get("colmap_dir") and not Path(seq["colmap_dir"]).exists():  # needed by EXT=1
+                try:
+                    report["local_colmap"] = config_path_str(gdrive_folder.fetch_colmap(seq["colmap_dir"], seq_dir))
+                except Exception as exc:
+                    failed.append(f"{seq['name']} (colmap)")
+                    report["colmap_error"] = f"{type(exc).__name__}: {exc}"
+                    print(f"[label] ERROR COLMAP of {seq['name']}: {type(exc).__name__}: {exc}")
         except Exception as exc:  # GT download / extraction / loading
             failed.append(f"{seq['name']} (GT)")
             report["error"] = f"{type(exc).__name__}: {exc}"
@@ -981,6 +1041,15 @@ def run_config(config_path, persons=None, margin_mm=10.0, max_pa_mm=120.0, min_v
                 raw = load_joblib_compat(pkl)
                 print(f"[label]   {len(raw)} WHAM tracks in {pkl.name}")
                 tracks = labeller.label(raw, gt, seq["persons"])
+                if cam.get("keypoints_2d"):
+                    try:
+                        placed = place_keypoints_2d(cam["keypoints_2d"], pkl, cam_dir, cam["id"],
+                                                    cam["pkl"][0] == "drive")
+                        entry["keypoints_2d"] = {k: config_path_str(v) for k, v in placed.items()}
+                    except Exception as exc:
+                        failed.append(f"{seq['name']}/{cam['id']} (keypoints_2d)")
+                        entry["keypoints_2d_error"] = f"{type(exc).__name__}: {exc}"
+                        print(f"[label]   ERROR {cam['id']} keypoints_2d: {type(exc).__name__}: {exc}")
                 wham_frames = {str(tid): set(_as_numpy(t["frame_ids"]).astype(int).reshape(-1).tolist())
                                for tid, t in raw.items() if isinstance(t, dict) and "frame_ids" in t}
                 del raw
@@ -994,7 +1063,7 @@ def run_config(config_path, persons=None, margin_mm=10.0, max_pa_mm=120.0, min_v
                 entry["error"] = f"{type(exc).__name__}: {exc}"
                 print(f"[label]   ERROR {cam['id']}: {type(exc).__name__}: {exc}")
                 pkl = None
-            if cam["tracking"] is not None and pkl is not None:
+            if cam["tracking"] is not None and pkl is not None and not cam.get("keypoints_2d"):
                 try:
                     _attach_tracking(cam, pkl, cam["pkl"][0] == "drive", cam_dir, wham_frames, local, entry)
                 except Exception as exc:
