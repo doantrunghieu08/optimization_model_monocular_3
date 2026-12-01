@@ -141,6 +141,12 @@ def run_pose_export(config: dict) -> None:
     cam1_tracking_frame_ids = _resolve_tracking_frame_ids(cam1_data)
     cam2_tracking_frame_ids = _resolve_tracking_frame_ids(cam2_data)
 
+    # Report-only: which frames each camera's track covers (read by the evaluator for coverage.json).
+    write_json(output_dir / "track_frames.json", {
+        "camera1": None if cam1_tracking_frame_ids is None else [int(f) for f in cam1_tracking_frame_ids],
+        "camera2": None if cam2_tracking_frame_ids is None else [int(f) for f in cam2_tracking_frame_ids],
+    })
+
     offset, _ = resolve_selected_offset_from_camera_profile(config)
     if cam1_tracking_frame_ids is not None and cam2_tracking_frame_ids is not None:
         common_frame_ids = sorted(set(cam1_tracking_frame_ids) & set(cam2_tracking_frame_ids))
