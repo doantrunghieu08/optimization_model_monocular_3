@@ -33,3 +33,11 @@ brute_force_report.csv
 *.weights
 *.h5
 *.pkl
+
+# GVHMR results (kept apart from the WHAM results in output/)
+output_gvhmr/
+
+# Không đưa vào git (CLAUDE.md): môi trường Python, dữ liệu, checkpoint lớn
+venv311/
+inputs/
+models/*.pth.tar
