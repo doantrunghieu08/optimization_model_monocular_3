@@ -7,12 +7,39 @@ segments:
   ground_truth_dir_2d: 131beQMnQsRMsGv5otRSJiEbAZLun1x3w
   colmap_dir: 1XgvZgHBrnNxm3n0TGu07RuvriNmJdbC6
   cameras:
+  - id: cam01
+    pkl: 1plY7q46kGwsLSH7jm0uIHiItB8UXp72q
+    tracking_result: 14a5VFOrXwlXwCIWjvn-cIcImbPJlZRPn
+    keypoints_2d:
+      p0: 1LCnd7A2k_aWNVE3V0kTawgJybRi0ePi-
+      p1: 1OCvWHFji76-L36ScEeLbRa_Sq8qls-m8
+    image_size:
+    - 3840
+    - 2160
+  - id: cam02
+    pkl: 1oFpvJHyp8Uu1cCJ-Wx6Rz_jSJJtVTqlz
+    tracking_result: 17BnjJMxHIlnzDi-4wKj5ohlH3Vu9kOaJ
+    keypoints_2d:
+      p0: 1JII-nZydn2jGv-0-AQSzXfgNhSC4gomT
+      p1: 1Fl8FeaejwymZNhVk4fLnb8PtywnoAwYK
+    image_size:
+    - 3840
+    - 2160
   - id: cam03
     pkl: 19Skqv_r3wN9iuzndzyw8CklvadCxvmng
     tracking_result: 1cdRbkgL75YryTCAmnFo3gIamGLC6YofT
     keypoints_2d:
       p0: 17PXzbwvnGkf0LNOrtEC3wjy9nAVTCtDT
       p1: 16c0ho-tZ-xkP41HwXMCkYJAWPZP-as7Y
+    image_size:
+    - 3840
+    - 2160
+  - id: cam04
+    pkl: 1xy4W6_r7VgYnxXOwXzbZIgfrzbgQNBhp
+    tracking_result: 1VHEOe_xzwyjLKSpW5q_ScNAwqIIzzDkq
+    keypoints_2d:
+      p0: 1ZvEozKMYUJwLv1hqIN3hOmgeLSVUqVbA
+      p1: 1cfh24pV5TmSLJDipHJmz65yqIsOr6OYz
     image_size:
     - 3840
     - 2160
@@ -40,6 +67,15 @@ segments:
     keypoints_2d:
       p0: 1-B0wCzllNG2PSeDW9P9xzMAXeeqzTvu7
       p1: 19uL122cELCig_6tjZJR-V4FOqNhUz9zn
+    image_size:
+    - 3840
+    - 2160
+  - id: cam08
+    pkl: 1dPzVjIw2-9olB4G3N0muS3FjhDsb-geF
+    tracking_result: 1p5uJD6kGNj9GcJMuoacYRHOvd9A1WJ9v
+    keypoints_2d:
+      p0: 1htPWQS4m-bD7sY6K67wKUwPEpmVyS2YP
+      p1: 1tW3OlKFuhKepqoXiCVKAtcVBxXwy4vlB
     image_size:
     - 3840
     - 2160
@@ -130,6 +166,15 @@ segments:
     keypoints_2d:
       p0: 12BYr1rfWnVFTXWsH-lFQeQuqN_q3jiQK
       p1: 1Q6EruBeqmmelhlZQQZ2aXb69FDa4Pcx_
+    image_size:
+    - 3840
+    - 2160
+  - id: cam19
+    pkl: 1PLWFx6NsHEVqZ6k5hYBtdodRauLQIp0r
+    tracking_result: 1kK1SXGbKLm6ismAQh6fDU5vrCaBEk9y_
+    keypoints_2d:
+      p0: 1lHrSfado8rEOvzKItmVdIrpNZRPbb5ow
+      p1: 1cVyo4fwOFsIULt827p7o_2GD1Mtbyq5T
     image_size:
     - 3840
     - 2160
