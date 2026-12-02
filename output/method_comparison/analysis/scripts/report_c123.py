@@ -8,6 +8,9 @@
       (b) HOE = MPJPE(khung camera, extrinsic thật, EXT=1) - MPJPE(xoay khớp theo GT, EXT=0), cùng cặp.
 
 Chỉ dùng hàng status=ok, mask=masked, method in (aotr, naive, adaptive_naive).
+--main <pp> thay aotr bằng phương pháp chính khác (mặc định aotr), vd. --main convex_l2: mọi bảng so
+<pp> với naive / adaptive_naive, và các nhãn khác (vd. convex_l2@static_orientation=false) vào ABLATION
+so với <pp>. Nhãn "AOTR" trong bảng đổi theo; với --gvhmr, --txt mặc định là report_all_<pp>.txt.
 Các master có MPJPE mono > 3 x trung vị của sequence bị loại khỏi MPJPE (dấu hiệu extrinsic sai),
 PA vẫn giữ (PA căn Procrustes nên không phụ thuộc extrinsic).
 
@@ -55,8 +58,27 @@ Ví dụ chỉ định tay:
 import argparse, collections, csv, glob, json, os, sys
 import numpy as np
 
-METHODS = ("aotr", "naive", "adaptive_naive")
 BASES = ("naive", "adaptive_naive")
+# Phương pháp chính (cột đầu của mọi bảng, mốc so của ABLATION); đổi bằng --main (set_main).
+MAIN = "aotr"
+METHODS = (MAIN,) + BASES
+LBL = "AOTR"   # nhãn trong câu chữ của report
+INPUT_LBL = "WHAM"   # mô hình đầu vào (mono), "GVHMR" khi --gvhmr
+SHORT = {"convex_l2": "convex"}   # tên ngắn cho tiêu đề cột hẹp
+
+
+def set_main(name):
+    global MAIN, METHODS, LBL
+    if name in BASES:
+        raise SystemExit(f"--main {name}: phải khác hai baseline {BASES}")
+    MAIN, METHODS = name, (name,) + BASES
+    LBL = "AOTR" if name == "aotr" else name
+
+
+def head(w):
+    """Tên phương pháp chính cho tiêu đề cột rộng w ký tự, chừa ít nhất một dấu cách với cột trước."""
+    name = MAIN if len(MAIN) < w else SHORT.get(MAIN, MAIN)
+    return name[:w - 1]
 METRICS = ("pa", "mpjpe", "mble", "accel")
 TAU = 1.0
 OUTLIER_FACTOR = 3.0
@@ -108,7 +130,7 @@ def load_dir(d, mask="masked", quiet=False):
 def mpjpe_outlier_masters(data):
     per = collections.defaultdict(list)
     for k, v in data.items():
-        per[k[:2]].append(v["aotr"]["mpjpe_mono"])
+        per[k[:2]].append(v[MAIN]["mpjpe_mono"])
     med = {c: float(np.median(x)) for c, x in per.items()}
     seq_med = float(np.median(list(med.values())))
     return {c: m for c, m in med.items() if m > OUTLIER_FACTOR * seq_med}, seq_med
@@ -184,11 +206,11 @@ def load_frame_cov(d, keys):
     Bản runner mới ghi cột coverage (từ coverage.json của evaluator): G = frame có GT của người đó,
     M/S = frame có GT mà track master/slave phủ, P = frame cả 2 track phủ và có GT, X = bị identity
     mask loại, E = được chấm. Dữ liệu cũ chỉ có 'frames' của hàng masked (E) và unmasked (= P),
-    nên X = P - E còn G, M, S = None (N/A). Lấy hàng aotr (mọi pp chấm cùng tập frame)."""
+    nên X = P - E còn G, M, S = None (N/A). Lấy hàng của pp chính (mọi pp chấm cùng tập frame)."""
     rows = {}
     for f in sorted(glob.glob(f"{d}/results_w*.csv")):
         for r in csv.DictReader(open(f)):
-            if r.get("status") != "ok" or r.get("method") != "aotr":
+            if r.get("status") != "ok" or r.get("method") != MAIN:
                 continue
             k = (r["person"], r["master"], r["slave"])
             if k in keys:
@@ -256,7 +278,7 @@ def frame_cov_table(name, cov, out):
     """Độ phủ frame của một sequence, theo người và tổng."""
     out(f"\n### ĐỘ PHỦ FRAME — {name}")
     if not cov:
-        out("  (không có hàng aotr masked để đếm frame)")
+        out(f"  (không có hàng {MAIN} masked để đếm frame)")
         return
     out(FCOV_HEAD)
     by_p = collections.defaultdict(list)
@@ -342,14 +364,14 @@ def abs_table(title, datasets, out):
     """datasets: [(name, data, excl)]. Sai số tuyệt đối (mm) + MACRO."""
     out(f"\n### {title}: sai số tuyệt đối (mm), thấp hơn = tốt hơn")
     out(f"  {'sequence':18s}{'n':>5s} |" + "|".join(f"{m.upper():^36s}" for m in METRICS))
-    out(f"  {'':18s}{'':5s} |" + "|".join("".join(f"{x:>9s}" for x in ("mono", "aotr", "naive", "adapt"))
+    out(f"  {'':18s}{'':5s} |" + "|".join("".join(f"{x:>9s}" for x in ("mono", head(9), "naive", "adapt"))
                                            for _ in METRICS))
     per = {}
     for name, data, excl in datasets:
         cells, row = [], {}
         for met in METRICS:
             ks = [k for k in data if not (met == "mpjpe" and k[:2] in excl)]
-            mono = np.mean([data[k]["aotr"][met + "_mono"] for k in ks])
+            mono = np.mean([data[k][MAIN][met + "_mono"] for k in ks])
             vals = [mono] + [np.mean([data[k][m][met + "_mono"] - data[k][m][met] for k in ks]) for m in METHODS]
             row[met] = vals
             cells.append("".join(f"{v:9.2f}" for v in vals))
@@ -371,9 +393,9 @@ def macro_c1(datasets, out):
         out(f"  {met.upper()}")
         for crit, hi_better in (("MG", True), ("WG10", True), ("HR1", False)):
             avg = {m: np.mean([res[n][m][crit] for n in res]) for m in METHODS}
-            wins = {b: sum((res[n]["aotr"][crit] > res[n][b][crit]) if hi_better else
-                           (res[n]["aotr"][crit] < res[n][b][crit]) for n in res) for b in BASES}
-            out(f"    {crit:5s} " + "  ".join(f"{m} {avg[m]:+7.2f}" for m in METHODS) + "   | AOTR tốt hơn "
+            wins = {b: sum((res[n][MAIN][crit] > res[n][b][crit]) if hi_better else
+                           (res[n][MAIN][crit] < res[n][b][crit]) for n in res) for b in BASES}
+            out(f"    {crit:5s} " + "  ".join(f"{m} {avg[m]:+7.2f}" for m in METHODS) + f"   | {LBL} tốt hơn "
                 + ", ".join(f"{b} ở {wins[b]}/{len(res)} seq" for b in BASES))
 
 
@@ -396,8 +418,8 @@ def mask_table(name, M, U, excl, out, boot=True):
         ks = _mask_keys(M, U, excl, met)
         if not ks:
             continue
-        out(f"  {met.upper()} n={len(ks)} cặp có cả 2 bản; mono masked {np.mean([M[k]['aotr'][met + '_mono'] for k in ks]):.2f}"
-            f" | unmasked {np.mean([U[k]['aotr'][met + '_mono'] for k in ks]):.2f} mm")
+        out(f"  {met.upper()} n={len(ks)} cặp có cả 2 bản; mono masked {np.mean([M[k][MAIN][met + '_mono'] for k in ks]):.2f}"
+            f" | unmasked {np.mean([U[k][MAIN][met + '_mono'] for k in ks]):.2f} mm")
         out(f"    {'method':15s}{'MG m':>8s}{'MG u':>8s}{'WG10 m':>8s}{'WG10 u':>8s}{'HR@1 m':>8s}{'HR@1 u':>8s}")
         for m in METHODS:
             a, b = metrics([M[k][m][met] for k in ks]), metrics([U[k][m][met] for k in ks])
@@ -414,13 +436,13 @@ def mask_table(name, M, U, excl, out, boot=True):
                 x, y = metrics(rows[:, 0]), metrics(rows[:, bi])
                 return [x["MG"] - y["MG"], x["WG10"] - y["WG10"], x["HR1"] - y["HR1"]]
             o, lo, hi = cluster_bootstrap(cl, delta, B=1000)
-            dm = metrics([M[k]["aotr"][met] for k in ks])["MG"] - metrics([M[k][bname][met] for k in ks])["MG"]
-            out(f"    unmasked AOTR − {bname:15s} ΔMG {o[0]:+.2f} [{lo[0]:+.2f},{hi[0]:+.2f}]{sig(lo[0], hi[0]):3s}"
+            dm = metrics([M[k][MAIN][met] for k in ks])["MG"] - metrics([M[k][bname][met] for k in ks])["MG"]
+            out(f"    unmasked {LBL} − {bname:15s} ΔMG {o[0]:+.2f} [{lo[0]:+.2f},{hi[0]:+.2f}]{sig(lo[0], hi[0]):3s}"
                 f" ΔWG10 {o[1]:+.2f} [{lo[1]:+.2f},{hi[1]:+.2f}]{sig(lo[1], hi[1]):3s}"
                 f" ΔHR@1 {o[2]:+.1f} [{lo[2]:+.1f},{hi[2]:+.1f}]{sig(lo[2], hi[2], False):3s}"
                 f" (masked ΔMG {dm:+.2f})")
     out("    (m = masked, u = unmasked; gain > 0 = fusion tốt hơn mono; CI95 bootstrap theo cụm (person, master);"
-        " * = AOTR tốt hơn có ý nghĩa; kết luận vững nếu dấu Δ giữ nguyên khi bỏ mask)")
+        f" * = {LBL} tốt hơn có ý nghĩa; kết luận vững nếu dấu Δ giữ nguyên khi bỏ mask)")
 
 
 def mask_macro(pairs, out):
@@ -441,11 +463,11 @@ def mask_macro(pairs, out):
         for crit, hi_better in (("MG", True), ("WG10", True), ("HR1", False)):
             avg = lambda m, v: np.mean([res[n][(m, v)][crit] for n in res])
             better = lambda x, y: x > y if hi_better else x < y
-            wins = {(b, v): sum(better(res[n][("aotr", v)][crit], res[n][(b, v)][crit]) for n in res)
+            wins = {(b, v): sum(better(res[n][(MAIN, v)][crit], res[n][(b, v)][crit]) for n in res)
                     for b in BASES for v in "mu"}
             f = (lambda x: f"{x:6.1f}%") if crit == "HR1" else (lambda x: f"{x:+7.2f}")
             out(f"    {crit:5s} " + "  ".join(f"{m} {f(avg(m, 'm'))}/{f(avg(m, 'u'))}" for m in METHODS)
-                + "   | AOTR thắng (m/u) " + ", ".join(f"{b} {wins[(b, 'm')]}/{wins[(b, 'u')]} của {len(res)}" for b in BASES))
+                + f"   | {LBL} thắng (m/u) " + ", ".join(f"{b} {wins[(b, 'm')]}/{wins[(b, 'u')]} của {len(res)}" for b in BASES))
     out("    (mỗi ô: masked/unmasked)")
 
 
@@ -454,7 +476,7 @@ def c1(name, data, excl, out):
     out(f"\n### C1 — {name}")
     for met in METRICS:
         keys = [k for k in data if not (met == "mpjpe" and k[:2] in excl)]
-        mono = np.mean([data[k]["aotr"][met + "_mono"] for k in keys])
+        mono = np.mean([data[k][MAIN][met + "_mono"] for k in keys])
         out(f"  {met.upper():6s} n={len(keys)} cặp, mono {mono:.2f}")
         out(f"    {'method':15s}{'MG':>8s}{'WG10':>8s}{'HR@0':>8s}{'HR@1':>8s}{'HBR':>8s}")
         for m in METHODS:
@@ -471,15 +493,15 @@ def c1(name, data, excl, out):
                 a, c = metrics(rows[:, 0]), metrics(rows[:, bi])
                 return [a["MG"] - c["MG"], a["WG10"] - c["WG10"], a["HR1"] - c["HR1"]]
             o, lo, hi = cluster_bootstrap(cl, delta)
-            out(f"    AOTR − {b:15s} ΔMG {o[0]:+.2f} [{lo[0]:+.2f},{hi[0]:+.2f}]{sig(lo[0], hi[0]):3s}"
+            out(f"    {LBL} − {b:15s} ΔMG {o[0]:+.2f} [{lo[0]:+.2f},{hi[0]:+.2f}]{sig(lo[0], hi[0]):3s}"
                 f" ΔWG10 {o[1]:+.2f} [{lo[1]:+.2f},{hi[1]:+.2f}]{sig(lo[1], hi[1]):3s}"
                 f" ΔHR@1 {o[2]:+.1f} [{lo[2]:+.1f},{hi[2]:+.1f}]{sig(lo[2], hi[2], False)}")
         if met == "pa":
             for b in BASES:
-                a_only = sum(data[k]["aotr"]["pa"] < 0 <= data[k][b]["pa"] for k in keys)
-                b_only = sum(data[k][b]["pa"] < 0 <= data[k]["aotr"]["pa"] for k in keys)
-                out(f"    cặp PA hỏng: chỉ AOTR {a_only}, chỉ {b} {b_only}")
-    out("    (* = có ý nghĩa, CI95 bootstrap theo cụm (person, master) không chứa 0, cùng chiều có lợi cho AOTR;"
+                a_only = sum(data[k][MAIN]["pa"] < 0 <= data[k][b]["pa"] for k in keys)
+                b_only = sum(data[k][b]["pa"] < 0 <= data[k][MAIN]["pa"] for k in keys)
+                out(f"    cặp PA hỏng: chỉ {LBL} {a_only}, chỉ {b} {b_only}")
+    out(f"    (* = có ý nghĩa, CI95 bootstrap theo cụm (person, master) không chứa 0, cùng chiều có lợi cho {LBL};"
         " (-)/(+) = có ý nghĩa nhưng ngược chiều)")
 
 
@@ -495,7 +517,7 @@ def joint_stats(data, excl, met, j):
     keys = _jkeys(data, excl, met, j)
     if not keys:
         return None
-    r = {"n": len(keys), "mono": float(np.mean([data[k]["aotr"][f"{met}@{j}_mono"] for k in keys]))}
+    r = {"n": len(keys), "mono": float(np.mean([data[k][MAIN][f"{met}@{j}_mono"] for k in keys]))}
     for m in METHODS:
         g = np.array([data[k][m][f"{met}@{j}"] for k in keys])
         r[m], r["HR1_" + m] = float(g.mean()), float(100 * (g < -TAU).mean())
@@ -504,22 +526,22 @@ def joint_stats(data, excl, met, j):
 
 def joint_table(name, data, excl, out, boot=True):
     """MPJPE / PA theo từng khớp: mono (mm), gain MG của từng pp, HR@1, Δ AOTR−baseline (CI cụm)."""
-    if not any(f"pa@{j}" in v["aotr"] for v in data.values() for j in JOINTS):
+    if not any(f"pa@{j}" in v[MAIN] for v in data.values() for j in JOINTS):
         out(f"\n### C1-J — {name}: CHƯA có số liệu theo khớp (kết quả chạy trước khi runner ghi cột "
             f"<met>_<joint>; chạy lại run_method_comparison bản mới)")
         return
-    out(f"\n### C1-J — {name}: theo khớp (mono = sai số WHAM mm; gain = mono − fused, > 0 là tốt hơn; "
+    out(f"\n### C1-J — {name}: theo khớp (mono = sai số {INPUT_LBL} mm; gain = mono − fused, > 0 là tốt hơn; "
         f"neck = trung điểm 2 vai, không tính vào trung bình chính)")
     for met in JMETRICS:
         out(f"  {met.upper()}")
-        out(f"    {'joint':15s}{'n':>5s}{'mono':>8s}{'aotr':>8s}{'naive':>8s}{'adapt':>8s}"
+        out(f"    {'joint':15s}{'n':>5s}{'mono':>8s}{head(8):>8s}{'naive':>8s}{'adapt':>8s}"
             f"{'HR1 a/n/ad %':>17s}   {'Δ vs naive':>14s}  {'Δ vs adapt':>14s}")
         for j in JOINTS:
             st = joint_stats(data, excl, met, j)
             if st is None:
                 out(f"    {j:15s}  (không có)"); continue
-            line = (f"    {j:15s}{st['n']:5d}{st['mono']:8.1f}{st['aotr']:+8.2f}{st['naive']:+8.2f}"
-                    f"{st['adaptive_naive']:+8.2f}  {st['HR1_aotr']:4.1f}/{st['HR1_naive']:4.1f}/{st['HR1_adaptive_naive']:4.1f}")
+            line = (f"    {j:15s}{st['n']:5d}{st['mono']:8.1f}{st[MAIN]:+8.2f}{st['naive']:+8.2f}"
+                    f"{st['adaptive_naive']:+8.2f}  {st['HR1_' + MAIN]:4.1f}/{st['HR1_naive']:4.1f}/{st['HR1_adaptive_naive']:4.1f}")
             if boot:
                 by = collections.defaultdict(list)
                 for k in _jkeys(data, excl, met, j):
@@ -530,7 +552,7 @@ def joint_table(name, data, excl, out, boot=True):
                     line += f"   {o[0]:+6.2f}{sig(lo[0], hi[0]):3s}    "
             out(line)
     if boot:
-        out("    (Δ = gain AOTR − gain baseline, mm; * = CI95 bootstrap theo cụm (person, master) > 0, (-) = < 0)")
+        out(f"    (Δ = gain {LBL} − gain baseline, mm; * = CI95 bootstrap theo cụm (person, master) > 0, (-) = < 0)")
 
 
 def joint_macro(datasets, out):
@@ -547,14 +569,14 @@ def joint_macro(datasets, out):
     out("\n### C1-J MACRO: theo khớp, mỗi sequence trọng số bằng nhau")
     for met in JMETRICS:
         out(f"  {met.upper()}")
-        out(f"    {'joint':15s}{'seq':>4s}{'mono':>8s}{'aotr':>8s}{'naive':>8s}{'adapt':>8s}   AOTR thắng naive / adapt")
+        out(f"    {'joint':15s}{'seq':>4s}{'mono':>8s}{head(8):>8s}{'naive':>8s}{'adapt':>8s}   {LBL} thắng naive / adapt")
         for j in JOINTS:
             per = res.get((met, j))
             if not per:
                 continue
             avg = {c: float(np.mean([v[c] for v in per.values()])) for c in ("mono",) + METHODS}
-            wins = [sum(v["aotr"] > v[b] for v in per.values()) for b in BASES]
-            out(f"    {j:15s}{len(per):4d}{avg['mono']:8.1f}{avg['aotr']:+8.2f}{avg['naive']:+8.2f}"
+            wins = [sum(v[MAIN] > v[b] for v in per.values()) for b in BASES]
+            out(f"    {j:15s}{len(per):4d}{avg['mono']:8.1f}{avg[MAIN]:+8.2f}{avg['naive']:+8.2f}"
                 f"{avg['adaptive_naive']:+8.2f}   {wins[0]}/{len(per)} , {wins[1]}/{len(per)}")
 
 
@@ -586,7 +608,7 @@ def ablation_table(name, data, excl, out):
     labels = variants(data)
     if not labels:
         return
-    out(f"\n### ABLATION — {name}: biến thể so với AOTR đầy đủ (Δ = biến thể − AOTR; Δ MG < 0 = thành phần bị bỏ có ích)")
+    out(f"\n### ABLATION — {name}: biến thể so với {LBL} đầy đủ (Δ = biến thể − {LBL}; Δ MG < 0 = thành phần bị bỏ có ích)")
     for met in ("pa", "mpjpe"):
         out(f"  {met.upper()}")
         out(f"    {'biến thể':44s}{'n':>5s}{'MG':>8s}{'WG10':>8s}{'HR@1':>7s}   {'ΔMG [CI95]':>24s}  {'ΔWG10':>7s} {'ΔHR@1':>7s}")
@@ -594,7 +616,7 @@ def ablation_table(name, data, excl, out):
             keys = [k for k in data if lab in data[k] and not (met == "mpjpe" and k[:2] in excl)]
             if not keys:
                 continue
-            g_v = np.array([data[k][lab][met] for k in keys]); g_a = np.array([data[k]["aotr"][met] for k in keys])
+            g_v = np.array([data[k][lab][met] for k in keys]); g_a = np.array([data[k][MAIN][met] for k in keys])
             dv, da = metrics(g_v), metrics(g_a)
             by = collections.defaultdict(list)
             for k, a, v in zip(keys, g_a, g_v):
@@ -619,7 +641,7 @@ def ablation_macro(datasets, out):
     labels = sorted({l for _, d, _ in datasets for l in variants(d)})
     if not labels:
         return
-    out("\n### ABLATION MACRO: mỗi sequence trọng số bằng nhau (ΔMG = biến thể − AOTR, mm)")
+    out(f"\n### ABLATION MACRO: mỗi sequence trọng số bằng nhau (ΔMG = biến thể − {LBL}, mm)")
     for met in ("pa", "mpjpe"):
         out(f"  {met.upper()}")
         for lab in labels:
@@ -627,9 +649,9 @@ def ablation_macro(datasets, out):
             for name, d, excl in datasets:
                 keys = [k for k in d if lab in d[k] and not (met == "mpjpe" and k[:2] in excl)]
                 if keys:
-                    per.append(np.mean([d[k][lab][met] - d[k]["aotr"][met] for k in keys]))
+                    per.append(np.mean([d[k][lab][met] - d[k][MAIN][met] for k in keys]))
             if per:
-                out(f"    {lab[:44]:44s} seq={len(per):2d}  ΔMG {np.mean(per):+7.2f}   kém hơn AOTR ở {sum(x < 0 for x in per)}/{len(per)} seq")
+                out(f"    {lab[:44]:44s} seq={len(per):2d}  ΔMG {np.mean(per):+7.2f}   kém hơn {LBL} ở {sum(x < 0 for x in per)}/{len(per)} seq")
 
 
 # ----------------------------------------------------------------------------- C2
@@ -672,9 +694,9 @@ def c2(name, data, F, out):
                 p = np.array(pick[rn])
                 cells.append(f"{p.mean():+.2f} ({100 * (p.mean() - R) / (O - R):+.0f}%, hỏng {int((p < 0).sum())}/{len(p)})")
             out(f"    {m:15s}{R:+11.2f}{O:+8.2f}  " + "  ".join(f"{c:>24s}" for c in cells))
-        rho = np.nanmean([spearman([-F[k]["slave_jitter"] for k in ks], [data[k]["aotr"][met] for k in ks])
+        rho = np.nanmean([spearman([-F[k]["slave_jitter"] for k in ks], [data[k][MAIN][met] for k in ks])
                           for ks in groups.values()])
-        out(f"    Spearman trong cùng master (-jitter slave, gain AOTR) = {rho:+.2f}")
+        out(f"    Spearman trong cùng master (-jitter slave, gain {LBL}) = {rho:+.2f}")
     out("  Luật tỉ lệ jitter r = jitter_slave / jitter_master  (tỉ lệ cặp PA hỏng)")
     for lab, cond in (("r < 0.8", lambda r: r < 0.8), ("0.8 ≤ r < 1.2", lambda r: 0.8 <= r < 1.2),
                       ("r ≥ 1.2", lambda r: r >= 1.2)):
@@ -707,10 +729,10 @@ def c3_hoe(name, ext, noext, excl, out):
     out(f"\n### C3b — {name}: HOE trên {len(common)} cặp chung (EXT=1 − EXT=0)")
     if not common:
         out("  (không có cặp chung)"); return
-    h = np.array([ext[k]["aotr"]["mpjpe_mono"] - noext[k]["aotr"]["mpjpe_mono"] for k in common])
+    h = np.array([ext[k][MAIN]["mpjpe_mono"] - noext[k][MAIN]["mpjpe_mono"] for k in common])
     out(f"  mono: HOE TB {h.mean():+.1f} mm, trung vị {np.median(h):+.1f}, "
-        f"MPJPE EXT=0 {np.mean([noext[k]['aotr']['mpjpe_mono'] for k in common]):.1f} -> "
-        f"EXT=1 {np.mean([ext[k]['aotr']['mpjpe_mono'] for k in common]):.1f}")
+        f"MPJPE EXT=0 {np.mean([noext[k][MAIN]['mpjpe_mono'] for k in common]):.1f} -> "
+        f"EXT=1 {np.mean([ext[k][MAIN]['mpjpe_mono'] for k in common]):.1f}")
     for tag, D in (("EXT=0", noext), ("EXT=1", ext)):
         d = {m: metrics([D[k][m]["mpjpe"] for k in common]) for m in METHODS}
         out(f"  {tag} MPJPE  " + "  ".join(f"{m} MG {d[m]['MG']:+.2f} HR1 {d[m]['HR1']:.1f}%" for m in METHODS)
@@ -733,7 +755,13 @@ def main():
     ap.add_argument("--noext", nargs=2, action="append", default=[], metavar=("NAME", "DIR"))
     ap.add_argument("--feats", nargs=2, action="append", default=[], metavar=("NAME", "CSV"))
     ap.add_argument("--txt", help="ghi thêm ra tệp này")
+    ap.add_argument("--main", default="aotr", metavar="METHOD",
+                    help="phương pháp chính so với naive / adaptive_naive (mặc định aotr), "
+                         "vd. convex_l2; nhãn khác trong results vào ABLATION so với nó")
     a = ap.parse_args()
+    set_main(a.main)
+    global INPUT_LBL
+    INPUT_LBL = "GVHMR" if a.gvhmr else "WHAM"
     lines = []
     def out(s=""):
         print(s); lines.append(s)
@@ -743,8 +771,9 @@ def main():
     if a.auto == "" or (a.gvhmr and a.auto is None and not a.seq):
         a.auto = default_root
     if a.gvhmr:
-        if a.txt is None:
-            a.txt = f"{a.auto or default_root}/analysis/report_all.txt"
+        if a.txt is None:   # pp chính khác aotr: tệp riêng, không đè report_all.txt của aotr
+            tail = "" if MAIN == "aotr" else "_" + "".join(c if c.isalnum() or c in "_-" else "_" for c in MAIN)
+            a.txt = f"{a.auto or default_root}/analysis/report_all{tail}.txt"
         if os.path.abspath(a.txt).startswith(os.path.abspath("output") + os.sep):
             ap.error("report GVHMR không được ghi vào output/ (kết quả WHAM); dùng đường dẫn trong output_gvhmr/")
         out("[đầu vào] GVHMR")
@@ -769,7 +798,7 @@ def main():
         cover.append((name, d, total, n_ok, bad))
         out(f"\n================ {name}  ({d}): {len(data)} cặp đủ 3 phương pháp")
         if not data:
-            out("  BỎ QUA: không có cặp nào status=ok, mask=masked đủ aotr/naive/adaptive_naive (xem hàng lỗi ở trên).")
+            out(f"  BỎ QUA: không có cặp nào status=ok, mask=masked đủ {'/'.join(METHODS)} (xem hàng lỗi ở trên).")
             continue
         for m, t in tags.items():
             all_tags[m] |= t
