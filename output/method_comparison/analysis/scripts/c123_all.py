@@ -324,6 +324,8 @@ def main():
     ap.add_argument("--refresh-feats", action="store_true", help="tạo lại đặc trưng C2 kể cả khi đã có")
     ap.add_argument("--skip-figs", action="store_true", help="không vẽ hình")
     ap.add_argument("--no-embed", action="store_true", help="HTML trỏ tới tệp PNG thay vì nhúng (tệp nhỏ hơn)")
+    ap.add_argument("--pin", nargs=2, action="append", default=[], metavar=("SEQ", "DIR"),
+                    help="dùng đúng thư mục DIR cho SEQ thay vì thư mục mới nhất tự tìm (run_gvhmr_pipeline.py dùng)")
     a = ap.parse_args()
     rc.set_main(a.main)
     model = "wham" if a.wham else "gvhmr"
@@ -334,6 +336,9 @@ def main():
     found, _, _, notes = rc.discover(root, skip=smoke, input_model=model)
     for n in notes:
         print("[tìm]", n)
+    for n, d in a.pin:   # thư mục chỉ định thắng thư mục mới nhất (có thể là một lần chạy dở khác tên)
+        found[n] = os.path.abspath(os.path.join(ROOT, d))
+        print(f"[pin] {n}: dùng {rel(found[n])}")
     if a.seq:
         miss = [s for s in a.seq if s not in found]
         if miss:
