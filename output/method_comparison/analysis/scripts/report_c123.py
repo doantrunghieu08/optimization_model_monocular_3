@@ -2,8 +2,9 @@
 
   C1  AOTR an toàn hơn naive / adaptive_naive: MG, WG10, HR@0, HR@1, HBR cho PA/MPJPE/MBLE/ACCEL,
       và hiệu AOTR - baseline với CI95 bootstrap theo cụm (person, master).
-  C2  Chọn slave TRƯỚC khi dung hợp, không cần GT: theo độ rung (jitter) 2D->3D của slave,
-      so với chọn ngẫu nhiên và oracle; luật tỉ lệ jitter slave/master.
+  C2  Chọn slave TRƯỚC khi dung hợp, không cần GT: theo độ rung (jitter) 2D->3D của slave, độ bất đồng
+      mono (nhiều nhất / ít nhất), confidence 2D; so với chọn ngẫu nhiên và oracle, Δ so với ngẫu nhiên có
+      CI95 bootstrap theo master; luật tỉ lệ jitter slave/master với CI95 của tỉ lệ cặp hỏng.
   C3  Giao thức đánh giá: (a) chỉ số rủi ro đổi thứ hạng so với MG;
       (b) HOE = MPJPE(khung camera, extrinsic thật, EXT=1) - MPJPE(xoay khớp theo GT, EXT=0), cùng cặp.
 
@@ -39,6 +40,17 @@ naive@use_aotr_stability=false) được so với AOTR đầy đủ trên cùng 
 
 Phần GỘP: C1, C2, C3a, C3b trên mọi cặp (cụm bootstrap = (sequence, person, master)), bảng sai số
 tuyệt đối, và trung bình MACRO (mỗi sequence trọng số bằng nhau) để sequence nhiều cặp không chi phối.
+
+HÌNH VÀ BẢNG CHO BÀI BÁO (report_figs.py; toàn tiếng Anh, vector SVG + PDF, bảng LaTeX booktabs + CSV):
+  --out-dir DIR gom MỌI tệp của report vào một thư mục:
+    DIR/report.txt                      bản chữ (như trước)
+    DIR/<sequence>/figures, tables      báo cáo riêng từng sequence (hành động)
+    DIR/all/figures, tables             báo cáo chung mọi sequence (kèm fig11 so giữa các sequence)
+    <...>/figures/captions.txt          chú thích đề xuất cho từng hình
+  Với --gvhmr, mặc định DIR = <ROOT>/analysis/report_<main>; thêm --no-figs để chỉ in bảng chữ.
+  Hình: fig1 an toàn (MG/WG10/HR@1 + CI95), fig2 ECDF gain, fig3 scatter từng cặp, fig4 sai số tuyệt đối,
+  fig5 theo khớp, fig6 masked/unmasked, fig7 ablation, fig8 chọn slave (C2), fig9 bản đồ master-slave,
+  fig10 độ phủ frame, fig11 theo sequence.
 
 GVHMR (kết quả ở output_gvhmr/, không bao giờ trộn với WHAM; đầu vào đọc từ run_meta.input_model):
   venv311/bin/python output/method_comparison/analysis/scripts/report_c123.py --gvhmr
@@ -668,6 +680,40 @@ def spearman(x, y):
     return float(np.corrcoef(rk(x), rk(y))[0, 1])
 
 
+def c2_rules(F):
+    """Luật chọn slave không cần GT: {tên: điểm(k)}, chọn slave có điểm lớn nhất trong mỗi master (_pick).
+    report_figs.fig_c2 có thể dùng lại hàm này để hình và bảng cùng một bộ luật."""
+    return {"-jitter slave": lambda k: -F[k]["slave_jitter"],
+            "ít bất đồng mono": lambda k: -F[k]["disagree_pa"],
+            "bất đồng mono": lambda k: F[k]["disagree_pa"],
+            "conf 2D slave": lambda k: F[k]["slave_conf"]}
+
+
+def _pick(ks, score):
+    """Chỉ số slave có điểm lớn nhất trong ks. Điểm NaN/inf không bao giờ được chọn
+    (np.argmax coi NaN là lớn nhất, nên một đặc trưng thiếu sẽ bị chọn nhầm)."""
+    s = np.array([score(k) for k in ks], float)
+    s[~np.isfinite(s)] = -np.inf
+    return int(np.argmax(s))
+
+
+def _boot_mean(x, B=2000, seed=0):
+    """Trung bình và CI95 bootstrap; mỗi phần tử của x là một master (đơn vị lấy mẫu lại)."""
+    x = np.asarray(x, float)
+    bs = x[np.random.default_rng(seed).integers(0, len(x), (B, len(x)))].mean(axis=1)
+    lo, hi = np.percentile(bs, [2.5, 97.5])
+    return float(x.mean()), float(lo), float(hi)
+
+
+def _boot_cluster_mean(ks, value, B=1000):
+    """Trung bình value(k) trên các cặp ks, CI95 bootstrap theo cụm (person, master) như C1."""
+    by = collections.defaultdict(list)
+    for k in ks:
+        by[k[:2]].append([value(k)])
+    o, lo, hi = cluster_bootstrap([np.array(v, float) for v in by.values()], lambda rows: [rows[:, 0].mean()], B=B)
+    return float(o[0]), float(lo[0]), float(hi[0])
+
+
 def c2(name, data, F, out):
     keys = [k for k in data if k in F and np.isfinite(F[k]["slave_jitter"]) and F[k]["master_jitter"] > 0]
     groups = collections.defaultdict(list)
@@ -675,36 +721,49 @@ def c2(name, data, F, out):
         groups[k[:2]].append(k)
     groups = {c: ks for c, ks in groups.items() if len(ks) > 3}
     out(f"\n### C2 — {name}: {len(keys)} cặp có đặc trưng, {len(groups)} master")
-    rules = {"-jitter slave": lambda k: -F[k]["slave_jitter"],
-             "bất đồng mono": lambda k: F[k]["disagree_pa"],
-             "conf 2D slave": lambda k: F[k]["slave_conf"]}
+    rules = c2_rules(F)
     for met in ("pa", "mpjpe"):
         out(f"  {met.upper()}: chọn 1 slave cho mỗi master (gain trung bình trên các master)")
         out(f"    {'method':15s}{'ngẫu nhiên':>11s}{'oracle':>8s}  " + "  ".join(f"{r:>24s}" for r in rules))
+        deltas = {}
         for m in METHODS:
             rnd, orc, pick = [], [], collections.defaultdict(list)
+            d = collections.defaultdict(list)   # mỗi master: gain luật − gain chọn ngẫu nhiên (kỳ vọng)
             for ks in groups.values():
                 g = np.array([data[k][m][met] for k in ks])
                 rnd.append(g.mean()); orc.append(g.max())
                 for rn, f in rules.items():
-                    pick[rn].append(g[int(np.argmax([f(k) for k in ks]))])
+                    p = g[_pick(ks, f)]
+                    pick[rn].append(p); d[rn].append(p - g.mean())
+            deltas[m] = d
             R, O = np.mean(rnd), np.mean(orc)
             cells = []
             for rn in rules:
                 p = np.array(pick[rn])
                 cells.append(f"{p.mean():+.2f} ({100 * (p.mean() - R) / (O - R):+.0f}%, hỏng {int((p < 0).sum())}/{len(p)})")
             out(f"    {m:15s}{R:+11.2f}{O:+8.2f}  " + "  ".join(f"{c:>24s}" for c in cells))
+        out("    Δ = gain luật − gain chọn ngẫu nhiên (mm), CI95 bootstrap theo master; "
+            "* = luật tốt hơn ngẫu nhiên, (-) = kém hơn:")
+        for m in METHODS:
+            cells = []
+            for rn in rules:
+                o, lo, hi = _boot_mean(deltas[m][rn])
+                cells.append(f"{o:+.2f} [{lo:+.2f},{hi:+.2f}]{sig(lo, hi):3s}")
+            out(f"    {m:15s}{'':19s}  " + "  ".join(f"{c:>24s}" for c in cells))
         rho = np.nanmean([spearman([-F[k]["slave_jitter"] for k in ks], [data[k][MAIN][met] for k in ks])
                           for ks in groups.values()])
         out(f"    Spearman trong cùng master (-jitter slave, gain {LBL}) = {rho:+.2f}")
-    out("  Luật tỉ lệ jitter r = jitter_slave / jitter_master  (tỉ lệ cặp PA hỏng)")
+    out("  Luật tỉ lệ jitter r = jitter_slave / jitter_master  (tỉ lệ cặp PA hỏng [CI95 theo cụm (person, master)])")
     for lab, cond in (("r < 0.8", lambda r: r < 0.8), ("0.8 ≤ r < 1.2", lambda r: 0.8 <= r < 1.2),
                       ("r ≥ 1.2", lambda r: r >= 1.2)):
         ks = [k for k in keys if cond(F[k]["slave_jitter"] / F[k]["master_jitter"])]
         if ks:
-            out(f"    {lab:14s} n={len(ks):4d}  " + "  ".join(
-                f"{m} hỏng {100 * np.mean([data[k][m]['pa'] < 0 for k in ks]):5.1f}% gain {np.mean([data[k][m]['pa'] for k in ks]):+.2f}"
-                for m in METHODS))
+            cells = []
+            for m in METHODS:
+                o, lo, hi = _boot_cluster_mean(ks, lambda k, m=m: float(data[k][m]["pa"] < 0))
+                cells.append(f"{m} hỏng {100 * o:5.1f}% [{100 * lo:4.1f},{100 * hi:4.1f}]"
+                             f" gain {np.mean([data[k][m]['pa'] for k in ks]):+.2f}")
+            out(f"    {lab:14s} n={len(ks):4d}  " + "  ".join(cells))
 
 
 # ----------------------------------------------------------------------------- C3
@@ -754,7 +813,12 @@ def main():
     ap.add_argument("--seq", nargs=2, action="append", default=[], metavar=("NAME", "EXT_DIR"))
     ap.add_argument("--noext", nargs=2, action="append", default=[], metavar=("NAME", "DIR"))
     ap.add_argument("--feats", nargs=2, action="append", default=[], metavar=("NAME", "CSV"))
-    ap.add_argument("--txt", help="ghi thêm ra tệp này")
+    ap.add_argument("--txt", help="ghi thêm ra tệp này (mặc định khi có thư mục kết quả: <out-dir>/report.txt)")
+    ap.add_argument("--out-dir", metavar="DIR",
+                    help="thư mục chứa MỌI tệp của report: report.txt, <seq>/{figures,tables}, all/{figures,tables}. "
+                         "Hình SVG+PDF và bảng LaTeX+CSV, toàn tiếng Anh. Mặc định với --gvhmr: "
+                         "<ROOT>/analysis/report_<main>; với WHAM chỉ vẽ khi có --out-dir")
+    ap.add_argument("--no-figs", action="store_true", help="chỉ in bảng chữ, không vẽ hình/bảng")
     ap.add_argument("--main", default="aotr", metavar="METHOD",
                     help="phương pháp chính so với naive / adaptive_naive (mặc định aotr), "
                          "vd. convex_l2; nhãn khác trong results vào ABLATION so với nó")
@@ -770,13 +834,24 @@ def main():
     default_root = GVHMR_ROOT if a.gvhmr else WHAM_ROOT
     if a.auto == "" or (a.gvhmr and a.auto is None and not a.seq):
         a.auto = default_root
+    figs_dir = None
+    if not a.no_figs:
+        figs_dir = a.out_dir or (f"{a.auto or default_root}/analysis/report_{MAIN}" if a.gvhmr else None)
     if a.gvhmr:
+        if figs_dir and a.txt is None:
+            a.txt = f"{figs_dir}/report.txt"
         if a.txt is None:   # pp chính khác aotr: tệp riêng, không đè report_all.txt của aotr
             tail = "" if MAIN == "aotr" else "_" + "".join(c if c.isalnum() or c in "_-" else "_" for c in MAIN)
             a.txt = f"{a.auto or default_root}/analysis/report_all{tail}.txt"
         if os.path.abspath(a.txt).startswith(os.path.abspath("output") + os.sep):
             ap.error("report GVHMR không được ghi vào output/ (kết quả WHAM); dùng đường dẫn trong output_gvhmr/")
         out("[đầu vào] GVHMR")
+    if figs_dir and a.txt is None:
+        a.txt = f"{figs_dir}/report.txt"
+    figs = None
+    if figs_dir:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import report_figs as figs
     wrong = [d for _, d in a.seq + a.noext if run_input_model(d) not in (None, model)]
     if wrong:
         ap.error(f"không trộn WHAM và GVHMR trong một report; sai loại đầu vào (--gvhmr={a.gvhmr}): {wrong}")
@@ -831,6 +906,11 @@ def main():
         fcov = load_frame_cov(d, set(data))
         frame_cov_table(name, fcov, out)
         fcovs.append((name, fcov))
+        if figs:
+            units = list(fcov.values())
+            groups = {p: [c for k, c in fcov.items() if k[0] == p] for p in sorted({k[0] for k in fcov})}
+            figs.build_scope(sys.modules[__name__], f"{figs_dir}/{name}", name, data, excl, U=U, F=F,
+                             cov_groups={**groups, "All pairs": units}, pair_map=True)
         N = load_dir(noext[name])[0] if name in noext else None
         if N is not None:
             c3_hoe(name, data, N, excl, out)
@@ -873,10 +953,17 @@ def main():
         joint_macro(done, out)
         ablation_macro(done, out)
         mask_macro(mpairs, out)
+        if figs:
+            rc = sys.modules[__name__]
+            figs.build_scope(rc, f"{figs_dir}/all", f"All {len(done)} sequences", P, PX, U=PU, F=PF or None,
+                             cov_groups={n: list(c.values()) for n, c in fcovs})
+            figs.build_by_sequence(rc, f"{figs_dir}/all/figures", done)
     if a.txt:
         os.makedirs(os.path.dirname(a.txt) or ".", exist_ok=True)
         open(a.txt, "w", encoding="utf-8").write("\n".join(lines) + "\n")
         print(f"\n-> {a.txt}")
+    if figs_dir:
+        print(f"-> hình (SVG+PDF) và bảng (LaTeX+CSV): {figs_dir}/<sequence>/ và {figs_dir}/all/")
 
 
 if __name__ == "__main__":
