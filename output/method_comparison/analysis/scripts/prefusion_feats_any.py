@@ -11,6 +11,7 @@ BODY=[1,2,3,4,5,6,7,8,9,10,11,12,13,14]  # neck..ankles
 def load(cam,person):
     c=cams[cam]; w=load_joblib_compat(c["pkl_local"])
     pw=resolve_person_payload(w,c["pkl_local"],person)
+    if pw is None: raise ValueError(f"{person} is not in this camera's person_mapping (not seen in {cam}); camera not used for this person")
     if pw.get("source_model")=="gvhmr":  # 2D: keypoints_2d_<pid>.npz (conf 0 on inpainted frames); no bbox
         pt=pw["tracking_results_for_reproj"]
         if pt is None: raise ValueError("GVHMR 2D keypoints missing next to the pkl")
