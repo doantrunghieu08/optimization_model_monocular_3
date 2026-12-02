@@ -4,11 +4,13 @@ segments:
 - name: 013_grappling2_aria01
   target_person: aria01
   ground_truth_dir: 1hF900UMpxiB2FwQrozmd1ZrjtHC4Tbp2
+  ground_truth_dir_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/processed_data/poses3d"
   ground_truth_dir_2d: 1NIk4KWhu6RYVUdIGAc2J-I67ckMZxTZ8
   colmap_dir: 1x00yfND-e-4bqMwZuDblfHVsNgnUr2oC
-  cameras:
+  cameras: &cams_013_grappling2
   - id: cam01
     pkl: 1YK6QC4-HUd0UMmtbAtTEyNAWFrFVR2E2
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam01/013_grappling2_cam01_wham/wham_013_grappling2_cam01.pkl"
     tracking_result: 1jVA9fnApwVFBa9Ijp37Iu1qL8XFiFA2g
     keypoints_2d:
       p0: 1tCtUltx8gvAR3NApekRwuxyEzsio3Th6
@@ -18,6 +20,7 @@ segments:
     - 2160
   - id: cam02
     pkl: 13cQE-GXBwhmEDil0fi8WKcXN0PXJHHvQ
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam02/013_grappling2_cam02_wham/wham_013_grappling2_cam02.pkl"
     tracking_result: 1KBIt1qLDNE6CgXBUDMXYzG26C8ZLJum0
     keypoints_2d:
       p0: 1G8MYtMHBLYMsxYFoLYJKFjh1A__J3yKy
@@ -27,6 +30,7 @@ segments:
     - 2160
   - id: cam03
     pkl: 1fZVzp0yQVeWZtpu4v-9HGL9_zzusQvqU
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam03/013_grappling2_cam03_wham/wham_013_grappling2_cam03.pkl"
     tracking_result: 1wssFwJIs-Fax64FS-jO-9PbLyfDPAh9h
     keypoints_2d:
       p0: 1yVyi8XE2Rbs6xB4uLLYNwf5PM2OzTZQq
@@ -36,6 +40,7 @@ segments:
     - 2160
   - id: cam04
     pkl: 1d5cflkMZ_s6xL1tTcPL-RL4z8eHSgSrC
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam04/013_grappling2_cam04_wham/wham_013_grappling2_cam04.pkl"
     tracking_result: 1IqIGnS0XPmJP8b5pupzI1hXPtldZ7mmX
     keypoints_2d:
       p0: 1CqZUZuvoPcovOcRH2LfLPaTAui2bmHNH
@@ -45,6 +50,7 @@ segments:
     - 2160
   - id: cam05
     pkl: 1rSJ2bb_KUDPoAVjN7_EErsZbakcVbsk-
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam05/013_grappling2_cam05_wham/wham_013_grappling2_cam05.pkl"
     tracking_result: 1RLHPfzV1AyQqQ2P26q_HGWJ-rnjFb9vN
     keypoints_2d:
       p0: 1J8QFeR0bNIRQowFBWcHeBUIiElQy9IcK
@@ -54,6 +60,7 @@ segments:
     - 2160
   - id: cam06
     pkl: 1zORDDcPwfX1KgAaiuTMOPsszwVjShbwo
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam06/013_grappling2_cam06_wham/wham_013_grappling2_cam06.pkl"
     tracking_result: 1WeofsaXLzG3uVCJ_eTzVJESkN4hBPiG5
     keypoints_2d:
       p0: 14rC71GsRZAhSIwW5Twqf-1NVgMR0KuIL
@@ -63,6 +70,7 @@ segments:
     - 2160
   - id: cam07
     pkl: 1S8ckMzGRe05_ZKbs-nuM8VFB5cLfDFBI
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam07/013_grappling2_cam07_wham/wham_013_grappling2_cam07.pkl"
     tracking_result: 18CAhL0pkLHDXTFBYalABJAR1Rlfs0EPF
     keypoints_2d:
       p0: 1cqbJP_b9ARpVqd4WmBekR_9xjhTeBbZC
@@ -72,6 +80,7 @@ segments:
     - 2160
   - id: cam08
     pkl: 1YaNEEEMgm58BB-k_dKEBgvH0OROYtZ9m
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam08/013_grappling2_cam08_wham/wham_013_grappling2_cam08.pkl"
     tracking_result: 1G64uI7HnEk6Piho9053KhtUo7GJzw76w
     keypoints_2d:
       p0: 1ays5lNm_WrHzMUh08ypYSIJIBSPtj_ML
@@ -81,6 +90,7 @@ segments:
     - 2160
   - id: cam09
     pkl: 1GiEeLD6ssxCrpy_ZVHCH1nqBdTcTHR0z
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam09/013_grappling2_cam09_wham/wham_013_grappling2_cam09.pkl"
     tracking_result: 1NSh4vjbsC2O--sGhfbJvp92FSWje3KkG
     keypoints_2d:
       p0: 1Lk8ijPuuYz7n1GZ37Nwcne-I8FP8vMwS
@@ -90,6 +100,7 @@ segments:
     - 2160
   - id: cam10
     pkl: 1k7bczfAMDiPA-sSBPE-zSnDm-Uqw2IBX
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam10/013_grappling2_cam10_wham/wham_013_grappling2_cam10.pkl"
     tracking_result: 140yA4ckkYp6R2x2N8jQUhsEl_GAjFUz2
     keypoints_2d:
       p0: 1kTMFs14BxwFT_bc7aPYcIM0A6hr7skHk
@@ -99,6 +110,7 @@ segments:
     - 2160
   - id: cam11
     pkl: 1JTzlaiU-qMc90uTohA95vMjNyv1Hjvix
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam11/013_grappling2_cam11_wham/wham_013_grappling2_cam11.pkl"
     tracking_result: 1QewMxwH4wMYG8fE8UKOZXaFjCdTiGP-V
     keypoints_2d:
       p0: 1mPTKJsocFQ_E8B1XDSNNShCrYwXP-jgS
@@ -108,6 +120,7 @@ segments:
     - 2160
   - id: cam12
     pkl: 1Ab-mZIGIFUKZa_32kk8yiQFrIyvd0rhy
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam12/013_grappling2_cam12_wham/wham_013_grappling2_cam12.pkl"
     tracking_result: 1KglOxvk8ibEotdJCK4WtlYFs4zj2p81I
     keypoints_2d:
       p0: 1-HJI2_gth9BCzwDTbRs8QHK49I3KQAOI
@@ -117,6 +130,7 @@ segments:
     - 2160
   - id: cam13
     pkl: 1XnyD8KqaiVHlEZWBml12jeLOqvDUkcJZ
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam13/013_grappling2_cam13_wham/wham_013_grappling2_cam13.pkl"
     tracking_result: 1ZSzTaBE6JQdrbspHx7xBq6aUClsHDYLz
     keypoints_2d:
       p0: 1CqAs_hTVpzbJpQIKavIij_5F_ly-xxkI
@@ -126,6 +140,7 @@ segments:
     - 2160
   - id: cam14
     pkl: 1vX7MbwquGukBKxRuLcZ6lZVoNsXn_7Zx
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam14/013_grappling2_cam14_wham/wham_013_grappling2_cam14.pkl"
     tracking_result: 1D8FBH_RzcbFrlUQwhtTu-j49NPPwSbPN
     keypoints_2d:
       p0: 1KOMkxnctJOO38fyoYdAjyb9j2NQ-vb-3
@@ -135,6 +150,7 @@ segments:
     - 2160
   - id: cam15
     pkl: 1qSWH2EewOKtAV0srAkDl98nBFDzEWddw
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam15/013_grappling2_cam15_wham/wham_013_grappling2_cam15.pkl"
     tracking_result: 1FJSPL8Ah8UIx88hAWjeVUgQi_sduTfte
     keypoints_2d:
       p0: 1Rw7uwkeA_3AAk43xCtmTPvW4KViYXcv6
@@ -144,6 +160,7 @@ segments:
     - 2160
   - id: cam16
     pkl: 1yrQCy7uKUUw9G9QH66l82vInQk42-mHx
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam16/013_grappling2_cam16_wham/wham_013_grappling2_cam16.pkl"
     tracking_result: 1C5U5LyEXkRutyZC1avtAqQb0SiFYM9VA
     keypoints_2d:
       p0: 1f6dtDZnL8kcHKn_T1EO1id4W_ZBmrRLi
@@ -153,6 +170,7 @@ segments:
     - 2160
   - id: cam17
     pkl: 1ozM1T6BIeFUoOTFGQPJw9vDyMVPwSHeU
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam17/013_grappling2_cam17_wham/wham_013_grappling2_cam17.pkl"
     tracking_result: 1qiAgq74hyp_eh9Ld0TWaRsFSdkIRJ4ie
     keypoints_2d:
       p0: 163pCCmq11o9OxUVAxE95GGopWoE5mckU
@@ -162,6 +180,7 @@ segments:
     - 2160
   - id: cam18
     pkl: 1kTf4xdlfgV7MWmYXgC240sqp89u1ZIDi
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam18/013_grappling2_cam18_wham/wham_013_grappling2_cam18.pkl"
     tracking_result: 12D-oV9CHTGF02n4fDhLTHjDxkRRr-Vkq
     keypoints_2d:
       p0: 1Wh_9WwYML3e9NtRSmiNVH0swz1H5Cuj9
@@ -171,6 +190,7 @@ segments:
     - 2160
   - id: cam19
     pkl: 1NRUG6bwr01Ov9NpQgqhWNeTwGEOFi8S8
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam19/013_grappling2_cam19_wham/wham_013_grappling2_cam19.pkl"
     tracking_result: 1j5WBCDLLZYtax1nhgf8rYQKdp6hSq3Rn
     keypoints_2d:
       p0: 13VytWjwEqdKD4gvVAcJyq16ehuZYa8Xg
@@ -180,6 +200,7 @@ segments:
     - 2160
   - id: cam20
     pkl: 1XHgc-5Om5wGnfgg8tkUd7zYw_yvnXONj
+    pkl_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/exo/cam20/013_grappling2_cam20_wham/wham_013_grappling2_cam20.pkl"
     tracking_result: 1nvaoiT9JKj5b1BInEaS1RlPtTW1M4aqL
     keypoints_2d:
       p0: 1DncU9DYCKsjkNmvuT73uOFFQGggmWAeH
@@ -187,3 +208,11 @@ segments:
     image_size:
     - 3840
     - 2160
+- name: "013_grappling2_aria02"
+  target_person: aria02
+  added_by: "label_persons --persons"
+  ground_truth_dir: 1hF900UMpxiB2FwQrozmd1ZrjtHC4Tbp2
+  ground_truth_dir_local: "/Users/thanhnt/Documents/research/optimization_model_monocular_3/inputs/drive_gvhmr/013_grappling2/processed_data/poses3d"
+  ground_truth_dir_2d: 1NIk4KWhu6RYVUdIGAc2J-I67ckMZxTZ8
+  colmap_dir: 1x00yfND-e-4bqMwZuDblfHVsNgnUr2oC
+  cameras: *cams_013_grappling2

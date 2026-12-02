@@ -2,8 +2,10 @@
 """Một lệnh cho cả quy trình GVHMR của một hay nhiều sequence: dữ liệu -> mask -> chạy song song -> báo cáo.
 
 Với mỗi sequence (configs/<seq>.yml), lần lượt:
-  1. tải dữ liệu + gán nhãn người (preprocessing_data.label_persons --persons aria01 aria02); bỏ qua nếu YAML
-     đã có pkl_local trỏ tới tệp tồn tại (--relabel để chạy lại; tệp đã tải không tải lại)
+  1. tải dữ liệu + gán nhãn người (preprocessing_data.label_persons --persons aria01 aria02); bỏ qua nếu đã đủ
+     pkl, keypoints 2D, GT, COLMAP của mọi camera (--relabel để chạy lại; tệp đã tải không tải lại). Còn tệp nào
+     chưa tải được vì lỗi tải (Drive hết lượt, chưa chia sẻ, mạng) thì chờ --download-wait (5 phút) rồi tải lại
+     phần còn thiếu, cho đến khi đủ (--download-tries để giới hạn); trong lúc chờ thì chạy sequence khác
   2. kiểm tra dữ liệu: mọi *_local tồn tại, report gán nhãn không lỗi, có GT, có COLMAP (images.txt, scale.npy)
      khi EXT=1; người vắng ở camera nào (các cặp đó sẽ báo "not in camera", bình thường)
   3. identity mask (build_identity_mask.py) -> configs/identity_mask_<seq>.json nếu chưa có (--remask: tạo lại)
@@ -11,18 +13,26 @@ Với mỗi sequence (configs/<seq>.yml), lần lượt:
      khoảng 3,5 lần so với ghi lên volume mạng
   5. chạy N worker run_method_comparison.py song song (EXT=1, mỗi worker 1 luồng, khởi động cách nhau 2 giây),
      in tiến độ + RAM; chạy lại đúng lệnh này thì tiếp tục từ chỗ dừng (cặp đã xong không chạy lại)
-Sau mọi sequence: báo cáo (output/method_comparison/analysis/scripts/c123_all.py: summarize, đặc trưng C2,
+Sau mỗi sequence vừa chạy: báo cáo (output/method_comparison/analysis/scripts/c123_all.py: summarize, đặc trưng C2,
 report_c123, hình C1–C3, trang HTML) cho mọi sequence trong --root (--report-only-run: chỉ các sequence vừa chạy).
 
 Chạy trên pod, từ gốc repo (nên trong tmux hoặc nohup vì chạy hàng giờ):
   venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2
-  nohup venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2 005_grappling2 > logs_pipeline.out 2>&1 &
   venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2 --smoke      # chạy thử 1 cặp hợp lệ trước
   venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2 --dry-run    # chỉ in kế hoạch
+Chạy qua đêm nhiều sequence liên tiếp, xong thì tắt pod:
+  nohup venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2 005_grappling2 010_grappling2 \
+      --stop-pod > logs_pipeline.out 2>&1 &
+  nohup venv311/bin/python run_gvhmr_pipeline.py --seq '0*_grappling2' --stop-pod > logs_pipeline.out 2>&1 &
+  tail -f logs_pipeline.out
+Khi chạy nhiều sequence: sequence đã đủ cặp được bỏ qua; sequence chạy dở tự giữ số worker cũ; worker bị giết
+(vd hết RAM) được chạy lại tối đa --retries lần; một sequence lỗi không làm dừng các sequence sau; báo cáo
+được làm lại sau mỗi sequence vừa chạy (--report-at-end: chỉ một lần cuối).
 
-Số worker mặc định = min(vCPU thật của pod, RAM × 0,8 / 3 GB). Kết quả: output_gvhmr/method_comparison/<seq>_convex_ext.
-Thư mục kết quả ghi pipeline.json (số worker, phương pháp): chạy tiếp với số worker hoặc bộ phương pháp khác sẽ bị
-từ chối, vì resume chia cặp theo số worker và đánh dấu xong theo cặp (không theo phương pháp).
+Số worker mặc định = min(1,5 × vCPU được phép, RAM × 0,8 / 2 GB): worker hay phải chờ đọc dữ liệu trên volume
+mạng nên chạy nhiều hơn số lõi một chút thì CPU mới bận. Kết quả: output_gvhmr/method_comparison/<seq>_convex_ext.
+Thư mục kết quả ghi pipeline.json (số worker, phương pháp): resume với bộ phương pháp khác bị từ chối (đánh dấu
+xong theo cặp, không theo phương pháp); --workers khác số cũ cũng bị từ chối (chia cặp theo số worker).
 Ctrl+C / kill: dừng mọi worker; chạy lại cùng lệnh để tiếp tục.
 """
 import argparse
@@ -56,14 +66,27 @@ def rel(p):
     return str(p.relative_to(ROOT)) if ROOT in p.parents else str(p)
 
 
+def rel_nofollow(p):
+    """Như rel() nhưng không đi theo symlink (venv311/bin/python là symlink tới python hệ thống)."""
+    p = Path(os.path.abspath(p))
+    return str(p.relative_to(ROOT)) if ROOT in p.parents else str(p)
+
+
+def dur(sec):
+    """Khoảng thời gian dễ đọc: 45 giây, 5 phút, 1,5 giờ."""
+    return f"{sec:.0f} giây" if sec < 90 else (f"{sec / 60:.0f} phút" if sec < 5400 else f"{sec / 3600:.1f} giờ")
+
+
 def show(cmd):
     """Lệnh để in: đường dẫn trong repo viết tương đối (venv311/bin/python, output/...)."""
-    return " ".join(rel(c) if os.path.isabs(str(c)) else str(c) for c in cmd)
+    return " ".join(rel_nofollow(c) if os.path.isabs(str(c)) else str(c) for c in cmd)
 
 
 # ----------------------------------------------------------------------------- tài nguyên
 def cpu_limit():
-    """vCPU pod thật sự được dùng (giới hạn cgroup); os.cpu_count() có thể là số lõi cả máy chủ."""
+    """vCPU pod thật sự được dùng. Thứ tự: quota cgroup (cpu.max / cfs_quota), rồi tập CPU được phép chạy
+    (sched_getaffinity: RunPod giới hạn bằng cpuset, cpu.max = 'max'), cuối cùng os.cpu_count() (số lõi cả
+    máy chủ, vd 128, chỉ dùng khi không còn cách nào khác)."""
     try:
         q, p = open("/sys/fs/cgroup/cpu.max").read().split()[:2]
         if q != "max":
@@ -77,6 +100,8 @@ def cpu_limit():
             return max(1, q // p)
     except (OSError, ValueError):
         pass
+    if hasattr(os, "sched_getaffinity"):
+        return max(1, len(os.sched_getaffinity(0)))
     return os.cpu_count() or 1
 
 
@@ -132,11 +157,6 @@ def local_paths(cfg):
     return out
 
 
-def has_local_data(cfg):
-    pk = local_paths(cfg).get("pkl_local", [])
-    return bool(pk) and all(os.path.isfile(p) for p in pk)
-
-
 def data_root(cfg):
     """Thư mục dữ liệu của sequence (…/<seq>), suy từ ground_truth_dir_local (…/<seq>/processed_data/poses3d)."""
     gt = local_paths(cfg).get("ground_truth_dir_local", [])
@@ -161,6 +181,52 @@ def absent_persons(cfg):
     return out
 
 
+# Lỗi trông như lỗi TẢI (Drive hết lượt / chưa chia sẻ / mạng chập chờn): đáng thử lại sau vài phút.
+DOWNLOAD_HINT = re.compile(r"retriev|download|quota|too many|many accesses|access|permission|http|connection|"
+                           r"timed? ?out|temporar|reset by peer|ssl|remote|unavailable|incomplete|tải thiếu|"
+                           r"\b(429|500|502|503)\b|EOF", re.I)
+
+
+def yaml_cameras(cfg):
+    """(YAML, {camera id: mục camera}) gộp mọi segment (segment aria02 dùng chung camera qua alias)."""
+    import yaml
+    c = yaml.safe_load(open(ROOT / cfg, encoding="utf-8")) or {}
+    cams = {}
+    for seg in c.get("segments") or []:
+        for cam in seg.get("cameras") or []:
+            cams.setdefault(str(cam.get("id")), cam)
+    return c, cams
+
+
+def missing_inputs(cfg, ext):
+    """Những gì pipeline cần mà chưa có trên đĩa (rỗng = đủ): GT, pkl từng camera, keypoints_2d_<pid>.npz,
+    tracking_result (khi không có keypoints_2d), COLMAP (EXT=1). Video không bắt buộc nên không xét."""
+    c, cams = yaml_cameras(cfg)
+    miss = []
+    gt = next((s.get("ground_truth_dir_local") for s in c.get("segments") or [] if s.get("ground_truth_dir_local")),
+              None)
+    if not gt or not Path(gt).is_dir() or not any(Path(gt).glob("*.npy")):
+        miss.append("GT")
+    for cid, cam in sorted(cams.items()):
+        pkl = cam.get("pkl_local") or (cam.get("pkl") if os.path.isfile(str(cam.get("pkl"))) else None)
+        if not pkl or not os.path.isfile(pkl):
+            miss.append(f"{cid}/pkl")
+            continue
+        kp = cam.get("keypoints_2d") or {}
+        for pid in kp:
+            if not (Path(pkl).parent / f"keypoints_2d_{pid}.npz").is_file():
+                miss.append(f"{cid}/keypoints_2d_{pid}")
+        if cam.get("tracking_result") and not kp:
+            t = cam.get("tracking_result_local") or (Path(pkl).parent / "tracking_results.pth")
+            if not os.path.isfile(t):
+                miss.append(f"{cid}/tracking_result")
+    if ext and gt:
+        colmap = Path(gt).parents[1] / "colmap" / "workplace"
+        if not all((colmap / f).is_file() for f in ("images.txt", "scale.npy")):
+            miss.append("COLMAP")
+    return miss
+
+
 def check_data(cfg, ext):
     """(ok, [dòng báo cáo]): thiếu tệp / lỗi gán nhãn / thiếu GT / thiếu COLMAP thì không ok."""
     msgs, ok = [], True
@@ -172,7 +238,7 @@ def check_data(cfg, ext):
         ok = False
         msgs.append(f"THIẾU {len(missing)} tệp/thư mục *_local, vd {missing[0]}")
     errs = [(cam, k, str(v)[:120]) for cam, e in (label_report(cfg).get("cameras") or {}).items()
-            for k, v in e.items() if "error" in k]
+            for k, v in e.items() if "error" in k and k != "video_error"]   # video không bắt buộc
     for cam, k, v in errs:
         msgs.append(f"lỗi gán nhãn {cam} {k}: {v}")
     ok &= not errs
@@ -262,6 +328,18 @@ def run_step(name, cmd, logfile, dry):
     return True
 
 
+def run_capture(name, cmd, logfile):
+    """Như run_step nhưng trả về (thành công, đầu ra của riêng lần chạy này) để đọc các dòng ERROR."""
+    log(f"  {name}: {show(cmd)}")
+    t0 = time.time()
+    r = subprocess.run([str(c) for c in cmd], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       env=dict(os.environ, PYTHONIOENCODING="utf-8"), text=True, errors="replace")
+    with open(logfile, "a", encoding="utf-8") as f:
+        f.write(f"\n=== {datetime.datetime.now():%F %T} $ {' '.join(str(c) for c in cmd)}\n{r.stdout}")
+    log(f"  {name}: {'xong' if r.returncode == 0 else f'mã {r.returncode}'} ({time.time() - t0:.0f} s)")
+    return r.returncode == 0, r.stdout
+
+
 def worker_cmd(a, cfg, mask, out, k, n):
     return [PY, "run_method_comparison.py", "run", "--brute", cfg, "--methods", *a.methods, "--mask", mask,
             "--out", out, "--worker", str(k), "--n-workers", str(n)]
@@ -292,38 +370,43 @@ def stop_children(signum=None, _frame=None):
         sys.exit(130)
 
 
-def run_workers(a, seq, cfg, mask, out, n, total):
-    """Khởi động n worker (cách nhau a.stagger giây), in tiến độ mỗi a.poll giây; trả về số worker lỗi."""
+def run_workers(a, seq, cfg, mask, out, n, total, ks, mem):
+    """Khởi động các worker ks (trong tổng n, cách nhau a.stagger giây), in tiến độ mỗi a.poll giây.
+    Trả về [chỉ số worker thoát lỗi] (vd bị hệ thống giết vì hết RAM: mã -9)."""
     env = worker_env(a)
-    procs = []
-    for k in range(n):
+    procs = {}
+    start_done = len(done_units(out))
+    for k in ks:
         with open(out / f"w{k}.log", "a", encoding="utf-8") as f:
             p = subprocess.Popen([str(c) for c in worker_cmd(a, cfg, mask, out, k, n)], cwd=ROOT, env=env,
                                  stdout=f, stderr=subprocess.STDOUT)
-        procs.append(p)
+        procs[k] = p
         CHILDREN.append(p)
         time.sleep(a.stagger)
-    log(f"  {n} worker đang chạy (log: {rel(out)}/w<k>.log)")
+    log(f"  {len(ks)} worker đang chạy (log: {rel(out)}/w<k>.log)")
     t0, last = time.time(), None
-    while any(p.poll() is None for p in procs):
+    while any(p.poll() is None for p in procs.values()):
         time.sleep(1)
         if time.time() - (last or 0) >= a.poll:
             last = time.time()
             st = done_units(out)
             ok = sum(s.startswith("ok") for s in st.values())
             err = sum(s.startswith("error") for s in st.values())
-            alive = [p.pid for p in procs if p.poll() is None]
-            el = time.time() - t0
+            alive = [p.pid for p in procs.values() if p.poll() is None]
+            el, ram = time.time() - t0, rss_gb(alive)
             eta = ""
-            if st and len(st) < total and el > 120:
-                eta = f", còn khoảng {(total - len(st)) * el / max(len(st) - a._start_done, 1) / 60:.0f} phút"
-            log(f"  {seq}: {len(st)}/{total} cặp (ok {ok}, lỗi {err}) · {len(alive)}/{n} worker · "
-                f"RAM {rss_gb(alive):.1f} GB{eta}")
-    bad = [(k, p.returncode) for k, p in enumerate(procs) if p.returncode]
-    for k, code in bad:
-        tail = [ln.rstrip() for ln in open(out / f"w{k}.log", encoding="utf-8", errors="replace") if ln.strip()][-2:]
-        log(f"  worker {k} thoát mã {code}: {tail[-1][:200] if tail else ''}")
-    return len(bad)
+            if st and len(st) < total and el > 120 and len(st) > start_done:
+                eta = f", còn khoảng {(total - len(st)) * el / (len(st) - start_done) / 60:.0f} phút"
+            warn = f"  CẢNH BÁO: RAM ≥ 90% của {mem:.0f} GB, worker có thể bị giết" if ram >= 0.9 * mem else ""
+            log(f"  {seq}: {len(st)}/{total} cặp (ok {ok}, lỗi {err}) · {len(alive)}/{len(ks)} worker · "
+                f"RAM {ram:.1f} GB{eta}{warn}")
+    bad = [k for k, p in procs.items() if p.returncode]
+    for k in bad:
+        tail = [ln.rstrip() for ln in open(out / f"w{k}.log", encoding="utf-8", errors="replace") if ln.strip()][-1:]
+        code = procs[k].returncode
+        why = " (bị giết: thường do hết RAM)" if code in (-9, 137) else ""
+        log(f"  worker {k} thoát mã {code}{why}: {tail[0][:200] if tail else ''}")
+    return bad
 
 
 def smoke_unit(cfg):
@@ -340,30 +423,260 @@ def smoke_unit(cfg):
 
 
 # ----------------------------------------------------------------------------- main
+def expand_specs(specs):
+    """Mẫu tên -> danh sách: '0*_grappling2' (tìm configs/0*_grappling2.yml) hoặc 'configs/0*_grappling2.yml'.
+    Bỏ trùng, giữ thứ tự; tệp identity_mask_* không bao giờ được coi là sequence."""
+    out = []
+    for s in specs:
+        if any(ch in s for ch in "*?["):
+            pat = s if (s.endswith((".yml", ".yaml")) or "/" in s) else f"configs/{s}.yml"
+            hits = sorted(glob.glob(pat if os.path.isabs(pat) else str(ROOT / pat)))
+            hits = [h for h in hits if not Path(h).name.startswith("identity_mask_")]
+            log(f"mẫu {s}: {len(hits)} tệp" + (f" ({', '.join(Path(h).stem for h in hits)})" if hits else ""))
+            out += hits
+        else:
+            out.append(s)
+    return list(dict.fromkeys(out))
+
+
+def resolve_spec(spec):
+    """-> (seq, cfg, mask). Tên -> configs/<seq>.yml; đường dẫn .yml -> chính nó (tương đối nếu trong repo),
+    mask đặt cạnh YAML (với configs/ thì trùng configs/identity_mask_<seq>.json)."""
+    if spec.endswith((".yml", ".yaml")):
+        p = Path(spec).resolve()
+        seq = p.stem
+        m = p.with_name(f"identity_mask_{seq}.json")
+        if ROOT in p.parents:
+            return seq, str(p.relative_to(ROOT)), str(m.relative_to(ROOT))
+        return seq, str(p), str(m)
+    return spec, f"configs/{spec}.yml", f"configs/identity_mask_{spec}.json"
+
+
+def report(a, root, ran):
+    """Báo cáo c123_all.py: mặc định mọi sequence trong --root, thư mục vừa chạy được chỉ định đúng (--pin)."""
+    log()
+    log("======== báo cáo" + (" (chỉ các sequence vừa chạy)" if a.report_only_run else " (mọi sequence)"))
+    cmd = [PY, str(REPORT), "--main", a.main, "--root", str(root)]
+    for s, o in ran:
+        cmd += ["--pin", s, str(o)]
+    if a.report_only_run:
+        cmd += ["--seq", *[s for s, _ in ran]]
+    if a.dry_run:
+        log(f"  {show(cmd)}")
+        return
+    t0 = time.time()
+    rc = subprocess.run(cmd, cwd=ROOT).returncode
+    log(f"  báo cáo {'xong' if rc == 0 else f'có bước lỗi (mã {rc})'} sau {time.time() - t0:.0f} s")
+
+
+def stop_pod():
+    pod = os.environ.get("RUNPOD_POD_ID")
+    if not pod or not shutil.which("runpodctl"):
+        log("--stop-pod: không có RUNPOD_POD_ID hoặc runpodctl, không tự tắt được: hãy Stop pod trên trang RunPod")
+        return
+    log(f"--stop-pod: tắt pod {pod} (dữ liệu trên network volume vẫn còn; ổ container mất, chỉ có runs/ tạm)")
+    r = subprocess.run(["runpodctl", "stop", "pod", pod], capture_output=True, text=True)
+    log(f"  {(r.stdout + r.stderr).strip()}")
+
+
+def run_one(a, spec, root, n_auto, mem, ran, summary):
+    """Toàn bộ quy trình cho một sequence. Trả về "ran" (vừa chạy), "done" (đã xong từ trước), "dry", "smoke",
+    "prep" (--no-run) hoặc "fail" (đã ghi lý do vào summary)."""
+    seq, cfg, mask = resolve_spec(spec)
+    log()
+    log(f"======== {seq}")
+    if not (ROOT / cfg).is_file():
+        log(f"  KHÔNG có {cfg}: bỏ qua")
+        summary.append((seq, "không có config"))
+        return "fail"
+    out = root / (f"{seq}_smoke" if a.smoke else a.out_name.format(seq=seq))
+    plogs = root / "logs_pipeline" / seq
+    if not a.dry_run:
+        plogs.mkdir(parents=True, exist_ok=True)
+
+    # 1. dữ liệu + nhãn. Thiếu tệp vì lỗi TẢI -> trả "wait": main() cho tải lại sau --download-wait giây
+    #    (trong lúc chờ thì chạy sequence khác); label_persons tải lại chỉ phần còn thiếu.
+    miss = missing_inputs(cfg, a.ext)
+    attempt = a.dl_attempts.get(seq, 0)
+    if not miss and not (a.relabel and attempt == 0):
+        log("1. dữ liệu: đủ (pkl, 2D, GT" + (", COLMAP" if a.ext else "") + "), bỏ qua label_persons")
+    else:
+        attempt += 1
+        a.dl_attempts[seq] = attempt
+        cmd = [PY, "-m", "preprocessing_data.label_persons", cfg, "--persons", *a.persons]
+        if a.data_dir:
+            cmd += ["--data-dir", a.data_dir]
+        log("1. tải dữ liệu + gán nhãn" + (f" (lần {attempt})" if attempt > 1 else "")
+            + (f"; còn thiếu {len(miss)}: {', '.join(miss[:8])}{' …' if len(miss) > 8 else ''}" if miss else ""))
+        if a.dry_run:
+            log(f"  label_persons: {show(cmd)}")
+        else:
+            ok_run, text = run_capture("label_persons", cmd, plogs / "label.log")
+            miss = missing_inputs(cfg, a.ext)
+            errs = [ln.strip() for ln in text.splitlines() if " ERROR" in ln]
+            if not errs and not ok_run:   # sập (traceback): dòng cuối là tên lỗi, vd ConnectionError: ...
+                errs = [ln.strip() for ln in text.splitlines() if ln.strip()][-1:]
+            if miss:
+                log(f"   CHƯA ĐỦ sau lần {attempt}: thiếu {len(miss)} ({', '.join(miss[:8])}{' …' if len(miss) > 8 else ''})")
+                for e in errs[:6]:
+                    log(f"   {e[:220]}")
+                # lỗi tải (hoặc không rõ: không có dòng ERROR) -> thử lại; lỗi khác (vd pkl hỏng) -> dừng sequence này
+                if errs and not any(DOWNLOAD_HINT.search(e) for e in errs):
+                    log("   lỗi không phải do tải: không thử lại, xem log " + rel(plogs / "label.log"))
+                    summary.append((seq, "label_persons lỗi (không phải lỗi tải)"))
+                    return "fail"
+                if a.download_tries and attempt >= a.download_tries:
+                    summary.append((seq, f"vẫn thiếu dữ liệu sau {attempt} lần tải"))
+                    return "fail"
+                return "wait"
+            if not ok_run:
+                log("   label_persons báo lỗi nhưng đã đủ mọi tệp pipeline cần (vd chỉ thiếu video, không bắt buộc): tiếp tục")
+            if attempt > 1:
+                log(f"   đã tải đủ sau {attempt} lần")
+    # 2. kiểm tra
+    if not a.dry_run:
+        ok, msgs = check_data(cfg, a.ext)
+        log(f"2. kiểm tra dữ liệu: {'đủ' if ok else 'CHƯA ĐỦ'}")
+        for m in msgs:
+            log(f"   {m}")
+        if not ok:
+            log("   chạy lại với --relabel (chỉ tải phần còn thiếu) hoặc kiểm tra quyền chia sẻ trên Drive")
+            summary.append((seq, "thiếu dữ liệu"))
+            return "fail"
+    # 3. mask
+    if (ROOT / mask).is_file() and not a.remask:
+        log(f"3. identity mask: đã có {mask}")
+    else:
+        log("3. identity mask")
+        if not run_step("build_identity_mask", [PY, "build_identity_mask.py", cfg, mask], plogs / "mask.log",
+                        a.dry_run):
+            summary.append((seq, "build_identity_mask lỗi"))
+            return "fail"
+    # 4. thư mục kết quả + runs trên ổ local
+    if a.dry_run:
+        log(f"4. kết quả: {rel(out)}; runs -> {(Path(a.runs_dir) / seq) if a.runs_dir else 'volume'}")
+    else:
+        out.mkdir(parents=True, exist_ok=True)
+        log(f"4. kết quả: {rel(out)}; {link_runs(out, a.runs_dir, seq + ('_smoke' if a.smoke else ''))}")
+
+    # 5a. chạy thử 1 cặp
+    if a.smoke:
+        if a.dry_run:
+            log("5. chạy thử 1 cặp hợp lệ (cần dữ liệu đã gán nhãn để chọn cặp)")
+            return "dry"
+        idx, total, u = smoke_unit(cfg)
+        if idx is None:
+            log("5. không tìm được cặp nào có cả hai camera cùng thấy người")
+            summary.append((seq, "smoke: không có cặp hợp lệ"))
+            return "fail"
+        log(f"5. chạy thử cặp {idx}/{total}: {u['person']} {u['A']['id']} -> {u['B']['id']}")
+        with open(out / f"w{idx}.log", "a", encoding="utf-8") as f:
+            p = subprocess.Popen([str(c) for c in worker_cmd(a, cfg, mask, out, idx, total)], cwd=ROOT,
+                                 env=worker_env(a), stdout=f, stderr=subprocess.STDOUT)
+            CHILDREN.append(p)
+            p.wait()
+        res = out / f"results_w{idx}.csv"
+        rows = list(csv.DictReader(open(res))) if res.is_file() else []
+        oks = [r for r in rows if r.get("status") == "ok"]
+        log(f"   {len(oks)}/{len(rows)} dòng ok (cần {2 * len(a.methods)} = {len(a.methods)} phương pháp × "
+            f"masked/unmasked)" + (f", {oks[0].get('seconds')} giây/cặp" if oks else ""))
+        for r in rows:
+            if r.get("status") != "ok":
+                log(f"   {r.get('method', '')}: {str(r.get('status'))[:200]}")
+        summary.append((seq, f"smoke {len(oks)}/{2 * len(a.methods)} ok"))
+        return "smoke"
+    if a.no_run:
+        summary.append((seq, "đã chuẩn bị"))
+        return "prep"
+
+    # 5b. chạy song song
+    _, total, _ = smoke_unit(cfg)
+    st = done_units(out) if out.is_dir() else {}
+    if total and len(st) >= total:
+        ok = sum(s.startswith("ok") for s in st.values())
+        log(f"5. đã xong từ trước: {len(st)}/{total} cặp (ok {ok}), không chạy lại")
+        summary.append((seq, f"đã xong từ trước ({ok}/{total} ok)"))
+        ran.append((seq, out))
+        return "done"
+    prev = previous_workers(out) if out.is_dir() else None
+    n = a.workers or n_auto
+    if st and prev and prev != n:
+        if a.workers:   # người dùng chỉ định rõ số khác: không tự đổi
+            log(f"5. DỪNG: {rel(out)} đã chạy với {prev} worker, lần này --workers {n}. Resume chia cặp theo số "
+                f"worker nên đổi sẽ chạy trùng: bỏ --workers (tự giữ {prev}), hoặc chia lại bằng reshard_resume.py.")
+            summary.append((seq, f"khác số worker ({prev} ≠ {n})"))
+            return "fail"
+        log(f"5. giữ {prev} worker như lần chạy trước (resume chia cặp theo số worker)")
+        n = prev
+    meta = out / "pipeline.json"
+    if st and meta.is_file() and not a.dry_run:
+        pm = json.load(open(meta))
+        if pm.get("methods") != a.methods:
+            log(f"5. DỪNG: {rel(out)} đã chạy với phương pháp {pm.get('methods')}; resume đánh dấu xong theo cặp nên "
+                "phương pháp mới sẽ không chạy cho cặp đã xong. Dùng --out-name khác.")
+            summary.append((seq, "khác bộ phương pháp"))
+            return "fail"
+    if a.dry_run:
+        log(f"5. {n} worker ({total} cặp, đã có {len(st)}): {show(worker_cmd(a, cfg, mask, out, '<k>', n))}")
+        ran.append((seq, out))
+        return "dry"
+    json.dump({"n_workers": n, "methods": a.methods, "ext": a.ext, "threads": a.threads,
+               "updated": datetime.datetime.now().isoformat(timespec="seconds")}, open(meta, "w"), indent=1)
+    log(f"5. chạy {n} worker: {total} cặp, đã có {len(st)} từ lần trước")
+    t0 = time.time()
+    bad = run_workers(a, seq, cfg, mask, out, n, total, list(range(n)), mem)
+    tries = 0
+    while bad and tries < a.retries and len(done_units(out)) < total:
+        tries += 1
+        log(f"   chạy lại {len(bad)} worker lỗi (lần {tries}/{a.retries}): {bad}")
+        bad = run_workers(a, seq, cfg, mask, out, n, total, bad, mem)
+    st = done_units(out)
+    ok = sum(s.startswith("ok") for s in st.values())
+    log(f"   xong sau {(time.time() - t0) / 60:.0f} phút: {len(st)}/{total} cặp, ok {ok}"
+        + (f"; vẫn còn {len(bad)} worker lỗi, chạy lại cùng lệnh để tiếp tục" if bad else ""))
+    summary.append((seq, f"{ok}/{total} cặp ok, {(time.time() - t0) / 60:.0f} phút"
+                    + (f", {len(bad)} worker lỗi" if bad else "")))
+    ran.append((seq, out))
+    return "ran"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("--seq", nargs="+", required=True, metavar="SEQ",
-                    help="tên sequence = configs/<SEQ>.yml, hoặc đường dẫn tới một tệp .yml")
+                    help="tên sequence (configs/<SEQ>.yml), đường dẫn .yml, hoặc mẫu như '0*_grappling2'; "
+                         "chạy lần lượt theo thứ tự")
     ap.add_argument("--methods", nargs="+", default=DEFAULT_METHODS)
     ap.add_argument("--main", default="convex_l2", help="phương pháp chính của báo cáo")
     ap.add_argument("--persons", nargs="+", default=["aria01", "aria02"])
     ap.add_argument("--data-dir", help="thư mục dữ liệu cho label_persons (mặc định inputs/drive)")
     ap.add_argument("--root", default="output_gvhmr/method_comparison", help="nơi đặt thư mục kết quả")
     ap.add_argument("--out-name", default="{seq}_convex_ext", help="tên thư mục kết quả")
-    ap.add_argument("--workers", type=int, help="mặc định min(vCPU, RAM×0,8/--gb-per-worker)")
-    ap.add_argument("--gb-per-worker", type=float, default=3.0, help="RAM mỗi worker (đo được 2–2,9 GB)")
+    ap.add_argument("--workers", type=int,
+                    help="mặc định min(--cpu-factor × vCPU, RAM×0,8/--gb-per-worker); sequence đã chạy dở thì "
+                         "tự giữ số worker cũ")
+    ap.add_argument("--cpu-factor", type=float, default=1.5,
+                    help="worker trên mỗi vCPU (> 1 vì worker hay chờ đọc dữ liệu từ volume mạng)")
+    ap.add_argument("--gb-per-worker", type=float, default=2.0, help="RAM ước tính mỗi worker (đo được 1–3 GB)")
     ap.add_argument("--threads", type=int, default=1, help="luồng mỗi worker (OMP/MKL/OPENBLAS)")
     ap.add_argument("--runs-dir", default="/root/runs" if os.access("/root", os.W_OK) else "",
                     help="ổ local cho thư mục tạm của từng cặp ('' = giữ trên volume)")
     ap.add_argument("--no-ext", dest="ext", action="store_false", help="chấm bằng EXT=0 (mặc định EXT=1)")
     ap.add_argument("--relabel", action="store_true", help="chạy lại label_persons dù đã có dữ liệu")
     ap.add_argument("--remask", action="store_true", help="tạo lại identity mask")
+    ap.add_argument("--retries", type=int, default=2, help="số lần tự chạy lại worker bị lỗi/bị giết")
+    ap.add_argument("--download-wait", type=float, default=300.0,
+                    help="giây chờ trước khi tải lại khi còn tệp chưa tải được (mặc định 5 phút)")
+    ap.add_argument("--download-tries", type=int, default=0,
+                    help="tối đa bấy nhiêu lần chạy label_persons cho một sequence (0 = thử đến khi đủ)")
     ap.add_argument("--smoke", action="store_true", help="chỉ chạy 1 cặp hợp lệ vào <seq>_smoke rồi dừng")
     ap.add_argument("--no-run", action="store_true", help="chỉ chuẩn bị (dữ liệu, mask, liên kết runs)")
-    ap.add_argument("--no-report", action="store_true", help="không làm báo cáo sau khi chạy")
+    ap.add_argument("--no-report", action="store_true", help="không làm báo cáo")
+    ap.add_argument("--report-at-end", action="store_true",
+                    help="chỉ báo cáo một lần cuối (mặc định: sau mỗi sequence, để luôn có báo cáo mới nhất)")
     ap.add_argument("--report-only-run", action="store_true",
                     help="báo cáo chỉ các sequence vừa chạy (mặc định: mọi sequence trong --root)")
+    ap.add_argument("--stop-pod", action="store_true", help="xong hết thì tắt pod RunPod (runpodctl) cho đỡ tiền")
     ap.add_argument("--stagger", type=float, default=2.0, help="giây giữa hai lần khởi động worker")
     ap.add_argument("--poll", type=float, default=60.0, help="giây giữa hai dòng tiến độ")
     ap.add_argument("--dry-run", action="store_true", help="chỉ in kế hoạch, không chạy gì")
@@ -372,146 +685,65 @@ def main():
     signal.signal(signal.SIGINT, stop_children)
 
     cpus, mem = cpu_limit(), mem_limit_gb()
-    n_auto = max(1, min(cpus, int(mem * 0.8 / a.gb_per_worker)))
-    n = a.workers or n_auto
+    n_auto = max(1, min(int(round(a.cpu_factor * cpus)), int(mem * 0.8 / a.gb_per_worker)))
     root = (ROOT / a.root).resolve()
-    log(f"pod: {cpus} vCPU, {mem:.0f} GB RAM -> {n} worker{'' if a.workers else ' (tự chọn)'}, {a.threads} luồng/worker; "
-        f"EXT={int(a.ext)}; phương pháp: {' '.join(a.methods)}")
-    if n > n_auto:
-        log(f"CẢNH BÁO: {n} worker × {a.gb_per_worker:g} GB > 80% RAM: worker có thể bị hệ thống giết (hết RAM)")
+    specs = expand_specs(a.seq)
+    log(f"pod: {cpus} vCPU, {mem:.0f} GB RAM -> "
+        + (f"{a.workers} worker" if a.workers else f"{n_auto} worker (tự chọn)")
+        + f", {a.threads} luồng/worker; EXT={int(a.ext)}; phương pháp: {' '.join(a.methods)}")
+    log(f"{len(specs)} sequence, chạy lần lượt: {', '.join(resolve_spec(s)[0] for s in specs)}")
+    if a.workers and a.workers * a.gb_per_worker > 0.8 * mem:
+        log(f"CẢNH BÁO: {a.workers} worker × {a.gb_per_worker:g} GB > 80% RAM: worker có thể bị hệ thống giết (hết RAM)")
 
-    summary, ran = [], []
-    for spec in a.seq:
-        # tên sequence (configs/<seq>.yml) hoặc đường dẫn tới một YAML (mask đặt cạnh YAML đó)
-        if spec.endswith((".yml", ".yaml")):
-            seq, cfg = Path(spec).stem, str(Path(spec).resolve())
-            mask = str(Path(cfg).with_name(f"identity_mask_{seq}.json"))
-        else:
-            seq, cfg, mask = spec, f"configs/{spec}.yml", f"configs/identity_mask_{spec}.json"
-        log()
-        log(f"======== {seq}")
-        if not (ROOT / cfg).is_file():
-            log(f"  KHÔNG có {cfg}: bỏ qua")
-            summary.append((seq, "không có config"))
-            continue
-        out = root / (f"{seq}_smoke" if a.smoke else a.out_name.format(seq=seq))
-        plogs = root / "logs_pipeline" / seq
-        if not a.dry_run:
-            plogs.mkdir(parents=True, exist_ok=True)
-
-        # 1. dữ liệu + nhãn
-        if has_local_data(cfg) and not a.relabel:
-            log(f"1. dữ liệu: đã có (pkl_local tồn tại), bỏ qua label_persons")
-        else:
-            cmd = [PY, "-m", "preprocessing_data.label_persons", cfg, "--persons", *a.persons]
-            if a.data_dir:
-                cmd += ["--data-dir", a.data_dir]
-            log("1. tải dữ liệu + gán nhãn")
-            if not run_step("label_persons", cmd, plogs / "label.log", a.dry_run):
-                summary.append((seq, "label_persons lỗi"))
-                continue
-        # 2. kiểm tra
-        if not a.dry_run:
-            ok, msgs = check_data(cfg, a.ext)
-            log(f"2. kiểm tra dữ liệu: {'đủ' if ok else 'CHƯA ĐỦ'}")
-            for m in msgs:
-                log(f"   {m}")
-            if not ok:
-                log("   chạy lại với --relabel (chỉ tải phần còn thiếu) hoặc kiểm tra quyền chia sẻ trên Drive")
-                summary.append((seq, "thiếu dữ liệu"))
-                continue
-        # 3. mask
-        if (ROOT / mask).is_file() and not a.remask:
-            log(f"3. identity mask: đã có {mask}")
-        else:
-            log("3. identity mask")
-            if not run_step("build_identity_mask", [PY, "build_identity_mask.py", cfg, mask], plogs / "mask.log",
-                            a.dry_run):
-                summary.append((seq, "build_identity_mask lỗi"))
-                continue
-        # 4. thư mục kết quả + runs trên ổ local
-        if a.dry_run:
-            log(f"4. kết quả: {rel(out)}; runs -> {(Path(a.runs_dir) / seq) if a.runs_dir else 'volume'}")
-        else:
-            out.mkdir(parents=True, exist_ok=True)
-            log(f"4. kết quả: {rel(out)}; {link_runs(out, a.runs_dir, seq + ('_smoke' if a.smoke else ''))}")
-
-        # 5. chạy
-        if a.smoke:
-            if a.dry_run:
-                log("5. chạy thử 1 cặp hợp lệ (cần dữ liệu đã gán nhãn để chọn cặp)")
-                continue
-            idx, total, u = smoke_unit(cfg)
-            if idx is None:
-                log("5. không tìm được cặp nào có cả hai camera cùng thấy người")
-                summary.append((seq, "smoke: không có cặp hợp lệ"))
-                continue
-            log(f"5. chạy thử cặp {idx}/{total}: {u['person']} {u['A']['id']} -> {u['B']['id']}")
-            with open(out / f"w{idx}.log", "a", encoding="utf-8") as f:
-                p = subprocess.Popen([str(c) for c in worker_cmd(a, cfg, mask, out, idx, total)], cwd=ROOT,
-                                     env=worker_env(a), stdout=f, stderr=subprocess.STDOUT)
-                CHILDREN.append(p)
-                p.wait()
-            rows = list(csv.DictReader(open(out / f"results_w{idx}.csv"))) if (out / f"results_w{idx}.csv").is_file() else []
-            oks = [r for r in rows if r.get("status") == "ok"]
-            log(f"   {len(oks)}/{len(rows)} dòng ok (cần {2 * len(a.methods)} = {len(a.methods)} phương pháp × masked/unmasked)"
-                + (f", {oks[0].get('seconds')} giây/cặp" if oks else ""))
-            for r in rows:
-                if r.get("status") != "ok":
-                    log(f"   {r.get('method', '')}: {str(r.get('status'))[:200]}")
-            summary.append((seq, f"smoke {len(oks)}/{2 * len(a.methods)} ok"))
-            continue
-        if a.no_run:
-            summary.append((seq, "đã chuẩn bị"))
-            continue
-        if a.dry_run:
-            log(f"5. {n} worker: {show(worker_cmd(a, cfg, mask, out, '<k>', n))}")
-            ran.append((seq, out))
-            continue
-        prev = previous_workers(out)
-        st = done_units(out)
-        if st and prev and prev != n:
-            log(f"5. DỪNG: {rel(out)} đã chạy với {prev} worker, lần này {n}. Resume chia cặp theo số worker nên đổi "
-                f"sẽ chạy trùng: dùng --workers {prev}, hoặc chia lại bằng reshard_resume.py.")
-            summary.append((seq, f"khác số worker ({prev} ≠ {n})"))
-            continue
-        meta = out / "pipeline.json"
-        if st and meta.is_file():
-            pm = json.load(open(meta))
-            if pm.get("methods") != a.methods:
-                log(f"5. DỪNG: {rel(out)} đã chạy với phương pháp {pm.get('methods')}; resume đánh dấu xong theo cặp nên "
-                    "phương pháp mới sẽ không chạy cho cặp đã xong. Dùng --out-name khác.")
-                summary.append((seq, "khác bộ phương pháp"))
-                continue
-        json.dump({"n_workers": n, "methods": a.methods, "ext": a.ext, "threads": a.threads,
-                   "updated": datetime.datetime.now().isoformat(timespec="seconds")}, open(meta, "w"), indent=1)
-        idx, total, _ = smoke_unit(cfg)
-        a._start_done = len(st)
-        log(f"5. chạy {n} worker: {total} cặp, đã có {len(st)} từ lần trước")
+    summary, ran, statuses = [], [], []
+    a.dl_attempts = {}   # số lần đã chạy label_persons của từng sequence
+    queue, waiting = list(specs), {}   # waiting: sequence chờ tải lại -> thời điểm được thử lại
+    t_all = time.time()
+    while queue or waiting:
+        if queue:
+            spec = queue.pop(0)
+        else:   # hết việc khác: chờ tới lượt tải lại sớm nhất
+            spec = min(waiting, key=waiting.get)
+            pause = waiting.pop(spec) - time.time()
+            if pause > 0:
+                log()
+                log(f"chờ {dur(pause)} rồi tải lại {resolve_spec(spec)[0]} "
+                    f"(lần {a.dl_attempts.get(resolve_spec(spec)[0], 0) + 1})")
+                time.sleep(pause)
         t0 = time.time()
-        bad = run_workers(a, seq, cfg, mask, out, n, total)
-        st = done_units(out)
-        ok = sum(s.startswith("ok") for s in st.values())
-        log(f"   xong sau {(time.time() - t0) / 60:.0f} phút: {len(st)}/{total} cặp, ok {ok}"
-            + (f", {bad} worker lỗi (chạy lại cùng lệnh để tiếp tục)" if bad else ""))
-        summary.append((seq, f"{ok}/{total} cặp ok" + (f", {bad} worker lỗi" if bad else "")))
-        ran.append((seq, out))
+        try:
+            status = run_one(a, spec, root, n_auto, mem, ran, summary)
+        except SystemExit:
+            raise
+        except Exception as ex:   # một sequence hỏng không được làm dừng cả lượt chạy qua đêm
+            import traceback
+            log(f"  LỖI không lường trước ở {spec}: {type(ex).__name__}: {ex}")
+            traceback.print_exc()
+            stop_children()
+            summary.append((resolve_spec(spec)[0], f"lỗi {type(ex).__name__}"))
+            status = "fail"
+        if status == "wait":   # chưa tải đủ: thử lại sau --download-wait, không chặn các sequence khác
+            waiting[spec] = time.time() + a.download_wait
+            log(f"  tải lại sau {dur(a.download_wait)}"
+                + (f"; trong lúc chờ chạy {len(queue)} sequence còn lại" if queue else ""))
+            continue
+        statuses.append(status)
+        log(f"  ({resolve_spec(spec)[0]}: {(time.time() - t0) / 60:.0f} phút)")
+        # báo cáo ngay sau mỗi sequence vừa chạy: sáng ra luôn có báo cáo mới nhất dù sequence sau bị lỗi
+        if status == "ran" and not (a.no_report or a.report_at_end):
+            report(a, root, ran)
 
-    # báo cáo: mặc định MỌI sequence trong --root (gộp cả các lần chạy trước), thư mục vừa chạy được chỉ định đúng
-    if ran and not a.no_report and not a.smoke:
-        log()
-        log("======== báo cáo" + (" (chỉ các sequence vừa chạy)" if a.report_only_run else " (mọi sequence)"))
-        cmd = [PY, str(REPORT), "--main", a.main, "--root", str(root)]
-        for s, o in ran:
-            cmd += ["--pin", s, str(o)]
-        if a.report_only_run:
-            cmd += ["--seq", *[s for s, _ in ran]]
-        if a.dry_run:
-            log(f"  {show(cmd)}")
-        else:
-            subprocess.run(cmd, cwd=ROOT)
+    # báo cáo cuối: khi chọn --report-at-end, khi chỉ xem kế hoạch, hoặc khi chưa có lần báo cáo nào ở trên
+    if ran and not (a.no_report or a.smoke) and (a.report_at_end or a.dry_run or "ran" not in statuses):
+        report(a, root, ran)
     log()
-    log("TÓM TẮT: " + "; ".join(f"{s}: {r}" for s, r in summary))
+    log(f"TÓM TẮT sau {(time.time() - t_all) / 3600:.1f} giờ:")
+    for s_, r in summary:
+        log(f"  {s_}: {r}")
+    if a.stop_pod and not a.dry_run:
+        stop_pod()
+    if "fail" in statuses:   # mã thoát 1 khi có sequence lỗi, để nối lệnh bằng && cho đúng
+        sys.exit(1)
 
 
 if __name__ == "__main__":
