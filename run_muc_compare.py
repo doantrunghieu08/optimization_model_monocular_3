@@ -9,13 +9,13 @@ output_muc/method_comparison/<seq>_muc_ext; tệp dự đoán ở output_muc/pre
 
 Hai workspace (mỗi pod RunPod chỉ gắn được một network volume):
   * workspace CPU (vd workspace-2, volume có repo này): đề xuất + ablation
-      venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml --seq '0*_grappling2'
+      venv311/bin/python run_gvhmr_pipeline.py --segments configs/harmony4d_segments.yml --seq '0*_grappling2'
     -> output_gvhmr/method_comparison/<seq>_convex_ext
   * workspace GPU (volume có MUC_BK + miniconda3/envs/muc; clone repo này lên đó, chuẩn bị một lần bằng
     bash muc_baseline/setup_workspace.sh /workspace):
-      venv311/bin/python run_muc_compare.py --segments ~/harmony4d_segments.yml --seq 013_grappling2 --smoke \\
+      venv311/bin/python run_muc_compare.py --segments configs/harmony4d_segments.yml --seq 013_grappling2 --smoke \\
           --muc-selftest 4 --muc-videos "videos của Harmony4D.xlsx"        # thử 1 cặp + kiểm tra MUC tách view
-      nohup venv311/bin/python run_muc_compare.py --segments ~/harmony4d_segments.yml --seq '0*_grappling2' \\
+      nohup venv311/bin/python run_muc_compare.py --segments configs/harmony4d_segments.yml --seq '0*_grappling2' \\
           --muc-videos "videos của Harmony4D.xlsx" --stop-pod > logs_muc.out 2>&1 &
     -> output_muc/method_comparison/<seq>_muc_ext
   * gom + báo cáo (ở đâu cũng được, thường là workspace CPU): run_c123.py kéo output_muc về (S3 của volume GPU

@@ -12,8 +12,8 @@ Mỗi sequence được chọn:
     biệt; replace=True (run_gvhmr_pipeline.py --segments-replace) thì cất bản cũ thành <config>.bak-<giờ> rồi ghi.
 Người thiếu (vd config chỉ có aria01) không tính là khác: label_persons --persons tự thêm segment.
 
-  venv311/bin/python -m preprocessing_data.segments ~/Downloads/harmony4d_segments.yml            # liệt kê + so
-  venv311/bin/python -m preprocessing_data.segments ~/Downloads/harmony4d_segments.yml --seq '0*_grappling2' --write
+  venv311/bin/python -m preprocessing_data.segments configs/harmony4d_segments.yml            # liệt kê + so
+  venv311/bin/python -m preprocessing_data.segments configs/harmony4d_segments.yml --seq '0*_grappling2' --write
 """
 import argparse
 import copy

@@ -630,8 +630,35 @@ def is_external(m):
     return m.split("@")[0].strip().lower() in EXTERNAL
 
 
+# Khảo sát độ nhạy (run_gvhmr_pipeline.SENSITIVITY_METHODS): <MAIN>@<λ>=<giá trị>, đúng một khoá trong SENSITIVITY_KEYS.
+# Giá trị > 0 là điểm độ nhạy (bảng/hình riêng ở report_all_methods.py, không vào ABLATION); = 0 tắt hẳn số hạng nên
+# vẫn là ablation (nhưng cũng được vẽ như điểm đầu của đường độ nhạy).
+SENSITIVITY_KEYS = ("lambda_accel", "lambda_ori_accel")
+
+
+def sens_point(m):
+    """'convex_l2@lambda_accel=0.25' -> ('lambda_accel', 0.25); không phải biến thể một-λ của MAIN -> None."""
+    base, _, ov = m.partition("@")
+    if base.strip().lower() != MAIN.split("@")[0] or not ov or "," in ov:
+        return None
+    k, sep, v = ov.partition("=")
+    if not sep or k.strip() not in SENSITIVITY_KEYS:
+        return None
+    try:
+        return k.strip(), float(v)
+    except ValueError:
+        return None
+
+
+def is_sensitivity(m):
+    p = sens_point(m)
+    return p is not None and p[1] > 0
+
+
 def variants(data):
-    return sorted(m for m in {m for v in data.values() for m in v} - set(METHODS) if not is_external(m))
+    """Biến thể ablation của MAIN: mọi nhãn ngoài METHODS, trừ baseline ngoài (MUC) và điểm độ nhạy."""
+    return sorted(m for m in {m for v in data.values() for m in v} - set(METHODS)
+                  if not is_external(m) and not is_sensitivity(m))
 
 
 def ablation_table(name, data, excl, out):

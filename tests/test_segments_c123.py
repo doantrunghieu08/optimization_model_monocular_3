@@ -26,7 +26,7 @@ import run_c123  # noqa: E402
 import run_gvhmr_pipeline as pipe  # noqa: E402
 from preprocessing_data import segments as sg  # noqa: E402
 
-REAL = Path.home() / "Downloads" / "harmony4d_segments.yml"
+REAL = ROOT / "configs" / "harmony4d_segments.yml"
 
 
 COMBINED = """# Generated from Google Spreadsheet
@@ -130,7 +130,7 @@ class SegmentsTests(unittest.TestCase):
         self.assertEqual(c["segments"][1]["cameras"][0]["pkl_local"], "/x/cam01.pkl")   # qua alias
         self.assertEqual([s["name"] for s in lp.load_config(p)], ["zz1_test"])
 
-    @unittest.skipUnless(REAL.is_file(), "không có ~/Downloads/harmony4d_segments.yml")
+    @unittest.skipUnless(REAL.is_file(), "không có configs/harmony4d_segments.yml")
     def test_real_segments_file(self):
         groups, _ = sg.load_segments(REAL)
         self.assertEqual(len(groups), 30)
@@ -155,6 +155,8 @@ class PipelineSegmentsTests(unittest.TestCase):
             self.assertIn(f"ablation ({len(pipe.ABLATION_METHODS)},", out)
             self.assertIn("zz1_test_convex_ext (4 phương pháp)", out)
             self.assertIn(f"zz1_test_abl_ext ({len(pipe.ABLATION_METHODS)} phương pháp)", out)
+            self.assertIn(f"độ nhạy ({len(pipe.SENSITIVITY_METHODS)},", out)
+            self.assertIn(f"zz1_test_sens_ext ({len(pipe.SENSITIVITY_METHODS)} phương pháp)", out)
             # zz2_other chỉ có 1 camera: không có cặp, bỏ qua trước khi tải gì
             self.assertIn("chỉ có 1 camera: không có cặp Master/Slave nào", out)
             self.assertIn("zz2_other: bỏ qua: chỉ 1 camera, không có cặp", out)
@@ -165,29 +167,32 @@ class PipelineSegmentsTests(unittest.TestCase):
                            "--root", str(Path(t) / "out")])
             self.assertNotIn("ablation (", buf.getvalue())
             self.assertNotIn("_abl_ext", buf.getvalue())
+            self.assertNotIn("_sens_ext", buf.getvalue())
             self.assertFalse((ROOT / "configs" / "zz1_test.yml").exists())
             self.assertFalse((ROOT / "configs" / "zz2_other.yml").exists())
 
     def test_run_stages(self):
         root = Path("/r")
-        a = SimpleNamespace(smoke=False, methods=list(pipe.DEFAULT_METHODS), abl_methods=list(pipe.ABLATION_METHODS),
-                            out_name="{seq}_convex_ext", abl_out_name="{seq}_abl_ext", dl_attempts={})
+        a = SimpleNamespace(smoke=False, methods=list(pipe.DEFAULT_METHODS), out_name="{seq}_convex_ext",
+                            extra=[("ablation", list(pipe.ABLATION_METHODS), "{seq}_abl_ext"),
+                                   ("độ nhạy", list(pipe.SENSITIVITY_METHODS), "{seq}_sens_ext")], dl_attempts={})
         st = pipe.run_stages(a, "s", root)
-        self.assertEqual([(o, m) for _, o, m in st], [(root / "s_convex_ext", True), (root / "s_abl_ext", False)])
-        self.assertEqual(st[0][0].methods, pipe.DEFAULT_METHODS)
-        self.assertEqual(st[1][0].methods, pipe.ABLATION_METHODS)
+        self.assertEqual([(o, lab) for _, o, lab in st], [(root / "s_convex_ext", None), (root / "s_abl_ext", "ablation"),
+                                                         (root / "s_sens_ext", "độ nhạy")])
+        self.assertEqual([x[0].methods for x in st],
+                         [pipe.DEFAULT_METHODS, pipe.ABLATION_METHODS, pipe.SENSITIVITY_METHODS])
         self.assertIs(st[1][0].dl_attempts, a.dl_attempts)          # trạng thái tải dùng chung
         self.assertEqual(a.methods, pipe.DEFAULT_METHODS)            # args gốc không bị đổi
         a.smoke = True
-        (sa, o, main), = pipe.run_stages(a, "s", root)
-        self.assertEqual((o, main), (root / "s_smoke", True))
-        self.assertEqual(sa.methods, pipe.DEFAULT_METHODS + pipe.ABLATION_METHODS)
-        a.smoke, a.abl_methods = False, []
+        (sa, o, lab), = pipe.run_stages(a, "s", root)
+        self.assertEqual((o, lab), (root / "s_smoke", None))
+        self.assertEqual(sa.methods, pipe.DEFAULT_METHODS + pipe.ABLATION_METHODS + pipe.SENSITIVITY_METHODS)
+        a.smoke, a.extra = False, [("ablation", [], "{seq}_abl_ext")]
         self.assertEqual(len(pipe.run_stages(a, "s", root)), 1)
         # mỗi ablation là convex_l2 với đúng một khoá ghi đè hợp lệ của fusion.convex_l2
         from fusion_pipeline.convex_l2 import _validate_config
         from run_method_comparison import parse_method
-        for m in pipe.ABLATION_METHODS:
+        for m in pipe.ABLATION_METHODS + pipe.SENSITIVITY_METHODS:
             base, ov = parse_method(m)
             self.assertEqual((base, len(ov)), ("convex_l2", 1), m)
             full = _validate_config({})
@@ -362,6 +367,35 @@ class MergeTests(unittest.TestCase):
         abl = list(csv.DictReader(open(tab / "ablation_masked.csv")))
         self.assertEqual([r["biến thể"] for r in abl], ["Convex-L2 w/o SO(3)"])
         self.assertEqual(set(abl[0]) >= {"Δ PA-MPJPE [CI95]", "Δ MBLE [CI95]", "Δ Accel [CI95]"}, True)
+
+    def test_sensitivity_table_and_figure(self):
+        import report_all_methods as ram
+        import report_c123 as rc
+        abl, sens = ["convex_l2@lambda_accel=0"], ["convex_l2@lambda_accel=0.25", "convex_l2@lambda_accel=4",
+                                                   "convex_l2@lambda_ori_accel=16"]
+        write_dir(self.d / "gv" / "s1_abl_ext", rows_for(abl, 3), abl)
+        write_dir(self.d / "gv" / "s1_sens_ext", rows_for(sens, 4), sens)
+        src = [self.sources[0], str(self.d / "gv" / "{seq}_abl_ext"), str(self.d / "gv" / "{seq}_sens_ext")]
+        out, _ = run_c123.merge_seq("s1", src, self.d / "all", 1e-3, False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ram.main(["--seq", "s1", str(out), "--main", "convex_l2", "--out", str(self.d / "ana"),
+                                       "--B", "50"]), 0)
+        tab = self.d / "ana" / "all_methods_convex_l2" / "tables"
+        rows = list(csv.DictReader(open(tab / "sensitivity_masked.csv")))
+        # λ=0 của ablation là điểm đầu đường λ_accel; đề xuất nằm ở giá trị mặc định của configs/pipeline.yml
+        self.assertEqual([(r["tham số"].split()[0], r["giá trị"]) for r in rows],
+                         [("λ_accel", "0"), ("λ_accel", "0.25"), ("λ_accel", "1 (mặc định)"), ("λ_accel", "4"),
+                          ("λ_ori", "4 (mặc định)"), ("λ_ori", "16")])
+        self.assertEqual(rows[2]["Δ PA-MPJPE [CI95]"], "0")
+        self.assertEqual(rows[1]["× mặc định"], "×0.25")
+        # độ nhạy không lẫn vào ablation (bảng ablation, variants của report_c123)
+        ab = [r["biến thể"] for r in csv.DictReader(open(tab / "ablation_masked.csv"))]
+        self.assertEqual(sorted(ab), ["Convex-L2 w/o SO(3)", "Convex-L2 w/o temporal term"])
+        data, _ = rc.load_dir(str(out), "masked", quiet=True)
+        self.assertEqual(rc.variants(data), ["convex_l2@lambda_accel=0", "convex_l2@static_orientation=false"])
+        self.assertEqual((ram.role(sens[0]), ram.role(abl[0])), ("độ nhạy", "ablation"))
+        figs = {p.name for p in (self.d / "ana" / "all_methods_convex_l2" / "figs").glob("*.png")}
+        self.assertTrue({"sensitivity_lambda.png", "ablation_forest.png"} <= figs)
 
 
 if __name__ == "__main__":

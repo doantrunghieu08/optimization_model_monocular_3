@@ -20,11 +20,12 @@ Chạy trên pod, từ gốc repo (nên trong tmux hoặc nohup vì chạy hàng
   venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2
   venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2 --smoke      # chạy thử 1 cặp hợp lệ trước
   venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2 --dry-run    # chỉ in kế hoạch
-Từ tệp segments gộp nhiều sequence (vd harmony4d_segments.yml của sheet GVHMR_All): tách thành configs/<seq>.yml
+Từ tệp segments gộp nhiều sequence (configs/harmony4d_segments.yml, xuất từ sheet GVHMR_All, nằm trong git
+để hai workspace đọc cùng một bản): tách thành configs/<seq>.yml
 (config có sẵn thì dùng lại; config có sẵn KHÁC tệp segments thì vẫn chạy bằng config có sẵn và in cảnh báo,
 --segments-replace mới ghi đè), thiếu tệp nào thì tải:
-  venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml --seq '0*_grappling2' --dry-run
-  nohup venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml --stop-pod > logs.out 2>&1 &
+  venv311/bin/python run_gvhmr_pipeline.py --segments configs/harmony4d_segments.yml --seq '0*_grappling2' --dry-run
+  nohup venv311/bin/python run_gvhmr_pipeline.py --segments configs/harmony4d_segments.yml --stop-pod > logs.out 2>&1 &
 Chạy qua đêm nhiều sequence liên tiếp, xong thì tắt pod:
   nohup venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2 005_grappling2 010_grappling2 \
       --stop-pod > logs_pipeline.out 2>&1 &
@@ -37,7 +38,8 @@ Khi chạy nhiều sequence: sequence đã đủ cặp được bỏ qua; sequen
 Số worker mặc định = min(1,5 × vCPU được phép, RAM × 0,8 / 2 GB): worker hay phải chờ đọc dữ liệu trên volume
 mạng nên chạy nhiều hơn số lõi một chút thì CPU mới bận. Kết quả: output_gvhmr/method_comparison/<seq>_convex_ext.
 Sau phương pháp chính là giai đoạn ablation của convex_l2 (ABLATION_METHODS, mỗi biến thể bỏ một thành phần) vào
-<seq>_abl_ext; sequence đã xong phương pháp chính chỉ chạy phần này. Gộp và báo cáo: run_c123.py. Sequence < 2 camera
+<seq>_abl_ext, rồi độ nhạy (SENSITIVITY_METHODS, từng λ ×¼ và ×4) vào <seq>_sens_ext; sequence đã xong phương pháp
+chính chỉ chạy các giai đoạn sau. Gộp và báo cáo: run_c123.py. Sequence < 2 camera
 (vd 003_mma3) không có cặp nên bị bỏ qua trước khi tải.
 Thư mục kết quả ghi pipeline.json (số worker, phương pháp): resume với bộ phương pháp khác bị từ chối (đánh dấu
 xong theo cặp, không theo phương pháp); --workers khác số cũ cũng bị từ chối (chia cặp theo số worker).
@@ -73,6 +75,15 @@ ABLATION_METHODS = [
     "convex_l2@lambda_accel=0",             # − làm mượt gia tốc D2 (hình dáng; kéo theo tắt làm mượt gốc)
     "convex_l2@smooth_root=false",          # − làm mượt quỹ đạo gốc (PA/MPJPE/MBLE giữ nguyên, chỉ đổi Accel)
     "convex_l2@fk_project=false",           # − chiếu FK theo chiều dài xương Master (đổi MBLE)
+]
+# Độ nhạy: hai λ chính của convex_l2 nhân/chia 4 quanh giá trị mặc định (lambda_accel 1.0, lambda_ori_accel 4.0 trong
+# configs/pipeline.yml, chọn trên dev 003/013). Cùng với lambda_accel=0 của ablation và mặc định: 4 điểm / 3 điểm mỗi λ.
+# Vào thư mục riêng --sens-out-name; report_all_methods.py vẽ bảng/hình độ nhạy riêng (không lẫn với ablation).
+SENSITIVITY_METHODS = [
+    "convex_l2@lambda_accel=0.25",
+    "convex_l2@lambda_accel=4",
+    "convex_l2@lambda_ori_accel=1",
+    "convex_l2@lambda_ori_accel=16",
 ]
 THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 CHILDREN = []   # worker đang chạy, để dừng khi pipeline bị dừng
@@ -214,17 +225,19 @@ def n_cameras(cfg):
 
 
 def run_stages(a, seq, root):
-    """[(args của giai đoạn, thư mục kết quả, là giai đoạn chính)]. Phương pháp chính (--methods) vào --out-name, rồi
-    ablation (--abl-methods) vào --abl-out-name. --smoke: một thư mục <seq>_smoke chạy thử mọi phương pháp."""
+    """[(args của giai đoạn, thư mục kết quả, tên giai đoạn; None = chính)]. Phương pháp chính (--methods) vào
+    --out-name, rồi từng giai đoạn phụ của a.extra (ablation, độ nhạy) vào thư mục riêng.
+    --smoke: một thư mục <seq>_smoke chạy thử mọi phương pháp."""
     if a.smoke:
         sa = copy.copy(a)
-        sa.methods = list(dict.fromkeys(a.methods + a.abl_methods))
-        return [(sa, root / f"{seq}_smoke", True)]
-    out = [(a, root / a.out_name.format(seq=seq), True)]
-    if a.abl_methods:
-        sa = copy.copy(a)   # nông: dl_attempts, muc_attempts... dùng chung với a
-        sa.methods, sa.out_name = list(a.abl_methods), a.abl_out_name
-        out.append((sa, root / a.abl_out_name.format(seq=seq), False))
+        sa.methods = list(dict.fromkeys(a.methods + [m for _, ms, _ in a.extra for m in ms]))
+        return [(sa, root / f"{seq}_smoke", None)]
+    out = [(a, root / a.out_name.format(seq=seq), None)]
+    for label, ms, name in a.extra:
+        if ms:
+            sa = copy.copy(a)   # nông: dl_attempts, muc_attempts... dùng chung với a
+            sa.methods, sa.out_name = list(ms), name
+            out.append((sa, root / name.format(seq=seq), label))
     return out
 
 
@@ -784,8 +797,8 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
             summary.append((seq, "build_identity_mask lỗi"))
             return "fail"
     statuses = []
-    for sa, out, main in stages:
-        statuses.append(run_stage(sa, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, main))
+    for sa, out, stage in stages:
+        statuses.append(run_stage(sa, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, stage))
         if statuses[-1] == "wait":   # MUC chờ tải lại video: chạy lại cả sequence sau (giai đoạn xong được bỏ qua)
             return "wait"
     for st in ("fail", "ran", "smoke", "prep", "dry", "skip"):
@@ -794,12 +807,13 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
     return "done"
 
 
-def run_stage(a, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, main=True):
-    """Bước 4–5 cho một bộ phương pháp (a.methods) vào thư mục out. main=False: giai đoạn ablation (không ghim vào
-    báo cáo c123_all của pipeline; run_c123.py gộp nó với thư mục chính)."""
-    tag = seq if main else f"{seq} [ablation]"
+def run_stage(a, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, stage=None):
+    """Bước 4–5 cho một bộ phương pháp (a.methods) vào thư mục out. stage = tên giai đoạn phụ (ablation, độ nhạy):
+    không ghim vào báo cáo c123_all của pipeline; run_c123.py gộp nó với thư mục chính. None = giai đoạn chính."""
+    main = stage is None
+    tag = seq if main else f"{seq} [{stage}]"
     if not main:
-        log(f"-- ablation: {len(a.methods)} biến thể -> {rel(out)}")
+        log(f"-- {stage}: {len(a.methods)} biến thể -> {rel(out)}")
     # 4. thư mục kết quả + runs trên ổ local
     if a.dry_run:
         log(f"4. kết quả: {rel(out)}; runs -> {(Path(a.runs_dir) / seq) if a.runs_dir else 'volume'}")
@@ -927,6 +941,11 @@ def main(argv=None):
                          "(vd run_muc_compare.py)")
     ap.add_argument("--abl-out-name", default="{seq}_abl_ext", help="thư mục kết quả của ablation")
     ap.add_argument("--no-ablations", action="store_true", help="không chạy giai đoạn ablation")
+    ap.add_argument("--sens-methods", nargs="+", metavar="M",
+                    help="biến thể khảo sát độ nhạy, chạy sau ablation vào --sens-out-name. Mặc định: "
+                         + " ".join(SENSITIVITY_METHODS) + " khi --methods là mặc định")
+    ap.add_argument("--sens-out-name", default="{seq}_sens_ext", help="thư mục kết quả của khảo sát độ nhạy")
+    ap.add_argument("--no-sensitivity", action="store_true", help="không chạy giai đoạn độ nhạy")
     ap.add_argument("--main", default="convex_l2", help="phương pháp chính của báo cáo")
     ap.add_argument("--persons", nargs="+", default=["aria01", "aria02"])
     ap.add_argument("--data-dir", help="thư mục dữ liệu cho label_persons (mặc định inputs/drive)")
@@ -981,13 +1000,23 @@ def main(argv=None):
     if not (a.seq or a.segments):
         ap.error("cần --seq hoặc --segments")
     a.replaced_cfgs, a.pending_cfgs, a.kept_cfgs, a.seg_ncams = set(), set(), [], {}
-    if a.no_ablations:
-        a.abl_methods = []
-    elif a.abl_methods is None:
-        a.abl_methods = list(ABLATION_METHODS) if a.methods == DEFAULT_METHODS else []
-    a.abl_methods = [m for m in a.abl_methods if m not in a.methods]
-    if a.abl_methods and a.abl_out_name.format(seq="x") == a.out_name.format(seq="x"):
-        ap.error("--abl-out-name phải khác --out-name")
+    # giai đoạn phụ: mặc định chỉ khi --methods là mặc định (vd run_muc_compare.py --methods muc thì không)
+    default = a.methods == DEFAULT_METHODS
+    for attr, off, preset in (("abl_methods", a.no_ablations, ABLATION_METHODS),
+                              ("sens_methods", a.no_sensitivity, SENSITIVITY_METHODS)):
+        given = getattr(a, attr)
+        if off:
+            ms = []
+        elif given is None:
+            ms = list(preset) if default else []
+        else:
+            ms = given
+        setattr(a, attr, [m for m in ms if m not in a.methods])
+    a.sens_methods = [m for m in a.sens_methods if m not in a.abl_methods]
+    a.extra = [("ablation", a.abl_methods, a.abl_out_name), ("độ nhạy", a.sens_methods, a.sens_out_name)]
+    names = [a.out_name] + [n for _, ms, n in a.extra if ms]
+    if len({n.format(seq="x") for n in names}) < len(names):
+        ap.error("--out-name, --abl-out-name, --sens-out-name phải khác nhau")
     a.muc_attempts = {}
     a.muc_pred_dir = (ROOT / a.muc_pred_dir).resolve()
     a.muc_root = a.muc_root or first_existing(os.environ.get("MUC_ROOT"), ROOT.parent / "MUC_BK", "/workspace/MUC_BK")
@@ -1011,9 +1040,9 @@ def main(argv=None):
     log(f"pod: {cpus} vCPU, {mem:.0f} GB RAM -> "
         + (f"{a.workers} worker" if a.workers else f"{n_auto} worker (tự chọn)")
         + f", {a.threads} luồng/worker; EXT={int(a.ext)}; phương pháp: {' '.join(a.methods)}")
-    if a.abl_methods:
-        log(f"ablation ({len(a.abl_methods)}, chạy sau phương pháp chính, vào {a.abl_out_name}): "
-            + " ".join(a.abl_methods))
+    for label, ms, name in a.extra:
+        if ms:
+            log(f"{label} ({len(ms)}, chạy sau phương pháp chính, vào {name}): " + " ".join(ms))
     log(f"{len(specs)} sequence, chạy lần lượt: {', '.join(resolve_spec(s)[0] for s in specs)}")
     if uses_muc(a):
         if a.muc_videos:
@@ -1073,10 +1102,12 @@ def main(argv=None):
     log(f"TÓM TẮT sau {(time.time() - t_all) / 3600:.1f} giờ:")
     for s_, r in summary:
         log(f"  {s_}: {r}")
-    if a.abl_methods and not a.smoke:
-        log(f"  ablation nằm ở {a.abl_out_name} (báo cáo trên chỉ gồm {a.out_name}); bảng/hình gộp mọi phương pháp: "
-            + show([PY, "run_c123.py", "--source", f"{a.root}/{a.out_name}", "--source", f"{a.root}/{a.abl_out_name}"]
-                   + (["--seq", *[s for s, _ in ran]] if ran else [])))
+    extra = [(label, name) for label, ms, name in a.extra if ms]
+    if extra and not a.smoke:
+        log(f"  {', '.join(f'{l} ở {n}' for l, n in extra)} (báo cáo trên chỉ gồm {a.out_name}); bảng/hình gộp mọi "
+            "phương pháp: " + show([PY, "run_c123.py", "--source", f"{a.root}/{a.out_name}"]
+                                   + [x for _, n in extra for x in ("--source", f"{a.root}/{n}")]
+                                   + (["--seq", *[s for s, _ in ran]] if ran else [])))
     if a.kept_cfgs:
         log(f"  CẢNH BÁO: chạy bằng config có sẵn, khác tệp segments {a.segments}: {', '.join(a.kept_cfgs)} "
             "(--segments-replace để dùng tệp segments)")

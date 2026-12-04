@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parent
 PY = sys.executable
 SCRIPTS = ROOT / "output" / "method_comparison" / "analysis" / "scripts"
 DEFAULT_SOURCES = ["output_gvhmr/method_comparison/{seq}_convex_ext", "output_gvhmr/method_comparison/{seq}_abl_ext",
-                   "output_muc/method_comparison/{seq}_muc_ext"]
+                   "output_gvhmr/method_comparison/{seq}_sens_ext", "output_muc/method_comparison/{seq}_muc_ext"]
 KEEP = ("results_w*.csv", "run_meta.json", "pipeline.json", "summary.md")
 MONO = ("pa", "mpjpe", "mble", "accel")
 OWN = "merge.json"   # thư mục gom do lệnh này tạo: chỉ xoá các tệp ghi trong merge.json

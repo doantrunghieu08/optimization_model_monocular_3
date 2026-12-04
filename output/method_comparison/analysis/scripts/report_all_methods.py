@@ -35,8 +35,12 @@ ABL_METS = ("pa", "mpjpe", "mble", "accel")   # ablation: có thành phần ch�
 TAU = 1.0                      # mm: thắng/thua đối đầu khi chênh hơn 1 mm (như HR@1)
 C_EXTERNAL = {"muc": "#CC79A7"}
 C_ABL = ["#E69F00", "#56B4E9", "#000000"]     # Okabe-Ito còn lại; quá 3 ablation thì đổi hình marker
-ROLE_RANK = {"baseline": 0, "baseline ngoài": 1, "khác": 2, "ablation": 3, "đề xuất": 4}
-MARKER = {"baseline": "s", "baseline ngoài": "D", "khác": "v", "ablation": "^", "đề xuất": "o"}
+ROLE_RANK = {"baseline": 0, "baseline ngoài": 1, "khác": 2, "độ nhạy": 3, "ablation": 4, "đề xuất": 5}
+MARKER = {"baseline": "s", "baseline ngoài": "D", "khác": "v", "độ nhạy": "<", "ablation": "^", "đề xuất": "o"}
+SENS_METS = ("pa", "mpjpe", "accel")   # λ của convex_l2 không đổi MBLE (FK giữ chiều dài xương Master)
+SENS_NAME = {"lambda_accel": "λ_accel (gia tốc D2 của khớp và gốc)", "lambda_ori_accel": "λ_ori (gia tốc hướng SO(3))"}
+SENS_TEX = {"lambda_accel": r"$\lambda_{\mathrm{accel}}$", "lambda_ori_accel": r"$\lambda_{\mathrm{ori}}$"}
+SENS_DEFAULT = {"lambda_accel": 1.0, "lambda_ori_accel": 4.0}   # dự phòng khi không đọc được configs/pipeline.yml
 
 
 # ----------------------------------------------------------------------------- phương pháp
@@ -47,6 +51,8 @@ def role(m):
         return "baseline"
     if rc.is_external(m):
         return "baseline ngoài"
+    if rc.is_sensitivity(m):
+        return "độ nhạy"
     return "ablation" if m.split("@")[0] == rc.MAIN.split("@")[0] else "khác"
 
 
@@ -277,6 +283,69 @@ def ablation_tables(T, L, methods, mask, B):
     return res
 
 
+def sens_defaults():
+    """Giá trị mặc định của các λ (điểm của chính đề xuất trên đường độ nhạy): configs/pipeline.yml, fusion.<main>."""
+    d = dict(SENS_DEFAULT)
+    try:
+        import yaml
+        with open(os.path.join(ROOT, "configs", "pipeline.yml"), encoding="utf-8") as f:
+            sec = ((yaml.safe_load(f) or {}).get("fusion") or {}).get(rc.MAIN.split("@")[0]) or {}
+        d.update({k: float(sec[k]) for k in d if k in sec})
+    except (OSError, ValueError, TypeError, AttributeError, ImportError):
+        pass
+    return d
+
+
+def sensitivity_tables(T, L, methods, mask, B):
+    """Mỗi λ một đường: các điểm <main>@λ=v (kể cả λ=0 của ablation) + chính đề xuất ở giá trị mặc định, trên các cặp
+    có đủ mọi điểm của λ đó. -> {λ: [(giá trị, phương pháp, {chỉ số: (n, sai số tb, Δ, lo, hi)})]} ({} khi không có)."""
+    pts = collections.defaultdict(list)
+    for m in methods:
+        p = rc.sens_point(m)
+        if p:
+            pts[p[0]].append((p[1], m))
+    if not any(v > 0 for ps in pts.values() for v, _ in ps):
+        return {}
+    dflt = sens_defaults()
+    out, rows, best = {}, [], set()
+    for key in [k for k in rc.SENSITIVITY_KEYS if k in pts]:
+        curve = sorted(pts[key] + [(dflt[key], rc.MAIN)])
+        ms = [m for _, m in curve]
+        res = {}
+        for met in SENS_METS:
+            keys, _, F = matrix(L, ms, met)
+            if not len(keys):
+                continue
+            D = F - F[:, [ms.index(rc.MAIN)]]
+            o, lo, hi = boot_mean(keys, D, B)
+            res[met] = [(len(keys), float(F[:, i].mean()), float(o[i]), float(lo[i]), float(hi[i]))
+                        for i in range(len(ms))]
+        if not res:
+            continue
+        out[key] = [(v, m, {met: res[met][i] for met in res}) for i, (v, m) in enumerate(curve)]
+        for v, m, r in out[key]:
+            row = [SENS_NAME.get(key, key), f"{v:g}" + (" (mặc định)" if m == rc.MAIN else ""), f"×{v / dflt[key]:g}"]
+            for met in SENS_METS:
+                x = r.get(met)
+                if x is None:
+                    row += ["—", "—"]
+                    continue
+                row += [f2(x[1]), "0" if m == rc.MAIN else ci(x[2], x[3], x[4])]
+                if m != rc.MAIN and (x[3] > 1e-6 or x[4] < -1e-6):
+                    best.add((len(rows), len(row) - 1))
+            row.append(next(iter(r.values()))[0])
+            rows.append(row)
+    if not rows:
+        return {}
+    T.add(f"sensitivity_{mask}", f"Độ nhạy theo λ của {pretty(rc.MAIN)} ({mask}, gộp mọi sequence)",
+          ["tham số", "giá trị", "× mặc định"] + [x for met in SENS_METS for x in (f"{NAME[met]}", f"Δ {NAME[met]} [CI95]")]
+          + ["cặp"], rows, best,
+          note=f"Mỗi λ đổi riêng, các tham số khác giữ mặc định; mỗi λ trên các cặp có đủ mọi điểm của nó. Δ = sai số ở "
+               f"giá trị đó − sai số ở giá trị mặc định (mm; Accel mm/frame²), dương = kém hơn mặc định; in đậm: CI95 "
+               "bootstrap cụm không chứa 0. λ = 0 là ablation (tắt hẳn số hạng; λ_accel = 0 tắt luôn làm mượt gốc).")
+    return out
+
+
 def coverage_table(T, L, methods, mask):
     rows = []
     for n, (M, _) in L.items():
@@ -438,6 +507,47 @@ def fig_ablation(figdir, res, captions):
          "on bone lengths (FK projection) or on the root trajectory.", captions)
 
 
+def fig_sensitivity(figdir, sens, captions):
+    """Lưới (λ × chỉ số): Δ sai số so với giá trị mặc định theo từng giá trị λ (trục x theo thứ tự giá trị, cách đều,
+    vì các bước là bội số); điểm mặc định màu đề xuất; chấm đặc = CI95 không chứa 0."""
+    keys_ = [k for k in rc.SENSITIVITY_KEYS if k in sens]
+    if not keys_:
+        return
+    fig, axes = plt.subplots(len(keys_), len(SENS_METS), figsize=(7.2, 1.9 * len(keys_) + 0.6), squeeze=False)
+    tag = iter("abcdefghij")
+    for r, key in enumerate(keys_):
+        curve = sens[key]
+        x = np.arange(len(curve))
+        for c, met in enumerate(SENS_METS):
+            ax = axes[r, c]
+            pts = [(i, d[met]) for i, (_, _, d) in enumerate(curve) if met in d]
+            if pts:
+                ax.plot([i for i, _ in pts], [p[2] for _, p in pts], color=rf.MUTED, lw=0.8, zorder=2)
+            for i, (v, m, d) in enumerate(curve):
+                if met not in d:
+                    continue
+                n_, _, o, lo, hi = d[met]
+                if m == rc.MAIN:
+                    ax.plot(i, 0, "o", color=rf.C_MAIN, ms=5.5, zorder=4)
+                    continue
+                sig = lo > 1e-6 or hi < -1e-6
+                ax.errorbar(i, o, yerr=[[o - lo], [hi - o]], fmt="o", color=rf.INK, ms=4.5, lw=0.9, capsize=0,
+                            mfc=rf.INK if sig else "white", zorder=3)
+            ax.axhline(0, color=rf.C_MONO, lw=0.6, zorder=1)
+            ax.set_xticks(x)
+            ax.set_xticklabels([f"{v:g}" + ("\n(default)" if m == rc.MAIN else "") for v, m, _ in curve], fontsize=7)
+            ax.set_xlabel(SENS_TEX.get(key, key))
+            ax.set_title(f"({next(tag)}) {rf.MET_NAME[met]}", loc="left", fontsize=8)
+            ax.grid(axis="x", visible=False)
+            ax.set_ylabel("Δ error (mm/frame$^2$)" if met == "accel" else "Δ error (mm)", fontsize=7)
+    fig.suptitle(f"Sensitivity of {pretty(rc.MAIN)} to its weights: error(value) − error(default); above 0 = worse",
+                 fontsize=8, y=1.0)
+    fig.tight_layout(h_pad=1.2, w_pad=1.0)
+    save(fig, figdir, "sensitivity_lambda", f"Each weight of {pretty(rc.MAIN)} varied alone around its default (orange), "
+         "others fixed; pairs that have every value of that weight; 95% cluster-bootstrap CI, filled: the CI excludes "
+         "0. A value of 0 switches the term off (the ablation).", captions)
+
+
 def fig_scatter(figdir, L, ext, col, captions):
     keys, _, F = matrix(L, [rc.MAIN, ext], "pa")
     if len(keys) < 3:
@@ -540,22 +650,24 @@ def main(argv=None):
         saf = safety_tables(T, L, methods, mask, a.B)
         res = h2h_tables(T, L, methods, mask, a.B)
         abl = ablation_tables(T, L, methods, mask, a.B)
+        sens = sensitivity_tables(T, L, methods, mask, a.B)
         if mask == "masked" and not a.no_figs:
             fig_absolute(figdir, saf, methods, col, captions)
             # hình có chú giải màu: chỉ đề xuất + baseline (ablation có hình riêng fig7 của c123, nhãn theo trục)
-            nab = [m for m in methods if role(m) != "ablation"]
+            nab = [m for m in methods if role(m) not in ("ablation", "độ nhạy")]
             fig_per_sequence(figdir, L, nab, col, captions)
             fig_ecdf(figdir, {k: (v[0], v[1], v[2][:, [methods.index(m) for m in nab]], v[3])
                               for k, v in saf.items()}, nab, col, captions)
             fig_h2h(figdir, res, nab, col, captions)
             fig_ablation(figdir, abl, captions)
+            fig_sensitivity(figdir, sens, captions)
             for ext in [m for m in methods if role(m) == "baseline ngoài"]:
                 fig_scatter(figdir, L, ext, col, captions)
         shown = shown or methods
     if not T.items:
         return 1
     rank = lambda stem: 2.5 if stem.startswith("h2h_seq") else next(
-        i for i, p in enumerate(("coverage", "safety", "h2h", "ablation", "abs", "")) if stem.startswith(p))
+        i for i, p in enumerate(("coverage", "safety", "h2h", "ablation", "sensitivity", "abs", "")) if stem.startswith(p))
     met_i = lambda stem: next((i for i, (m, _) in enumerate(METS) if f"_{m}_" in stem), -1)
     order_ = sorted(T.items, key=lambda t: (t[0].endswith("unmasked"), rank(t[0]), met_i(t[0]), t[0]))
     rf.write_captions(figdir, captions)
