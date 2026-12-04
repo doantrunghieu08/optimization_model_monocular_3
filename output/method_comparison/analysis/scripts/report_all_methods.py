@@ -31,6 +31,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 METS = (("pa", "PA-MPJPE"), ("mpjpe", "MPJPE"), ("mble", "MBLE"), ("accel", "Accel"))
 NAME = dict(METS)
 FIG_METS = ("pa", "mpjpe", "accel")
+ABL_METS = ("pa", "mpjpe", "mble", "accel")   # ablation: có thành phần chỉ tác động lên MBLE (FK) hoặc Accel (làm mượt gốc)
 TAU = 1.0                      # mm: thắng/thua đối đầu khi chênh hơn 1 mm (như HR@1)
 C_EXTERNAL = {"muc": "#CC79A7"}
 C_ABL = ["#E69F00", "#56B4E9", "#000000"]     # Okabe-Ito còn lại; quá 3 ablation thì đổi hình marker
@@ -246,6 +247,36 @@ def h2h_tables(T, L, methods, mask, B):
     return res
 
 
+def excludes_zero(r, eps=1e-6):
+    """CI95 của kết quả h2h không chứa 0 (bỏ qua nhiễu số thực: biến thể không đổi chỉ số cho Δ ≈ ±1e-13)."""
+    return r[2] > eps or r[3] < -eps
+
+
+def ablation_tables(T, L, methods, mask, B):
+    """Mỗi biến thể ablation (<main>@...) so với đề xuất đầy đủ trên các cặp có cả hai, đủ 4 chỉ số.
+    -> {chỉ số: {biến thể: kết quả h2h}} ({} khi không có ablation)."""
+    abl = [m for m in methods if role(m) == "ablation"]
+    if not abl:
+        return {}
+    res = {met: {v: h2h(L, v, met, B) for v in abl} for met in ABL_METS}
+    rows, best = [], set()
+    for i, v in enumerate(abl):
+        row = [pretty(v), rc.ABLATION_NOTES.get(v, "")]
+        for j, met in enumerate(ABL_METS, start=2):
+            r = res[met][v]
+            row.append("—" if r is None else ci(r[1], r[2], r[3]))
+            if r and excludes_zero(r):
+                best.add((i, j))
+        row.append(max((res[m][v][0] for m in ABL_METS if res[m][v]), default=0))
+        rows.append(row)
+    T.add(f"ablation_{mask}", f"Ablation: bỏ từng thành phần của {pretty(rc.MAIN)} ({mask}, gộp mọi sequence)",
+          ["biến thể", "thành phần bị bỏ", *[f"Δ {NAME[m]} [CI95]" for m in ABL_METS], "cặp"], rows, best,
+          note=f"Δ = sai số của biến thể − sai số của {pretty(rc.MAIN)} đầy đủ (mm; Accel mm/frame²), trên các cặp "
+               "có cả hai; dương = thành phần bị bỏ có ích, âm = bỏ đi lại tốt hơn; in đậm: CI95 bootstrap cụm không "
+               "chứa 0. MBLE/Accel cho thấy các thành phần chỉ tác động lên chúng (chiếu FK, làm mượt gốc).")
+    return res
+
+
 def coverage_table(T, L, methods, mask):
     rows = []
     for n, (M, _) in L.items():
@@ -376,6 +407,37 @@ def fig_h2h(figdir, res, methods, col, captions):
          f"methods share.", captions)
 
 
+def fig_ablation(figdir, res, captions):
+    """Forest 2×2 (PA, MPJPE, MBLE, Accel): Δ = sai số(biến thể) − sai số(đề xuất đầy đủ). Danh tính theo nhãn trục y
+    (không theo màu); chấm đặc = CI95 không chứa 0."""
+    abl = list(res[ABL_METS[0]]) if res else []
+    if not abl:
+        return
+    fig, axes = plt.subplots(2, 2, figsize=(7.2, 2 * (0.45 + 0.28 * len(abl)) + 1.0), sharey=True)
+    axes = axes.ravel()
+    y = np.arange(len(abl))[::-1]
+    for i, (ax, met) in enumerate(zip(axes, ABL_METS)):
+        for yy, v in zip(y, abl):
+            r = res[met].get(v)
+            if r:
+                sig = excludes_zero(r)
+                ax.errorbar(r[1], yy, xerr=[[r[1] - r[2]], [r[3] - r[1]]], fmt="o", color=rf.INK, ms=4.5, lw=0.9,
+                            capsize=0, mfc=rf.INK if sig else "white", zorder=3)
+        ax.axvline(0, color=rf.C_MONO, lw=0.6)
+        ax.set_title(f"({'abcd'[i]}) {rf.MET_NAME[met]}", loc="left", fontsize=8)
+        ax.set_xlabel(f"Δ error ({'mm/frame$^2$' if met == 'accel' else 'mm'})")
+        ax.grid(axis="y", visible=False)
+    for ax in axes[::2]:
+        ax.set_yticks(y)
+        ax.set_yticklabels([pretty(v) for v in abl])
+    fig.suptitle(f"Removing one component of {pretty(rc.MAIN)}: error(variant) − error(full); right of 0 = the "
+                 "component helps", fontsize=8, y=1.0)
+    fig.tight_layout(h_pad=1.0, w_pad=1.0)
+    save(fig, figdir, "ablation_forest", f"Ablation of {pretty(rc.MAIN)} on the pairs each variant shares with the "
+         "full method, 95% cluster-bootstrap CI; filled: the CI excludes 0. MBLE and Accel show the parts that act only "
+         "on bone lengths (FK projection) or on the root trajectory.", captions)
+
+
 def fig_scatter(figdir, L, ext, col, captions):
     keys, _, F = matrix(L, [rc.MAIN, ext], "pa")
     if len(keys) < 3:
@@ -477,18 +539,23 @@ def main(argv=None):
         abs_tables(T, L, methods, mask)
         saf = safety_tables(T, L, methods, mask, a.B)
         res = h2h_tables(T, L, methods, mask, a.B)
+        abl = ablation_tables(T, L, methods, mask, a.B)
         if mask == "masked" and not a.no_figs:
             fig_absolute(figdir, saf, methods, col, captions)
-            fig_per_sequence(figdir, L, methods, col, captions)
-            fig_ecdf(figdir, saf, methods, col, captions)
-            fig_h2h(figdir, res, methods, col, captions)
+            # hình có chú giải màu: chỉ đề xuất + baseline (ablation có hình riêng fig7 của c123, nhãn theo trục)
+            nab = [m for m in methods if role(m) != "ablation"]
+            fig_per_sequence(figdir, L, nab, col, captions)
+            fig_ecdf(figdir, {k: (v[0], v[1], v[2][:, [methods.index(m) for m in nab]], v[3])
+                              for k, v in saf.items()}, nab, col, captions)
+            fig_h2h(figdir, res, nab, col, captions)
+            fig_ablation(figdir, abl, captions)
             for ext in [m for m in methods if role(m) == "baseline ngoài"]:
                 fig_scatter(figdir, L, ext, col, captions)
         shown = shown or methods
     if not T.items:
         return 1
     rank = lambda stem: 2.5 if stem.startswith("h2h_seq") else next(
-        i for i, p in enumerate(("coverage", "safety", "h2h", "abs", "")) if stem.startswith(p))
+        i for i, p in enumerate(("coverage", "safety", "h2h", "ablation", "abs", "")) if stem.startswith(p))
     met_i = lambda stem: next((i for i, (m, _) in enumerate(METS) if f"_{m}_" in stem), -1)
     order_ = sorted(T.items, key=lambda t: (t[0].endswith("unmasked"), rank(t[0]), met_i(t[0]), t[0]))
     rf.write_captions(figdir, captions)

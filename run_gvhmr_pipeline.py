@@ -36,11 +36,15 @@ Khi chạy nhiều sequence: sequence đã đủ cặp được bỏ qua; sequen
 
 Số worker mặc định = min(1,5 × vCPU được phép, RAM × 0,8 / 2 GB): worker hay phải chờ đọc dữ liệu trên volume
 mạng nên chạy nhiều hơn số lõi một chút thì CPU mới bận. Kết quả: output_gvhmr/method_comparison/<seq>_convex_ext.
+Sau phương pháp chính là giai đoạn ablation của convex_l2 (ABLATION_METHODS, mỗi biến thể bỏ một thành phần) vào
+<seq>_abl_ext; sequence đã xong phương pháp chính chỉ chạy phần này. Gộp và báo cáo: run_c123.py. Sequence < 2 camera
+(vd 003_mma3) không có cặp nên bị bỏ qua trước khi tải.
 Thư mục kết quả ghi pipeline.json (số worker, phương pháp): resume với bộ phương pháp khác bị từ chối (đánh dấu
 xong theo cặp, không theo phương pháp); --workers khác số cũ cũng bị từ chối (chia cặp theo số worker).
 Ctrl+C / kill: dừng mọi worker; chạy lại cùng lệnh để tiếp tục.
 """
 import argparse
+import copy
 import csv
 import datetime
 import glob
@@ -58,6 +62,18 @@ ROOT = Path(__file__).resolve().parent
 PY = sys.executable
 REPORT = ROOT / "output" / "method_comparison" / "analysis" / "scripts" / "c123_all.py"
 DEFAULT_METHODS = ["naive", "adaptive_naive", "convex_l2", "convex_l2@static_orientation=false"]
+# Ablation của convex_l2: mỗi biến thể bỏ đúng một thành phần (các khoá trong fusion.convex_l2, configs/pipeline.yml).
+# Chạy SAU phương pháp chính, vào thư mục riêng --abl-out-name (resume độc lập; sequence đã chạy xong phương pháp chính
+# chỉ phải chạy phần này); run_c123.py gộp hai thư mục (kiểm tra mono khớp) trước khi báo cáo.
+ABLATION_METHODS = [
+    "convex_l2@use_prior=false",            # − mọi prior tin cậy: aM = aS = 1
+    "convex_l2@conf_2d_power=0",            # − trọng số confidence 2D (GVHMR/ViTPose)
+    "convex_l2@occluded_joint_weight=1.0",  # − hạ trọng số khớp bị che (mesh)
+    "convex_l2@depth_outlier_weight=1.0",   # − hạ trọng số frame nổ depth
+    "convex_l2@lambda_accel=0",             # − làm mượt gia tốc D2 (hình dáng; kéo theo tắt làm mượt gốc)
+    "convex_l2@smooth_root=false",          # − làm mượt quỹ đạo gốc (PA/MPJPE/MBLE giữ nguyên, chỉ đổi Accel)
+    "convex_l2@fk_project=false",           # − chiếu FK theo chiều dài xương Master (đổi MBLE)
+]
 THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 CHILDREN = []   # worker đang chạy, để dừng khi pipeline bị dừng
 
@@ -190,6 +206,26 @@ def absent_persons(cfg):
 DOWNLOAD_HINT = re.compile(r"retriev|download|quota|too many|many accesses|access|permission|http|connection|"
                            r"timed? ?out|temporar|reset by peer|ssl|remote|unavailable|incomplete|tải thiếu|"
                            r"\b(429|500|502|503)\b|EOF", re.I)
+
+
+def n_cameras(cfg):
+    """Số camera khác nhau của config (mọi segment); < 2 thì không có cặp Master/Slave nào."""
+    return len(yaml_cameras(cfg)[1])
+
+
+def run_stages(a, seq, root):
+    """[(args của giai đoạn, thư mục kết quả, là giai đoạn chính)]. Phương pháp chính (--methods) vào --out-name, rồi
+    ablation (--abl-methods) vào --abl-out-name. --smoke: một thư mục <seq>_smoke chạy thử mọi phương pháp."""
+    if a.smoke:
+        sa = copy.copy(a)
+        sa.methods = list(dict.fromkeys(a.methods + a.abl_methods))
+        return [(sa, root / f"{seq}_smoke", True)]
+    out = [(a, root / a.out_name.format(seq=seq), True)]
+    if a.abl_methods:
+        sa = copy.copy(a)   # nông: dl_attempts, muc_attempts... dùng chung với a
+        sa.methods, sa.out_name = list(a.abl_methods), a.abl_out_name
+        out.append((sa, root / a.abl_out_name.format(seq=seq), False))
+    return out
 
 
 def yaml_cameras(cfg):
@@ -568,6 +604,8 @@ def segment_specs(a, root):
         if p.is_file():
             old_sha[s] = data_sha((yaml.safe_load(p.read_text(encoding="utf-8")) or {}).get("segments") or [])
     res, unmatched = materialize(a.segments, a.seq, "configs", a.segments_replace, write=not a.dry_run)
+    for s in names:
+        a.seg_ncams[s] = len({str(c.get("id")) for g in groups[s] for c in g.get("cameras") or []})
     log(f"tệp segments {a.segments}: {len(groups)} sequence, chọn {len(res)}"
         + (f" theo {' '.join(a.seq)}" if a.seq else ""))
     specs, skipped = [], [(p, "mẫu không khớp sequence nào trong tệp segments") for p in unmatched]
@@ -657,23 +695,30 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
     seq, cfg, mask = resolve_spec(spec)
     log()
     log(f"======== {seq}")
-    if not (ROOT / cfg).is_file() and seq in a.pending_cfgs:
-        log(f"  (--dry-run) {cfg} sẽ được tạo từ tệp segments, rồi: tải dữ liệu + gán nhãn, kiểm tra, mask, "
-            f"chạy vào {rel(root / a.out_name.format(seq=seq))}")
+    pending = not (ROOT / cfg).is_file() and seq in a.pending_cfgs
+    ncam = a.seg_ncams.get(seq) if pending else (n_cameras(cfg) if (ROOT / cfg).is_file() else None)
+    if ncam is not None and ncam < 2:   # 0 cặp Master/Slave: không tải gì, không khởi động worker
+        log(f"  chỉ có {ncam} camera: không có cặp Master/Slave nào, bỏ qua (không tải dữ liệu)")
+        summary.append((seq, f"bỏ qua: chỉ {ncam} camera, không có cặp"))
+        return "skip"
+    stages = run_stages(a, seq, root)
+    if pending:
+        log(f"  (--dry-run) {cfg} sẽ được tạo từ tệp segments, rồi: tải dữ liệu + gán nhãn, kiểm tra, mask, chạy vào "
+            + "; ".join(f"{rel(o)} ({len(sa.methods)} phương pháp)" for sa, o, _ in stages))
         return "dry"
     if not (ROOT / cfg).is_file():
         log(f"  KHÔNG có {cfg}: bỏ qua")
         summary.append((seq, "không có config"))
         return "fail"
-    out = root / (f"{seq}_smoke" if a.smoke else a.out_name.format(seq=seq))
     plogs = root / "logs_pipeline" / seq
     if not a.dry_run:
         plogs.mkdir(parents=True, exist_ok=True)
-    changed = data_changed(out, cfg)   # trước khi tải gì: kết quả cũ thuộc bộ dữ liệu khác thì không resume
-    if changed:
-        log(f"  DỪNG: {changed}")
-        summary.append((seq, "dữ liệu của config khác lần chạy trước (dùng --out-name khác)"))
-        return "fail"
+    for _, out, _ in stages:
+        changed = data_changed(out, cfg)   # trước khi tải gì: kết quả cũ thuộc bộ dữ liệu khác thì không resume
+        if changed:
+            log(f"  DỪNG: {changed}")
+            summary.append((seq, "dữ liệu của config khác lần chạy trước (dùng --out-name khác)"))
+            return "fail"
 
     # 1. dữ liệu + nhãn. Thiếu tệp vì lỗi TẢI -> trả "wait": main() cho tải lại sau --download-wait giây
     #    (trong lúc chờ thì chạy sequence khác); label_persons tải lại chỉ phần còn thiếu.
@@ -738,12 +783,29 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
                         a.dry_run):
             summary.append((seq, "build_identity_mask lỗi"))
             return "fail"
+    statuses = []
+    for sa, out, main in stages:
+        statuses.append(run_stage(sa, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, main))
+        if statuses[-1] == "wait":   # MUC chờ tải lại video: chạy lại cả sequence sau (giai đoạn xong được bỏ qua)
+            return "wait"
+    for st in ("fail", "ran", "smoke", "prep", "dry", "skip"):
+        if st in statuses:
+            return st
+    return "done"
+
+
+def run_stage(a, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, main=True):
+    """Bước 4–5 cho một bộ phương pháp (a.methods) vào thư mục out. main=False: giai đoạn ablation (không ghim vào
+    báo cáo c123_all của pipeline; run_c123.py gộp nó với thư mục chính)."""
+    tag = seq if main else f"{seq} [ablation]"
+    if not main:
+        log(f"-- ablation: {len(a.methods)} biến thể -> {rel(out)}")
     # 4. thư mục kết quả + runs trên ổ local
     if a.dry_run:
         log(f"4. kết quả: {rel(out)}; runs -> {(Path(a.runs_dir) / seq) if a.runs_dir else 'volume'}")
     else:
         out.mkdir(parents=True, exist_ok=True)
-        log(f"4. kết quả: {rel(out)}; {link_runs(out, a.runs_dir, seq + ('_smoke' if a.smoke else ''))}")
+        log(f"4. kết quả: {rel(out)}; {link_runs(out, a.runs_dir, out.name if not main else seq + ('_smoke' if a.smoke else ''))}")
 
     # 5a. chạy thử 1 cặp
     if a.smoke:
@@ -753,7 +815,7 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
         idx, total, u = smoke_unit(cfg)
         if idx is None:
             log("5. không tìm được cặp nào có cả hai camera cùng thấy người")
-            summary.append((seq, "smoke: không có cặp hợp lệ"))
+            summary.append((tag, "smoke: không có cặp hợp lệ"))
             return "fail"
         log(f"5. chạy thử cặp {idx}/{total}: {u['person']} {u['A']['id']} -> {u['B']['id']}")
         if uses_muc(a):
@@ -773,20 +835,25 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
         for r in rows:
             if r.get("status") != "ok":
                 log(f"   {r.get('method', '')}: {str(r.get('status'))[:200]}")
-        summary.append((seq, f"smoke {len(oks)}/{2 * len(a.methods)} ok"))
+        summary.append((tag, f"smoke {len(oks)}/{2 * len(a.methods)} ok"))
         return "smoke"
     if a.no_run:
-        summary.append((seq, "đã chuẩn bị"))
+        summary.append((tag, "đã chuẩn bị"))
         return "prep"
 
     # 5b. chạy song song
     _, total, _ = smoke_unit(cfg)
+    if not total:
+        log("5. không có cặp Master/Slave nào trong config: bỏ qua")
+        summary.append((tag, "bỏ qua: không có cặp"))
+        return "skip"
     st = done_units(out) if out.is_dir() else {}
     if total and len(st) >= total:
         ok = sum(s.startswith("ok") for s in st.values())
         log(f"5. đã xong từ trước: {len(st)}/{total} cặp (ok {ok}), không chạy lại")
-        summary.append((seq, f"đã xong từ trước ({ok}/{total} ok)"))
-        ran.append((seq, out))
+        summary.append((tag, f"đã xong từ trước ({ok}/{total} ok)"))
+        if main:
+            ran.append((seq, out))
         return "done"
     prev = previous_workers(out) if out.is_dir() else None
     n = a.workers or n_auto
@@ -794,7 +861,7 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
         if a.workers:   # người dùng chỉ định rõ số khác: không tự đổi
             log(f"5. DỪNG: {rel(out)} đã chạy với {prev} worker, lần này --workers {n}. Resume chia cặp theo số "
                 f"worker nên đổi sẽ chạy trùng: bỏ --workers (tự giữ {prev}), hoặc chia lại bằng reshard_resume.py.")
-            summary.append((seq, f"khác số worker ({prev} ≠ {n})"))
+            summary.append((tag, f"khác số worker ({prev} ≠ {n})"))
             return "fail"
         log(f"5. giữ {prev} worker như lần chạy trước (resume chia cặp theo số worker)")
         n = prev
@@ -805,7 +872,7 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
         if pm.get("methods") != a.methods:
             log(f"5. DỪNG: {rel(out)} đã chạy với phương pháp {pm.get('methods')}; resume đánh dấu xong theo cặp nên "
                 "phương pháp mới sẽ không chạy cho cặp đã xong. Dùng --out-name khác.")
-            summary.append((seq, "khác bộ phương pháp"))
+            summary.append((tag, "khác bộ phương pháp"))
             return "fail"
     if uses_muc(a):
         mst = muc_stage(a, seq, cfg, plogs, summary)
@@ -813,7 +880,8 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
             return mst
     if a.dry_run:
         log(f"5. {n} worker ({total} cặp, đã có {len(st)}): {show(worker_cmd(a, cfg, mask, out, '<k>', n))}")
-        ran.append((seq, out))
+        if main:
+            ran.append((seq, out))
         return "dry"
     json.dump({"n_workers": n, "methods": a.methods, "ext": a.ext, "threads": a.threads, "data_sha": dsha,
                "config": cfg,
@@ -830,9 +898,10 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
     ok = sum(s.startswith("ok") for s in st.values())
     log(f"   xong sau {(time.time() - t0) / 60:.0f} phút: {len(st)}/{total} cặp, ok {ok}"
         + (f"; vẫn còn {len(bad)} worker lỗi, chạy lại cùng lệnh để tiếp tục" if bad else ""))
-    summary.append((seq, f"{ok}/{total} cặp ok, {(time.time() - t0) / 60:.0f} phút"
+    summary.append((tag, f"{ok}/{total} cặp ok, {(time.time() - t0) / 60:.0f} phút"
                     + (f", {len(bad)} worker lỗi" if bad else "")))
-    ran.append((seq, out))
+    if main:
+        ran.append((seq, out))
     return "ran"
 
 
@@ -850,7 +919,14 @@ def main(argv=None):
                     help="config có sẵn KHÁC tệp segments: cất bản cũ (.bak-<giờ>) rồi ghi bản mới; mask được tạo "
                          "lại; kết quả cũ của sequence đó không được resume (dùng --out-name khác). Không có cờ "
                          "này thì config có sẵn được giữ và vẫn chạy (có cảnh báo)")
-    ap.add_argument("--methods", nargs="+", default=DEFAULT_METHODS)
+    ap.add_argument("--methods", nargs="+", default=DEFAULT_METHODS,
+                    help="phương pháp chính, vào --out-name (mặc định: " + " ".join(DEFAULT_METHODS) + ")")
+    ap.add_argument("--abl-methods", nargs="+", metavar="M",
+                    help="biến thể ablation, chạy sau phương pháp chính vào --abl-out-name. Mặc định: "
+                         + " ".join(ABLATION_METHODS) + " khi --methods là mặc định; không có khi --methods khác "
+                         "(vd run_muc_compare.py)")
+    ap.add_argument("--abl-out-name", default="{seq}_abl_ext", help="thư mục kết quả của ablation")
+    ap.add_argument("--no-ablations", action="store_true", help="không chạy giai đoạn ablation")
     ap.add_argument("--main", default="convex_l2", help="phương pháp chính của báo cáo")
     ap.add_argument("--persons", nargs="+", default=["aria01", "aria02"])
     ap.add_argument("--data-dir", help="thư mục dữ liệu cho label_persons (mặc định inputs/drive)")
@@ -904,7 +980,14 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not (a.seq or a.segments):
         ap.error("cần --seq hoặc --segments")
-    a.replaced_cfgs, a.pending_cfgs, a.kept_cfgs = set(), set(), []
+    a.replaced_cfgs, a.pending_cfgs, a.kept_cfgs, a.seg_ncams = set(), set(), [], {}
+    if a.no_ablations:
+        a.abl_methods = []
+    elif a.abl_methods is None:
+        a.abl_methods = list(ABLATION_METHODS) if a.methods == DEFAULT_METHODS else []
+    a.abl_methods = [m for m in a.abl_methods if m not in a.methods]
+    if a.abl_methods and a.abl_out_name.format(seq="x") == a.out_name.format(seq="x"):
+        ap.error("--abl-out-name phải khác --out-name")
     a.muc_attempts = {}
     a.muc_pred_dir = (ROOT / a.muc_pred_dir).resolve()
     a.muc_root = a.muc_root or first_existing(os.environ.get("MUC_ROOT"), ROOT.parent / "MUC_BK", "/workspace/MUC_BK")
@@ -928,6 +1011,9 @@ def main(argv=None):
     log(f"pod: {cpus} vCPU, {mem:.0f} GB RAM -> "
         + (f"{a.workers} worker" if a.workers else f"{n_auto} worker (tự chọn)")
         + f", {a.threads} luồng/worker; EXT={int(a.ext)}; phương pháp: {' '.join(a.methods)}")
+    if a.abl_methods:
+        log(f"ablation ({len(a.abl_methods)}, chạy sau phương pháp chính, vào {a.abl_out_name}): "
+            + " ".join(a.abl_methods))
     log(f"{len(specs)} sequence, chạy lần lượt: {', '.join(resolve_spec(s)[0] for s in specs)}")
     if uses_muc(a):
         if a.muc_videos:
@@ -987,6 +1073,10 @@ def main(argv=None):
     log(f"TÓM TẮT sau {(time.time() - t_all) / 3600:.1f} giờ:")
     for s_, r in summary:
         log(f"  {s_}: {r}")
+    if a.abl_methods and not a.smoke:
+        log(f"  ablation nằm ở {a.abl_out_name} (báo cáo trên chỉ gồm {a.out_name}); bảng/hình gộp mọi phương pháp: "
+            + show([PY, "run_c123.py", "--source", f"{a.root}/{a.out_name}", "--source", f"{a.root}/{a.abl_out_name}"]
+                   + (["--seq", *[s for s, _ in ran]] if ran else [])))
     if a.kept_cfgs:
         log(f"  CẢNH BÁO: chạy bằng config có sẵn, khác tệp segments {a.segments}: {', '.join(a.kept_cfgs)} "
             "(--segments-replace để dùng tệp segments)")

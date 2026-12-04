@@ -607,7 +607,18 @@ ABLATION_NOTES = {
     "aotr@huber_delta_normalized=1000000": "− Huber (bình phương tối thiểu)",
     "aotr@fixed_alpha=0.5": "− bước 5 (không tối ưu, α=0.5, không kiểm tra cost)",
     "aotr@sequence_stability={enabled: false}": "− bước 7 (làm mượt chuỗi)",
+    # convex_l2 (run_gvhmr_pipeline.ABLATION_METHODS): mỗi biến thể bỏ đúng một thành phần
+    "convex_l2@static_orientation=false": "− hướng toàn cục SO(3) tách rời (R_cam tĩnh)",
+    "convex_l2@use_prior=false": "− mọi prior tin cậy (aM = aS = 1)",
+    "convex_l2@conf_2d_power=0": "− trọng số confidence 2D",
+    "convex_l2@occluded_joint_weight=1.0": "− hạ trọng số khớp bị che (mesh)",
+    "convex_l2@depth_outlier_weight=1.0": "− hạ trọng số frame nổ depth",
+    "convex_l2@lambda_accel=0": "− làm mượt gia tốc D2 (kéo theo tắt làm mượt gốc)",
+    "convex_l2@smooth_root=false": "− làm mượt quỹ đạo gốc (chỉ đổi Accel)",
+    "convex_l2@fk_project=false": "− chiếu FK theo chiều dài xương Master (đổi MBLE)",
 }
+# Chỉ số của bảng ablation: PA/MPJPE cho độ đúng, MBLE/Accel vì có thành phần chỉ tác động lên chúng (FK, làm mượt gốc).
+ABL_METS = ("pa", "mpjpe", "mble", "accel")
 
 
 # Phương pháp ngoài (baseline của bài khác, vd MUC AAAI'25): không phải biến thể ablation của MAIN, nên không vào
@@ -630,7 +641,7 @@ def ablation_table(name, data, excl, out):
     if not labels:
         return
     out(f"\n### ABLATION — {name}: biến thể so với {LBL} đầy đủ (Δ = biến thể − {LBL}; Δ MG < 0 = thành phần bị bỏ có ích)")
-    for met in ("pa", "mpjpe"):
+    for met in ABL_METS:
         out(f"  {met.upper()}")
         out(f"    {'biến thể':44s}{'n':>5s}{'MG':>8s}{'WG10':>8s}{'HR@1':>7s}   {'ΔMG [CI95]':>24s}  {'ΔWG10':>7s} {'ΔHR@1':>7s}")
         for lab in labels:
@@ -663,7 +674,7 @@ def ablation_macro(datasets, out):
     if not labels:
         return
     out(f"\n### ABLATION MACRO: mỗi sequence trọng số bằng nhau (ΔMG = biến thể − {LBL}, mm)")
-    for met in ("pa", "mpjpe"):
+    for met in ABL_METS:
         out(f"  {met.upper()}")
         for lab in labels:
             per = []

@@ -127,13 +127,34 @@ warning in the log and in the final summary (008/010/013_grappling2: the files b
 to be identical, or within 0.01 mm for 013's GVHMR re-run). `--segments-replace` overwrites it instead (old file
 kept as `.bak-<time>`; old results of that sequence are not resumed). Both workspaces must make the same choice, or
 `run_c123.py` drops the MUC rows whose mono numbers no longer match. Missing pkl,
-keypoints, GT and COLMAP are downloaded. The segments file has no videos: MUC still needs `--muc-videos` /
-`--muc-video-dir` (or `video` in the config).
+keypoints, GT and COLMAP are downloaded. A sequence with fewer than two cameras (e.g. `003_mma3`) has no
+Master/Slave pair and is skipped before anything is downloaded. The segments file has no videos: MUC still needs
+`--muc-videos` / `--muc-video-dir` (or `video` in the config).
+
+Each sequence runs in two stages that resume independently: the main methods (`--methods`, default `naive`,
+`adaptive_naive`, `convex_l2`, `convex_l2@static_orientation=false`) into `<seq>_convex_ext`, then the convex_l2
+ablations (`--abl-methods`, default `ABLATION_METHODS` in `run_gvhmr_pipeline.py`) into `<seq>_abl_ext`. A sequence
+whose main stage is already finished only runs the ablations. Each ablation removes exactly one part of convex_l2:
+
+| Variant | Part removed | Expected to change |
+|---|---|---|
+| `convex_l2@static_orientation=false` | decoupled global orientation on SO(3) (static R_cam) | MPJPE |
+| `convex_l2@use_prior=false` | every reliability prior (aM = aS = 1) | PA, MPJPE |
+| `convex_l2@conf_2d_power=0` | 2D-confidence weights | PA, MPJPE |
+| `convex_l2@occluded_joint_weight=1.0` | down-weighting of mesh-occluded joints | PA, MPJPE |
+| `convex_l2@depth_outlier_weight=1.0` | down-weighting of depth-explosion frames | PA, MPJPE |
+| `convex_l2@lambda_accel=0` | D2 acceleration term (also turns off root smoothing) | Accel, PA, MPJPE |
+| `convex_l2@smooth_root=false` | root-trajectory smoothing | Accel only |
+| `convex_l2@fk_project=false` | FK projection onto Master bone lengths | MBLE |
+
+The ablations are added only when `--methods` is the default (so `run_muc_compare.py` gets none); `--no-ablations`
+turns them off. `run_c123.py` merges `<seq>_abl_ext` with `<seq>_convex_ext` (same mono check as for MUC).
 ```bash
-# CPU workspace (e.g. workspace-2): proposed + ablations (+ naive, adaptive_naive)
-venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml --seq '0*_grappling2' --stop-pod
-#   more ablations later: their own folder, merged by run_c123.py --source
-venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml --methods convex_l2 'convex_l2@key=value' --out-name '{seq}_abl2_ext'
+# CPU workspace (e.g. workspace-2): main methods, then the ablations, for every sequence of the file
+venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml --stop-pod
+#   more variants later (e.g. a sensitivity sweep): own folder, add it to run_c123.py with --source
+venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml \
+    --abl-methods 'convex_l2@lambda_accel=0.25' 'convex_l2@lambda_accel=4' --abl-out-name '{seq}_abl2_ext'
 
 # GPU workspace (volume with MUC_BK + miniconda3/envs/muc; clone this repo there once)
 bash muc_baseline/setup_workspace.sh /workspace        # venv311 via conda, numpy<2 in env muc, checks
@@ -146,11 +167,12 @@ venv311/bin/python run_c123.py \
     --aws-profile runpod --s3-region EUR-IS-1 --s3-endpoint https://s3api-eur-is-1.runpod.io
 ```
 `run_c123.py` copies each `output_gvhmr/.../<seq>_convex_ext` (the reference) into `output_all/method_comparison/<seq>_all_ext`
-and adds the rows of every other `--source` whose pair has the same monocular scores (PA, MPJPE, MBLE, Accel within
+and adds the rows of every other `--source` (default: `<seq>_abl_ext`, then `output_muc/.../<seq>_muc_ext`) whose pair has the same monocular scores (PA, MPJPE, MBLE, Accel within
 `--tol` mm) and frame count; dropped rows are listed in `merge.md`. Then
 `output/method_comparison/analysis/scripts/report_all_methods.py` (mono, baselines, MUC, ablations, proposed on the
-pairs all of them share: absolute errors, MG/WG10/HR/HBR with cluster-bootstrap CI, head-to-head, per sequence; tables
-md/csv/tex, figures png/pdf, `report_all_methods_<main>.html`) and `c123_all.py` (C1–C3; MUC is an external baseline
+pairs all of them share: absolute errors, MG/WG10/HR/HBR with cluster-bootstrap CI, head-to-head, per sequence, and
+the ablation table and `ablation_forest` figure with PA/MPJPE/MBLE/Accel; tables md/csv/tex, figures png/pdf,
+`report_all_methods_<main>.html`) and `c123_all.py` (C1–C3; MUC is an external baseline
 there, not an ablation variant).
 
 Each method and parameter set writes an isolated report `output/brute_force_report_<method>_<hash>.csv` (protocol hash covers method config, occlusion settings, identity mask contents, and scoring protocol — stale caches are never mixed).
@@ -177,7 +199,7 @@ fusion_pipeline/
   aotr_benchmark.py                Protocol hashing & execution verification
 evaluation_pipeline/               COCO-17 PA-MPJPE, COLMAP seq-MPJPE, MBLE, Accel
 run_drive_benchmark.py             Drive staging + multi-worker pair benchmark
-run_gvhmr_pipeline.py              One command per GVHMR sequence: data -> mask -> parallel workers -> report
+run_gvhmr_pipeline.py              One command per GVHMR sequence: data -> mask -> main methods, then convex_l2 ablations -> report
 run_muc_compare.py                 Same, for the MUC baseline (MUC stage on GPU, then the same evaluator) -> output_muc/
 muc_baseline/                      MUC stage: jobs.py (venv311: crops, K, videos), infer.py (MUC env, GPU),
                                    shared.py (crop boxes, camera placement, video table), report.py,

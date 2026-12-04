@@ -41,7 +41,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PY = sys.executable
 SCRIPTS = ROOT / "output" / "method_comparison" / "analysis" / "scripts"
-DEFAULT_SOURCES = ["output_gvhmr/method_comparison/{seq}_convex_ext", "output_muc/method_comparison/{seq}_muc_ext"]
+DEFAULT_SOURCES = ["output_gvhmr/method_comparison/{seq}_convex_ext", "output_gvhmr/method_comparison/{seq}_abl_ext",
+                   "output_muc/method_comparison/{seq}_muc_ext"]
 KEEP = ("results_w*.csv", "run_meta.json", "pipeline.json", "summary.md")
 MONO = ("pa", "mpjpe", "mble", "accel")
 OWN = "merge.json"   # thư mục gom do lệnh này tạo: chỉ xoá các tệp ghi trong merge.json
@@ -126,7 +127,10 @@ def fetch(a):
 
 # ----------------------------------------------------------------------------- 1. gom
 def template_seqs(tpl):
-    """Các sequence có thư mục theo mẫu tpl ('…/{seq}_muc_ext'); bỏ thư mục smoke."""
+    """Các sequence có thư mục theo mẫu tpl ('…/{seq}_muc_ext'); bỏ thư mục smoke. Mẫu không có {seq} (một thư mục
+    cố định dùng cho mọi sequence) -> []."""
+    if "{seq}" not in tpl:
+        return []
     t = str(absolute(tpl))
     rx = re.compile("^" + re.escape(t).replace(re.escape("{seq}"), "(.+)") + "$")
     out = []
@@ -324,6 +328,8 @@ def main(argv=None):
     if out_dir.resolve() in [absolute(s.format(seq="x")).parent.resolve() for s in sources]:
         sys.exit(f"--out {a.out} trùng thư mục của một nguồn: chọn nơi gom riêng")
 
+    if "{seq}" not in sources[0]:
+        sys.exit(f"nguồn gốc {sources[0]} phải chứa {{seq}} (vd output_gvhmr/method_comparison/{{seq}}_convex_ext)")
     ok = fetch(a) if a.fetch else True
     seqs = template_seqs(sources[0])
     if a.seq:

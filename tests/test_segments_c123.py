@@ -151,8 +151,47 @@ class PipelineSegmentsTests(unittest.TestCase):
             out = buf.getvalue()
             self.assertIn("zz1_test: config mới", out)
             self.assertIn("sẽ được tạo từ tệp segments", out)
+            # phương pháp chính rồi ablation, mỗi giai đoạn một thư mục
+            self.assertIn(f"ablation ({len(pipe.ABLATION_METHODS)},", out)
+            self.assertIn("zz1_test_convex_ext (4 phương pháp)", out)
+            self.assertIn(f"zz1_test_abl_ext ({len(pipe.ABLATION_METHODS)} phương pháp)", out)
+            # zz2_other chỉ có 1 camera: không có cặp, bỏ qua trước khi tải gì
+            self.assertIn("chỉ có 1 camera: không có cặp Master/Slave nào", out)
+            self.assertIn("zz2_other: bỏ qua: chỉ 1 camera, không có cặp", out)
+            # --methods khác mặc định (vd run_muc_compare): không tự thêm ablation
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                pipe.main(["--segments", str(src), "--seq", "zz1*", "--dry-run", "--no-report", "--methods", "naive",
+                           "--root", str(Path(t) / "out")])
+            self.assertNotIn("ablation (", buf.getvalue())
+            self.assertNotIn("_abl_ext", buf.getvalue())
             self.assertFalse((ROOT / "configs" / "zz1_test.yml").exists())
             self.assertFalse((ROOT / "configs" / "zz2_other.yml").exists())
+
+    def test_run_stages(self):
+        root = Path("/r")
+        a = SimpleNamespace(smoke=False, methods=list(pipe.DEFAULT_METHODS), abl_methods=list(pipe.ABLATION_METHODS),
+                            out_name="{seq}_convex_ext", abl_out_name="{seq}_abl_ext", dl_attempts={})
+        st = pipe.run_stages(a, "s", root)
+        self.assertEqual([(o, m) for _, o, m in st], [(root / "s_convex_ext", True), (root / "s_abl_ext", False)])
+        self.assertEqual(st[0][0].methods, pipe.DEFAULT_METHODS)
+        self.assertEqual(st[1][0].methods, pipe.ABLATION_METHODS)
+        self.assertIs(st[1][0].dl_attempts, a.dl_attempts)          # trạng thái tải dùng chung
+        self.assertEqual(a.methods, pipe.DEFAULT_METHODS)            # args gốc không bị đổi
+        a.smoke = True
+        (sa, o, main), = pipe.run_stages(a, "s", root)
+        self.assertEqual((o, main), (root / "s_smoke", True))
+        self.assertEqual(sa.methods, pipe.DEFAULT_METHODS + pipe.ABLATION_METHODS)
+        a.smoke, a.abl_methods = False, []
+        self.assertEqual(len(pipe.run_stages(a, "s", root)), 1)
+        # mỗi ablation là convex_l2 với đúng một khoá ghi đè hợp lệ của fusion.convex_l2
+        from fusion_pipeline.convex_l2 import _validate_config
+        from run_method_comparison import parse_method
+        for m in pipe.ABLATION_METHODS:
+            base, ov = parse_method(m)
+            self.assertEqual((base, len(ov)), ("convex_l2", 1), m)
+            full = _validate_config({})
+            self.assertNotEqual(_validate_config(ov), full, m)        # thật sự đổi một tuỳ chọn
 
     def test_differing_config_is_kept_and_run(self):
         """Config có sẵn khác tệp segments (vd 008/010/013): không bỏ qua, chạy bằng config có sẵn, không ghi đè."""
@@ -169,7 +208,7 @@ class PipelineSegmentsTests(unittest.TestCase):
                 before = cfg.read_text(encoding="utf-8")
                 a = SimpleNamespace(segments=str(src), seq=["zz1_test"], segments_replace=False, dry_run=False,
                                     out_name="{seq}_convex_ext", replaced_cfgs=set(), pending_cfgs=set(),
-                                    kept_cfgs=[])
+                                    kept_cfgs=[], seg_ncams={})
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     specs, skipped = pipe.segment_specs(a, t / "out")
@@ -293,6 +332,8 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(r[0], "rsync")
         self.assertLess(r.index("runs/"), r.index("*/"))   # loại runs/ trước khi nhận mọi thư mục
         self.assertIsNone(run_c123.fetch_cmd("/local/dir", "/dst", a))
+        self.assertEqual(run_c123.template_seqs(str(self.d)), [])   # thư mục cố định (không {seq}): không dò sequence
+        self.assertIn("output_gvhmr/method_comparison/{seq}_abl_ext", run_c123.DEFAULT_SOURCES)
 
     def test_report_all_methods_and_c123_variants(self):
         import report_all_methods as ram
@@ -317,7 +358,10 @@ class MergeTests(unittest.TestCase):
         self.assertTrue((self.d / "ana" / "report_all_methods_convex_l2.html").is_file())
         figs = {p.name for p in (self.d / "ana" / "all_methods_convex_l2" / "figs").glob("*.png")}
         self.assertEqual(figs, {"abs_pooled.png", "per_sequence_pa.png", "ecdf_gain_pa.png", "h2h_forest.png",
-                                "scatter_muc.png"})
+                                "scatter_muc.png", "ablation_forest.png"})
+        abl = list(csv.DictReader(open(tab / "ablation_masked.csv")))
+        self.assertEqual([r["biến thể"] for r in abl], ["Convex-L2 w/o SO(3)"])
+        self.assertEqual(set(abl[0]) >= {"Δ PA-MPJPE [CI95]", "Δ MBLE [CI95]", "Δ Accel [CI95]"}, True)
 
 
 if __name__ == "__main__":
