@@ -35,6 +35,11 @@ A method may carry parameter overrides for fusion.<method>, which is how a grid 
 on a train split (each variant is its own row label and its own protocol hash):
   --methods aotr adaptive_naive adaptive_naive@confidence_power=2,jitter_scale=0.5
 
+Method muc (MUC, AAAI'25) is precomputed on a GPU by the MUC stage and only read here:
+  EXT=1 python run_method_comparison.py run --brute configs/013_grappling2.yml --methods muc \\
+      --muc-pred output_muc/predictions --mask configs/identity_mask_013_grappling2.json
+(run_muc_compare.py does the MUC stage and this step in one command.)
+
 Cameras and GT are read from pkl_local / video_local / ground_truth_dir_local when those
 exist on disk (current brute configs keep Drive file IDs in pkl / video / ground_truth_dir);
 nothing is downloaded. --segments restricts a brute config with one segment per person.
@@ -256,6 +261,40 @@ def score_eval_dir(eval_dir):
     return out
 
 
+# ----------------------------------------------------------------------------- MUC (precomputed)
+def muc_method_cfg(base, pred_dir, u):
+    """fusion.muc for one unit: its pair file + the model tag stored in it (protocol identity)."""
+    from muc_baseline.shared import npz_meta, pair_npz
+    path = pair_npz(pred_dir, u["sequence"], u["person"], u["A"]["id"], u["B"]["id"])
+    meta = npz_meta(path) or {}
+    return {**base, "model": meta.get("model"), "revision": meta.get("revision"), "pred_path": str(path),
+            "expect_person": u["person"], "expect_master": u["A"]["id"], "expect_slave": u["B"]["id"]}
+
+
+def check_muc_predictions(a, methods, units):
+    """Stop before any fusion when the MUC stage has not produced this worker's pair files. Pairs the MUC
+    stage skipped on purpose (person absent from a camera: job.json 'skipped_pairs') still run and fail at
+    pose export like every other method."""
+    from muc_baseline.shared import job_json, pair_npz
+    if not a.muc_pred:
+        raise SystemExit("method muc needs --muc-pred <folder of MUC pair files> (made by the MUC stage: "
+                         "run_muc_compare.py or muc_baseline/infer.py)")
+    skipped, jobs = set(), {}
+    for seq in sorted({u["sequence"] for u in units}):
+        jp = job_json(a.muc_pred, seq)
+        if jp.is_file():
+            jobs[seq] = json.loads(jp.read_text(encoding="utf-8"))
+            skipped |= {(seq, s["person"], s["master"], s["slave"]) for s in jobs[seq].get("skipped_pairs", [])}
+    missing = [u for u in units
+               if not pair_npz(a.muc_pred, u["sequence"], u["person"], u["A"]["id"], u["B"]["id"]).is_file()
+               and (u["sequence"], u["person"], u["A"]["id"], u["B"]["id"]) not in skipped]
+    if missing:
+        ex = ", ".join(f"{u['sequence']}/{u['person']}/{u['A']['id']}_{u['B']['id']}" for u in missing[:5])
+        raise SystemExit(f"--muc-pred {a.muc_pred}: {len(missing)} of {len(units)} pairs have no MUC file "
+                         f"(e.g. {ex}). Run the MUC stage first (run_muc_compare.py).")
+    return jobs
+
+
 # ----------------------------------------------------------------------------- run
 def _git_commit():
     try:
@@ -328,10 +367,13 @@ def cmd_run(a):
             raise SystemExit(f"{out_dir} was run with a different {a.config} (config_sha {prev_sha} != {config_sha}). "
                              "Resuming would mix two parameter sets in one table: pass --fresh to rerun all "
                              "pairs (old CSVs are moved to <out>/old/), or use another --out.")
+    muc_job = check_muc_predictions(a, methods, mine) if any(m[1] == "muc" for m in methods) else None
     meta = {"commit": commit, "ext": ext, "input_model": input_model, "config": a.config, "config_sha": config_sha,
             "brute": a.brute, "mask": a.mask,
             "mask_margin_mm": a.mask_margin, "splits": a.split, "methods": a.methods,
             "use_pair_modes": a.use_pair_modes, "units_total": len(units)}
+    if muc_job is not None:
+        meta["muc_pred"] = str(a.muc_pred)
     (out_dir / "run_meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     print(f"[compare w{a.worker}] {len(mine)} of {len(units)} units, methods={a.methods}, commit={commit}")
 
@@ -382,6 +424,8 @@ def cmd_run(a):
                 vc["fusion"]["method"] = base_method
                 if overrides:
                     vc["fusion"].setdefault(base_method, {}).update(overrides)
+                if base_method == "muc":
+                    vc["fusion"]["muc"] = muc_method_cfg(vc["fusion"].get("muc", {}), a.muc_pred, u)
                 method_dir = work / re.sub(r"[^A-Za-z0-9_.-]+", "_", method)
                 vc["paths"]["fused_output_dir"] = str(method_dir / "fused")
                 run_fusion(vc)
@@ -747,6 +791,8 @@ def main():
     r.add_argument("--use-pair-modes", action="store_true",
                    help="apply fusion.master_protection.pair_modes (hand-picked on Hugging); default off")
     r.add_argument("--keep-per-frame", action="store_true", help="keep per-frame evaluator CSVs")
+    r.add_argument("--muc-pred", help="method muc: folder of precomputed MUC pair files "
+                                     "(<dir>/<sequence>/<person>/<master>_<slave>.npz, muc_baseline/infer.py)")
     r.add_argument("--worker", type=int, default=0)
     r.add_argument("--n-workers", type=int, default=1)
     r.add_argument("--fresh", action="store_true",

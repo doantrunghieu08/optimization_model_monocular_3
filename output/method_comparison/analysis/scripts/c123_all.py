@@ -222,6 +222,9 @@ def build_html(a, root, seqs, status, feats, figdir, reports, steps):
     W.append(f"<p class='muted'>Tạo lúc {datetime.datetime.now():%Y-%m-%d %H:%M} · thư mục {esc(rel(root))} · "
              f"gain = mono − fused (&gt; 0 là tốt hơn mono) · khung hình đã lọc identity mask, trừ mục C3 · "
              f"CI95 bootstrap theo cụm (person, master).</p>")
+    if os.path.isfile(os.path.join(root, "analysis", f"report_all_methods_{a.main}.html")):   # run_c123.py
+        W.append(f"<p>So sánh mọi phương pháp (đề xuất, ablation, baseline, MUC): "
+                 f"<a href='report_all_methods_{esc(a.main)}.html'>report_all_methods_{esc(a.main)}.html</a></p>")
 
     # --- sequence
     W.append("<h2>Sequence</h2><div class='card'><table><tr><th>sequence</th><th>cặp ok / tổng</th><th>bỏ qua</th>"

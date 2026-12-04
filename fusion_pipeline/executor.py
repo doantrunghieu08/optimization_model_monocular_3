@@ -33,7 +33,7 @@ from fusion_pipeline.config import DEFAULT_MASTER_MIN_CONFIDENCE
 from fusion_pipeline.config import HEIGHT, RIGID_BONES_RATIO
 
 # Methods that run the per-frame AOTR pass (visibility/metadata) and then replace camera1.
-SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2")
+SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc")
 # adaptive_naive must align exactly like AOTR, so these keys always come from fusion.aotr.
 ADAPTIVE_NAIVE_SHARED_AOTR_KEYS = (
     "ransac_threshold_m", "ransac_max_combos", "alignment_median_max_m",
@@ -1123,7 +1123,7 @@ def run_fusion(config: dict) -> None:
     fusion_method = str(fusion_cfg.get("method", "aotr")).strip().lower()
     if fusion_method not in ("aotr", *SEQUENCE_FUSION_METHODS):
         raise ValueError(f"Unsupported fusion.method={fusion_method!r}; use 'aotr', 'partwise', 'naive', "
-                         "'adaptive_naive' or 'convex_l2'")
+                         "'adaptive_naive', 'convex_l2' or 'muc'")
     if fusion_method in SEQUENCE_FUSION_METHODS:
         if not aotr_enabled:
             raise ValueError(f"fusion.method={fusion_method} runs on the AOTR per-frame path; set fusion.aotr.enabled=true")
@@ -1450,8 +1450,10 @@ def run_fusion(config: dict) -> None:
         diag_path.unlink(missing_ok=True)
         master_sequence, slave_sequence = [], []
         conf_master, conf_slave, vis_master, vis_slave = [], [], [], []
+        source_frames, fused_faces = [], None   # GVHMR frame ids (muc looks its prediction up by them)
         for p, result in zip(file_paths, frame_results):
             pose = _load_pose_frame(p, metadata_dir)
+            source_frames.append(_source_frame_indices(pose, _frame_index(p))["camera1"])
             master_sequence.append(pose["camera1"])
             slave_sequence.append(pose["camera2"])
             conf = _confidence2d_for_frame(pose, _frame_index(p), confidence2d_profiles)
@@ -1479,6 +1481,11 @@ def run_fusion(config: dict) -> None:
                 vis_master=[v or {} for v in vis_master], vis_slave=[v or {} for v in vis_slave],
                 conf_master=conf_master, conf_slave=conf_slave,
                 frame_ids=[_frame_index(p) for p in file_paths])
+        elif fusion_method == "muc":
+            # Precomputed MUC (muc_baseline/infer.py): fused body + its own face points in the master frame.
+            from fusion_pipeline.muc import fuse_muc
+            fused_sequence, fused_faces, partwise_diag = fuse_muc(
+                source_frames, method_cfg, expected_names=list(master_sequence[0]) if master_sequence else None)
         else:
             from fusion_pipeline.adaptive_naive import fuse_adaptive_naive
             # Same alignment gates and the same stability pass as AOTR, by construction, unless an
@@ -1493,10 +1500,12 @@ def run_fusion(config: dict) -> None:
             fused_sequence, partwise_diag = fuse_adaptive_naive(
                 master_sequence, slave_sequence, method_cfg, conf_master=conf_master, conf_slave=conf_slave,
                 vis_master=vis_master, vis_slave=vis_slave)
-        for p, fused_cam1 in zip(file_paths, fused_sequence):
+        for i, (p, fused_cam1) in enumerate(zip(file_paths, fused_sequence)):
             name = f"fused_data_{_frame_index(p)}.json"
             record = read_json(output_dir / "keypoints3d" / name)
             record["camera1"] = fused_cam1
+            if fused_faces is not None:
+                record["camera1_face"] = fused_faces[i]
             write_json(output_dir / "keypoints3d" / name, record)
             meta_path = output_dir / "metadata" / name
             meta = read_json(meta_path)
@@ -1516,6 +1525,8 @@ def run_fusion(config: dict) -> None:
             target = output_dir / "keypoints3d" / f"fused_data_{_frame_index(p)}.json"
             record = read_json(target)
             for cam in ("camera1", "camera2"):
+                if cam == "camera1" and fusion_method == "muc":
+                    continue   # MUC's own mesh gives the face points (written above)
                 if f"{cam}_face" in pose and cam in record:
                     record[f"{cam}_face"] = attach_face(pose[cam], record[cam], pose[f"{cam}_face"])
             write_json(target, record)

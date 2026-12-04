@@ -610,8 +610,17 @@ ABLATION_NOTES = {
 }
 
 
+# Phương pháp ngoài (baseline của bài khác, vd MUC AAAI'25): không phải biến thể ablation của MAIN, nên không vào
+# bảng/hình ABLATION; so sánh với mọi phương pháp ở report_all_methods.py (run_c123.py).
+EXTERNAL = ("muc",)
+
+
+def is_external(m):
+    return m.split("@")[0].strip().lower() in EXTERNAL
+
+
 def variants(data):
-    return sorted({m for v in data.values() for m in v} - set(METHODS))
+    return sorted(m for m in {m for v in data.values() for m in v} - set(METHODS) if not is_external(m))
 
 
 def ablation_table(name, data, excl, out):

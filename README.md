@@ -38,6 +38,11 @@ See [MODEL_CHANGES.md](MODEL_CHANGES.md) for the complete experiment log, ablati
 3. **`partwise`** — [fusion_pipeline/partwise.py](fusion_pipeline/partwise.py): upper/lower torso part-frame alignment + depth-logit or learned linear/MLP weights + `aotr_stability.py`.
 4. **`naive`** — [fusion_pipeline/naive.py](fusion_pipeline/naive.py): per-frame pelvis-centered Kabsch + 50/50 average (+ AOTR stability pass when `use_aotr_stability: true`). Minimum baseline every method must beat.
 5. **`adaptive_naive`** — [fusion_pipeline/adaptive_naive.py](fusion_pipeline/adaptive_naive.py): closed-form confidence + jitter weighting under AOTR's torso gate.
+6. **`muc`** (external uncalibrated multi-view baseline, MUC, AAAI'25) — [fusion_pipeline/muc.py](fusion_pipeline/muc.py) reads a precomputed pair file; [muc_baseline/](muc_baseline/) makes it on a GPU with the released MUC code (`MUC_BK`, conda env `muc`):
+   - stage 1 per (person, camera): MUC's RICH test crop from GVHMR's 2D keypoints, SMPLer-X-B encoder and Fusion_Net's per-view head (attention logits + local pose); stage 2 per ordered pair: MUC's softmax over the two views. Exactly MUC's forward, split so each view runs once (`infer.py --selftest N` checks it against the original `Fusion_Net.forward`).
+   - Released `fuse.py` overwrites the fused shape/expression with `softmax(ones) = 1/V` (line 398), so fused betas = expression = 0.5 for every input; kept as released.
+   - MUC has no common frame and no translation: root pose from the Master view; the body is placed in the Master camera with the same estimated K the fusion uses (`shared.real_camera_translation`: the pelvis keeps its pixel and image scale). SMPL-X → SMPL by deformation transfer, then the evaluator's own joint regressor and face vertices, so mono and MUC use the same joint definition.
+   - One command: `run_muc_compare.py` (see Usage), on its own GPU workspace; results `output_muc/method_comparison/<seq>_muc_ext`, report `muc_report.md` next to them. `run_c123.py` merges them with the CPU workspace's results (pair by pair, only where the monocular scores match) and reports every method together.
 
 ---
 
@@ -101,11 +106,52 @@ python run_drive_benchmark.py --local-only configs/003_grappling2.yml --workers 
 # Brute-force all pairs of a local staged config
 python brute_force_runner.py --config configs/pipeline.yml --brute-config configs/brute_force.yml --workers 6
 
+# MUC baseline (GPU pod that sees this repo + MUC_BK + miniconda3/envs/muc): MUC stage + the same evaluator
+python run_muc_compare.py --seq 013_grappling2 --smoke --muc-selftest 4 --muc-videos "videos của Harmony4D.xlsx"
+python run_muc_compare.py --seq '0*_grappling2' --muc-videos "videos của Harmony4D.xlsx" --stop-pod
+
 # Run unit tests
 python -m unittest discover -s tests -p "test_convex_l2.py" -v
+python -m unittest discover -s tests -p "test_muc_baseline.py" -v
+python -m unittest discover -s tests -p "test_segments_c123.py" -v
 python -m unittest discover -s tests -p "test_gvhmr_support.py" -v
 python -m unittest discover -s tests -p "test_colab_drive_benchmark.py" -v
 ```
+
+### 3. Two RunPod workspaces: proposed + ablations on CPU, MUC on GPU, one report
+A pod mounts one network volume, so the CPU runs and MUC live on two volumes. Both read the same combined segments
+file (e.g. `harmony4d_segments.yml` exported from the `GVHMR_All` sheet): `--segments` splits it into
+`configs/<seq>.yml` ([preprocessing_data/segments.py](preprocessing_data/segments.py)); an existing config with the
+same Drive IDs is reused (keeps its `*_local` paths). One with different IDs is kept and run as it is, with a
+warning in the log and in the final summary (008/010/013_grappling2: the files behind both sets of IDs were checked
+to be identical, or within 0.01 mm for 013's GVHMR re-run). `--segments-replace` overwrites it instead (old file
+kept as `.bak-<time>`; old results of that sequence are not resumed). Both workspaces must make the same choice, or
+`run_c123.py` drops the MUC rows whose mono numbers no longer match. Missing pkl,
+keypoints, GT and COLMAP are downloaded. The segments file has no videos: MUC still needs `--muc-videos` /
+`--muc-video-dir` (or `video` in the config).
+```bash
+# CPU workspace (e.g. workspace-2): proposed + ablations (+ naive, adaptive_naive)
+venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml --seq '0*_grappling2' --stop-pod
+#   more ablations later: their own folder, merged by run_c123.py --source
+venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml --methods convex_l2 'convex_l2@key=value' --out-name '{seq}_abl2_ext'
+
+# GPU workspace (volume with MUC_BK + miniconda3/envs/muc; clone this repo there once)
+bash muc_baseline/setup_workspace.sh /workspace        # venv311 via conda, numpy<2 in env muc, checks
+venv311/bin/python run_muc_compare.py --segments ~/harmony4d_segments.yml --seq '0*_grappling2' \
+    --muc-videos "videos của Harmony4D.xlsx" --stop-pod  # -> output_muc/method_comparison/<seq>_muc_ext
+
+# Anywhere (usually the CPU workspace): fetch MUC results, merge, every table and figure
+venv311/bin/python run_c123.py \
+    --fetch s3://<GPU volume id>/optimization_model_monocular_3/output_muc/method_comparison output_muc/method_comparison \
+    --aws-profile runpod --s3-region EUR-IS-1 --s3-endpoint https://s3api-eur-is-1.runpod.io
+```
+`run_c123.py` copies each `output_gvhmr/.../<seq>_convex_ext` (the reference) into `output_all/method_comparison/<seq>_all_ext`
+and adds the rows of every other `--source` whose pair has the same monocular scores (PA, MPJPE, MBLE, Accel within
+`--tol` mm) and frame count; dropped rows are listed in `merge.md`. Then
+`output/method_comparison/analysis/scripts/report_all_methods.py` (mono, baselines, MUC, ablations, proposed on the
+pairs all of them share: absolute errors, MG/WG10/HR/HBR with cluster-bootstrap CI, head-to-head, per sequence; tables
+md/csv/tex, figures png/pdf, `report_all_methods_<main>.html`) and `c123_all.py` (C1–C3; MUC is an external baseline
+there, not an ablation variant).
 
 Each method and parameter set writes an isolated report `output/brute_force_report_<method>_<hash>.csv` (protocol hash covers method config, occlusion settings, identity mask contents, and scoring protocol — stale caches are never mixed).
 
@@ -126,10 +172,21 @@ fusion_pipeline/
   aotr.py, aotr_3d.py              AOTR 2D/3D trust-region + aotr_stability.py
   partwise.py                      Part-wise fusion (+ optional learned linear/MLP weights)
   naive.py, adaptive_naive.py      Baselines & controls
+  muc.py                           fusion.method=muc: camera1 from a precomputed MUC pair file
   detector.py                      Self + inter-person SMPL mesh ray-casting visibility
   aotr_benchmark.py                Protocol hashing & execution verification
 evaluation_pipeline/               COCO-17 PA-MPJPE, COLMAP seq-MPJPE, MBLE, Accel
 run_drive_benchmark.py             Drive staging + multi-worker pair benchmark
+run_gvhmr_pipeline.py              One command per GVHMR sequence: data -> mask -> parallel workers -> report
+run_muc_compare.py                 Same, for the MUC baseline (MUC stage on GPU, then the same evaluator) -> output_muc/
+muc_baseline/                      MUC stage: jobs.py (venv311: crops, K, videos), infer.py (MUC env, GPU),
+                                   shared.py (crop boxes, camera placement, video table), report.py,
+                                   setup_workspace.sh (one-time GPU workspace setup)
+preprocessing_data/segments.py     Combined segments file (many sequences) -> configs/<seq>.yml, keeps a differing config unless --segments-replace
+run_c123.py                        Fetch + merge results of all workspaces into output_all/, then every report
+output/method_comparison/analysis/scripts/
+  c123_all.py, report_c123.py      C1–C3 report (proposed vs naive, adaptive_naive; ablations)
+  report_all_methods.py            Every method incl. MUC on common pairs: tables + figures + HTML
 colab_drive_benchmark.ipynb        1-click Colab GVHMR benchmark → Google Sheets
 colab_train_v4.ipynb               Colab trainer for partwise weight_model
 build_colab_v4.py                  Rebuilds & syncs runtime snapshots into Colab notebooks

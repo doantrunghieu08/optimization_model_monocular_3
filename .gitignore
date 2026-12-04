@@ -36,6 +36,9 @@ brute_force_report.csv
 
 # GVHMR results (kept apart from the WHAM results in output/)
 output_gvhmr/
+# MUC (workspace GPU) và kết quả gom của run_c123.py
+output_muc/
+output_all/
 
 # Không đưa vào git (CLAUDE.md): môi trường Python, dữ liệu, checkpoint lớn
 venv311/

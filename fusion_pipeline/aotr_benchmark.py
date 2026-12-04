@@ -15,7 +15,8 @@ PARTWISE_REVISION = "partwise_temporal_mlp_v2_segmented"
 NAIVE_REVISION = "naive_kabsch_average_v1"
 ADAPTIVE_NAIVE_REVISION = "adaptive_naive_conf_jitter_v1"
 CONVEX_L2_REVISION = "convex_l2_banded_fk_v1"
-SEQUENCE_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2")  # replace camera1 after the per-frame AOTR pass
+MUC_REVISION = "muc_aaai25_precomputed_v1"   # model/infer revision of the npz goes into settings["muc"]
+SEQUENCE_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc")  # replace camera1 after the per-frame AOTR pass
 
 
 ROOT = Path(__file__).resolve().parents[1]  # relative mask paths: same base as evaluation_pipeline
@@ -115,6 +116,11 @@ def evaluation_protocol(config):
     elif method == "convex_l2":
         revision = CONVEX_L2_REVISION
         settings["convex_l2"] = config["fusion"].get("convex_l2", {})
+    elif method == "muc":
+        revision = MUC_REVISION
+        # pred_path / expect_* differ per pair; the model tag (checkpoint, infer revision) is the identity.
+        settings["muc"] = {k: v for k, v in config["fusion"].get("muc", {}).items()
+                           if k != "pred_path" and not k.startswith("expect_")}
     # Excluding identity-swapped frames changes the metrics: never reuse unmasked caches.
     id_mask = config.get("evaluation", {}).get("identity_mask")
     if id_mask and id_mask.get("path"):
@@ -177,6 +183,8 @@ def verify_aotr_execution(config):
         return _verify_adaptive_naive(config, summary)
     if fusion_method(config) == "convex_l2":
         return _verify_convex_l2(config, summary)
+    if fusion_method(config) == "muc":
+        return _verify_muc(config, summary)
     frames = int(summary.get("frames", 0))
     corrected = int(summary.get("corrected_frames", 0))
     fallbacks = int(summary.get("fallback_frames", 0))
@@ -261,4 +269,15 @@ def _verify_convex_l2(config, summary):
     diag = json.loads(report.read_text(encoding="utf-8"))
     if int(diag.get("frames", 0)) <= 0 or int(diag["frames"]) != int(summary.get("frames", -1)):
         raise RuntimeError("convex_l2 diagnostics do not cover the current pair: " + str(diag))
+    return summary
+
+
+def _verify_muc(config, summary):
+    """muc replaces camera1 for every frame from its precomputed pair file; diagnostics must match."""
+    report = Path(config["paths"]["fused_output_dir"]) / "muc_diagnostics.json"
+    if summary.get("mode") != "muc" or not report.is_file():
+        raise RuntimeError("fusion.method=muc but muc diagnostics are missing: " + str(summary))
+    diag = json.loads(report.read_text(encoding="utf-8"))
+    if int(diag.get("frames", 0)) <= 0 or int(diag["frames"]) != int(summary.get("frames", -1)):
+        raise RuntimeError("muc diagnostics do not cover the current pair: " + str(diag))
     return summary

@@ -20,6 +20,11 @@ Chạy trên pod, từ gốc repo (nên trong tmux hoặc nohup vì chạy hàng
   venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2
   venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2 --smoke      # chạy thử 1 cặp hợp lệ trước
   venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2 --dry-run    # chỉ in kế hoạch
+Từ tệp segments gộp nhiều sequence (vd harmony4d_segments.yml của sheet GVHMR_All): tách thành configs/<seq>.yml
+(config có sẵn thì dùng lại; config có sẵn KHÁC tệp segments thì vẫn chạy bằng config có sẵn và in cảnh báo,
+--segments-replace mới ghi đè), thiếu tệp nào thì tải:
+  venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml --seq '0*_grappling2' --dry-run
+  nohup venv311/bin/python run_gvhmr_pipeline.py --segments ~/harmony4d_segments.yml --stop-pod > logs.out 2>&1 &
 Chạy qua đêm nhiều sequence liên tiếp, xong thì tắt pod:
   nohup venv311/bin/python run_gvhmr_pipeline.py --seq 004_grappling2 005_grappling2 010_grappling2 \
       --stop-pod > logs_pipeline.out 2>&1 &
@@ -341,8 +346,74 @@ def run_capture(name, cmd, logfile):
 
 
 def worker_cmd(a, cfg, mask, out, k, n):
-    return [PY, "run_method_comparison.py", "run", "--brute", cfg, "--methods", *a.methods, "--mask", mask,
-            "--out", out, "--worker", str(k), "--n-workers", str(n)]
+    cmd = [PY, "run_method_comparison.py", "run", "--brute", cfg, "--methods", *a.methods, "--mask", mask,
+           "--out", out, "--worker", str(k), "--n-workers", str(n)]
+    return cmd + (["--muc-pred", str(a.muc_pred_dir)] if uses_muc(a) else [])
+
+
+# ----------------------------------------------------------------------------- MUC (phương pháp tính sẵn trên GPU)
+def uses_muc(a):
+    return any(m.split("@")[0].strip().lower() == "muc" for m in a.methods)
+
+
+def first_existing(*cands):
+    return next((str(c) for c in cands if c and Path(c).exists()), None)
+
+
+def muc_stage(a, seq, cfg, plogs, summary, only=None):
+    """Bước 4b: tệp MUC cho mọi cặp (muc_baseline/jobs.py rồi muc_baseline/infer.py trong env muc, cần GPU).
+    Trả về "ok", "wait" (tải video lỗi: thử lại sau --download-wait) hoặc "fail" (đã ghi lý do vào summary)."""
+    sys.path.insert(0, str(ROOT))
+    from muc_baseline.jobs import DownloadError, JobError, build_job
+    d = data_root(cfg)
+    data_dir = d.parent if d else Path(a.data_dir or "inputs/drive_gvhmr")
+    infer = [a.muc_python, ROOT / "muc_baseline" / "infer.py", "--muc-root", a.muc_root, "--batch", str(a.muc_batch)]
+    if a.muc_selftest:
+        infer += ["--selftest", str(a.muc_selftest)]
+    log("4b. MUC" + (f" (chỉ cặp {only[0]} {only[1]} -> {only[2]})" if only else "")
+        + f": tệp dự đoán ở {rel(a.muc_pred_dir)}")
+    if a.dry_run:
+        log(f"  jobs: muc_baseline.jobs {cfg} -> {rel(a.muc_pred_dir)}/{seq}/job.json (video: "
+            + (f"bảng {a.muc_videos}" if a.muc_videos else "YAML / --muc-video-dir") + ")")
+        log(f"  suy luận: {show([*infer, '--job', f'{rel(a.muc_pred_dir)}/{seq}/job.json'])}")
+        return "ok"
+    attempt = a.muc_attempts.get(seq, 0) + 1
+    a.muc_attempts[seq] = attempt
+    try:
+        status, msg, job = build_job(ROOT / cfg, a.muc_pred_dir, data_dir, a.muc_videos, a.muc_video_dir, a.muc_ckpt,
+                                     only=only, log=log)
+    except DownloadError as ex:
+        log(f"  CHƯA tải được video (lần {attempt}): {str(ex)[:220]}")
+        if a.download_tries and attempt >= a.download_tries:
+            summary.append((seq, f"MUC: chưa tải được video sau {attempt} lần"))
+            return "fail"
+        return "wait"
+    except JobError as ex:
+        log(f"  KHÔNG chạy được MUC: {ex}")
+        summary.append((seq, "MUC: thiếu video/dữ liệu"))
+        return "fail"
+    log(f"  {msg}")
+    if status == "done":
+        return "ok"
+    if not (a.muc_python and Path(a.muc_python).is_file() and a.muc_root and Path(a.muc_root).is_dir()):
+        log(f"  KHÔNG thấy env muc / MUC_BK (--muc-python {a.muc_python}, --muc-root {a.muc_root})")
+        summary.append((seq, "MUC: thiếu env muc hoặc MUC_BK"))
+        return "fail"
+    if not run_step("muc_infer", [*infer, "--job", job], plogs / "muc.log", False):
+        summary.append((seq, f"MUC: suy luận lỗi (xem {rel(plogs / 'muc.log')})"))
+        return "fail"
+    spec = json.load(open(job, encoding="utf-8"))
+    if spec.get("downloaded_videos") and not a.muc_keep_videos:   # video 4K vài GB: xoá sau khi đã có view
+        for v in spec["downloaded_videos"]:
+            Path(v).unlink(missing_ok=True)
+        log(f"  đã xoá {len(spec['downloaded_videos'])} video vừa tải (--muc-keep-videos để giữ)")
+    status, msg, _ = build_job(ROOT / cfg, a.muc_pred_dir, data_dir, a.muc_videos, a.muc_video_dir, a.muc_ckpt,
+                               only=only, download=False, log=log)
+    if status != "done":
+        log(f"  MUC chưa đủ sau khi chạy: {msg}")
+        summary.append((seq, "MUC: thiếu tệp dự đoán sau khi chạy"))
+        return "fail"
+    return "ok"
 
 
 def worker_env(a):
@@ -439,6 +510,91 @@ def expand_specs(specs):
     return list(dict.fromkeys(out))
 
 
+def config_data_sha(cfg):
+    """Dấu vân tay dữ liệu của config (Drive ID, image_size...; không tính *_local, tên, người)."""
+    import yaml
+    from preprocessing_data.segments import data_sha
+    try:
+        return data_sha((yaml.safe_load((ROOT / cfg).read_text(encoding="utf-8")) or {}).get("segments") or [])
+    except (OSError, ValueError, yaml.YAMLError):
+        return None
+
+
+def data_changed(out, cfg):
+    """Lý do (chuỗi) khi <out> đã có kết quả tính từ bộ dữ liệu khác config hiện tại, ngược lại None."""
+    try:
+        with open(out / "pipeline.json", encoding="utf-8") as f:
+            old = json.load(f).get("data_sha")
+    except (OSError, ValueError):
+        return None
+    new = config_data_sha(cfg)
+    if old and new and old != new and done_units(out):
+        return (f"{rel(out)} có kết quả tính từ dữ liệu khác (Drive ID trong {cfg} đã đổi: data_sha {old} ≠ {new}); "
+                "resume sẽ trộn hai bộ dữ liệu trong một bảng: dùng --out-name khác")
+    return None
+
+
+def stamp_old_data(out, old_sha):
+    """Ghi data_sha của dữ liệu CŨ vào <out>/pipeline.json (thư mục chạy trước khi có data_sha), để lần chạy sau
+    với config mới bị data_changed() chặn thay vì resume lẫn."""
+    if not (old_sha and out.is_dir() and done_units(out)):
+        return False
+    meta = out / "pipeline.json"
+    try:
+        with open(meta, encoding="utf-8") as f:
+            pm = json.load(f)
+    except (OSError, ValueError):
+        pm = {}
+    if pm.get("data_sha"):
+        return False
+    pm["data_sha"] = old_sha
+    with open(meta, "w", encoding="utf-8") as f:
+        json.dump(pm, f, indent=1)
+    return True
+
+
+def segment_specs(a, root):
+    """--segments: tách tệp gộp thành configs/<seq>.yml (preprocessing_data/segments.py) cho các sequence khớp --seq.
+    -> (các đường dẫn config để chạy, [(seq, lý do)] bị bỏ). Config có sẵn mà khác tệp gộp thì được GIỮ và vẫn chạy
+    (cảnh báo, ghi vào a.kept_cfgs), trừ khi --segments-replace: khi đó config được ghi đè và thư mục kết quả cũ được
+    đánh dấu dữ liệu cũ (không resume lẫn)."""
+    import yaml
+    from preprocessing_data.segments import data_sha, load_segments, materialize, select
+    groups, _ = load_segments(a.segments)
+    names, _ = select(list(groups), a.seq)
+    old_sha = {}
+    for s in names:   # dấu vân tay dữ liệu cũ, trước khi có thể bị ghi đè
+        p = ROOT / "configs" / f"{s}.yml"
+        if p.is_file():
+            old_sha[s] = data_sha((yaml.safe_load(p.read_text(encoding="utf-8")) or {}).get("segments") or [])
+    res, unmatched = materialize(a.segments, a.seq, "configs", a.segments_replace, write=not a.dry_run)
+    log(f"tệp segments {a.segments}: {len(groups)} sequence, chọn {len(res)}"
+        + (f" theo {' '.join(a.seq)}" if a.seq else ""))
+    specs, skipped = [], [(p, "mẫu không khớp sequence nào trong tệp segments") for p in unmatched]
+    label = {"new": "config mới", "same": "dùng config có sẵn (cùng dữ liệu)",
+             "replaced": "GHI ĐÈ config có sẵn (bản cũ .bak-<giờ>)",
+             "differs": "CẢNH BÁO: config có sẵn KHÁC tệp segments: GIỮ config có sẵn và chạy bằng nó "
+                        "(--segments-replace để ghi đè)"}
+    for seq, cfg, st, d in res:
+        log(f"  {seq}: {label[st]}" + (" (--dry-run: chưa ghi)" if a.dry_run and st in ("new", "replaced") else ""))
+        for x in d[:6]:
+            log(f"      {x}")
+        if len(d) > 6:
+            log(f"      ... và {len(d) - 6} khác biệt nữa (xem: venv311/bin/python -m preprocessing_data.segments "
+                f"{a.segments} --seq {seq})")
+        if st == "differs":
+            a.kept_cfgs.append(seq)
+        if st == "replaced":
+            a.replaced_cfgs.add(seq)
+            for o in (root / a.out_name.format(seq=seq), root / f"{seq}_smoke"):
+                if not a.dry_run and stamp_old_data(o, old_sha.get(seq)):
+                    log(f"      {rel(o)}: kết quả cũ được đánh dấu là của dữ liệu cũ (sẽ không resume)")
+        if a.dry_run and not cfg.is_file():
+            a.pending_cfgs.add(seq)
+        specs.append(str(cfg))
+    return specs, skipped
+
+
 def resolve_spec(spec):
     """-> (seq, cfg, mask). Tên -> configs/<seq>.yml; đường dẫn .yml -> chính nó (tương đối nếu trong repo),
     mask đặt cạnh YAML (với configs/ thì trùng configs/identity_mask_<seq>.json)."""
@@ -453,7 +609,23 @@ def resolve_spec(spec):
 
 
 def report(a, root, ran):
-    """Báo cáo c123_all.py: mặc định mọi sequence trong --root, thư mục vừa chạy được chỉ định đúng (--pin)."""
+    """Báo cáo c123_all.py: mặc định mọi sequence trong --root, thư mục vừa chạy được chỉ định đúng (--pin).
+    --report-mode muc: summary.md của từng thư mục vừa chạy + bảng MUC so với các phương pháp GVHMR
+    (muc_baseline/report.py), vì c123_all cần đủ <main>, naive, adaptive_naive."""
+    if a.report_mode == "muc":
+        log()
+        log("======== báo cáo MUC")
+        cmds = [[PY, "run_method_comparison.py", "summarize", "--out", str(o)] for _, o in ran]
+        cmds.append([PY, "-m", "muc_baseline.report", "--root", str(root), "--out-name", a.out_name,
+                     "--ref-name", a.muc_ref_name, "--seq", *[s for s, _ in ran]])
+        for cmd in cmds:
+            log(f"  {show(cmd)}")
+            if not a.dry_run:
+                rc = subprocess.run([str(c) for c in cmd], cwd=ROOT, stdout=subprocess.DEVNULL if "summarize" in cmd
+                                    else None).returncode
+                if rc:
+                    log(f"  lỗi (mã {rc})")
+        return
     log()
     log("======== báo cáo" + (" (chỉ các sequence vừa chạy)" if a.report_only_run else " (mọi sequence)"))
     cmd = [PY, str(REPORT), "--main", a.main, "--root", str(root)]
@@ -485,6 +657,10 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
     seq, cfg, mask = resolve_spec(spec)
     log()
     log(f"======== {seq}")
+    if not (ROOT / cfg).is_file() and seq in a.pending_cfgs:
+        log(f"  (--dry-run) {cfg} sẽ được tạo từ tệp segments, rồi: tải dữ liệu + gán nhãn, kiểm tra, mask, "
+            f"chạy vào {rel(root / a.out_name.format(seq=seq))}")
+        return "dry"
     if not (ROOT / cfg).is_file():
         log(f"  KHÔNG có {cfg}: bỏ qua")
         summary.append((seq, "không có config"))
@@ -493,6 +669,11 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
     plogs = root / "logs_pipeline" / seq
     if not a.dry_run:
         plogs.mkdir(parents=True, exist_ok=True)
+    changed = data_changed(out, cfg)   # trước khi tải gì: kết quả cũ thuộc bộ dữ liệu khác thì không resume
+    if changed:
+        log(f"  DỪNG: {changed}")
+        summary.append((seq, "dữ liệu của config khác lần chạy trước (dùng --out-name khác)"))
+        return "fail"
 
     # 1. dữ liệu + nhãn. Thiếu tệp vì lỗi TẢI -> trả "wait": main() cho tải lại sau --download-wait giây
     #    (trong lúc chờ thì chạy sequence khác); label_persons tải lại chỉ phần còn thiếu.
@@ -544,9 +725,14 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
             summary.append((seq, "thiếu dữ liệu"))
             return "fail"
     # 3. mask
-    if (ROOT / mask).is_file() and not a.remask:
+    replaced = seq in a.replaced_cfgs   # config vừa được ghi đè từ tệp segments: mask cũ thuộc dữ liệu cũ
+    if (ROOT / mask).is_file() and not (a.remask or replaced):
         log(f"3. identity mask: đã có {mask}")
     else:
+        if replaced and (ROOT / mask).is_file() and not a.dry_run:
+            bak = (ROOT / mask).with_name(f"{Path(mask).name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+            (ROOT / mask).rename(bak)
+            log(f"3. config vừa đổi dữ liệu: mask cũ -> {bak.name}")
         log("3. identity mask")
         if not run_step("build_identity_mask", [PY, "build_identity_mask.py", cfg, mask], plogs / "mask.log",
                         a.dry_run):
@@ -570,6 +756,10 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
             summary.append((seq, "smoke: không có cặp hợp lệ"))
             return "fail"
         log(f"5. chạy thử cặp {idx}/{total}: {u['person']} {u['A']['id']} -> {u['B']['id']}")
+        if uses_muc(a):
+            st = muc_stage(a, seq, cfg, plogs, summary, only=(u["person"], u["A"]["id"], u["B"]["id"]))
+            if st != "ok":
+                return st
         with open(out / f"w{idx}.log", "a", encoding="utf-8") as f:
             p = subprocess.Popen([str(c) for c in worker_cmd(a, cfg, mask, out, idx, total)], cwd=ROOT,
                                  env=worker_env(a), stdout=f, stderr=subprocess.STDOUT)
@@ -609,6 +799,7 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
         log(f"5. giữ {prev} worker như lần chạy trước (resume chia cặp theo số worker)")
         n = prev
     meta = out / "pipeline.json"
+    dsha = config_data_sha(cfg)
     if st and meta.is_file() and not a.dry_run:
         pm = json.load(open(meta))
         if pm.get("methods") != a.methods:
@@ -616,11 +807,16 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
                 "phương pháp mới sẽ không chạy cho cặp đã xong. Dùng --out-name khác.")
             summary.append((seq, "khác bộ phương pháp"))
             return "fail"
+    if uses_muc(a):
+        mst = muc_stage(a, seq, cfg, plogs, summary)
+        if mst != "ok":
+            return mst
     if a.dry_run:
         log(f"5. {n} worker ({total} cặp, đã có {len(st)}): {show(worker_cmd(a, cfg, mask, out, '<k>', n))}")
         ran.append((seq, out))
         return "dry"
-    json.dump({"n_workers": n, "methods": a.methods, "ext": a.ext, "threads": a.threads,
+    json.dump({"n_workers": n, "methods": a.methods, "ext": a.ext, "threads": a.threads, "data_sha": dsha,
+               "config": cfg,
                "updated": datetime.datetime.now().isoformat(timespec="seconds")}, open(meta, "w"), indent=1)
     log(f"5. chạy {n} worker: {total} cặp, đã có {len(st)} từ lần trước")
     t0 = time.time()
@@ -640,12 +836,20 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
     return "ran"
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
-    ap.add_argument("--seq", nargs="+", required=True, metavar="SEQ",
+    ap.add_argument("--seq", nargs="+", metavar="SEQ",
                     help="tên sequence (configs/<SEQ>.yml), đường dẫn .yml, hoặc mẫu như '0*_grappling2'; "
-                         "chạy lần lượt theo thứ tự")
+                         "chạy lần lượt theo thứ tự. Với --segments: mẫu tên sequence trong tệp đó (mặc định mọi "
+                         "sequence của tệp)")
+    ap.add_argument("--segments", metavar="YML",
+                    help="tệp segments gộp nhiều sequence (vd harmony4d_segments.yml): tách thành configs/<seq>.yml "
+                         "(preprocessing_data/segments.py) rồi chạy như thường; thiếu dữ liệu thì tự tải")
+    ap.add_argument("--segments-replace", action="store_true",
+                    help="config có sẵn KHÁC tệp segments: cất bản cũ (.bak-<giờ>) rồi ghi bản mới; mask được tạo "
+                         "lại; kết quả cũ của sequence đó không được resume (dùng --out-name khác). Không có cờ "
+                         "này thì config có sẵn được giữ và vẫn chạy (có cảnh báo)")
     ap.add_argument("--methods", nargs="+", default=DEFAULT_METHODS)
     ap.add_argument("--main", default="convex_l2", help="phương pháp chính của báo cáo")
     ap.add_argument("--persons", nargs="+", default=["aria01", "aria02"])
@@ -680,22 +884,65 @@ def main():
     ap.add_argument("--stagger", type=float, default=2.0, help="giây giữa hai lần khởi động worker")
     ap.add_argument("--poll", type=float, default=60.0, help="giây giữa hai dòng tiến độ")
     ap.add_argument("--dry-run", action="store_true", help="chỉ in kế hoạch, không chạy gì")
-    a = ap.parse_args()
+    g = ap.add_argument_group("MUC (khi --methods có muc; xem run_muc_compare.py)")
+    g.add_argument("--muc-root", help="thư mục MUC_BK (mặc định $MUC_ROOT, ../MUC_BK, /workspace/MUC_BK)")
+    g.add_argument("--muc-python", help="python của env muc (mặc định $MUC_PYTHON, "
+                                        "../miniconda3/envs/muc/bin/python, /workspace/miniconda3/envs/muc/bin/python)")
+    g.add_argument("--muc-ckpt", default="rich", choices=["rich", "human36m"], help="checkpoint MUC")
+    g.add_argument("--muc-videos", help="bảng video (.xlsx/.csv: cột action, cam, original_video), "
+                                        "vd 'videos của Harmony4D.xlsx'")
+    g.add_argument("--muc-video-dir", nargs="+", default=[], help="thư mục có sẵn video <seq>*cam<NN>*.mp4")
+    g.add_argument("--muc-pred-dir", default="output_gvhmr/muc_predictions", help="nơi ghi tệp dự đoán MUC")
+    g.add_argument("--muc-batch", type=int, default=32, help="số ảnh cắt mỗi lượt encoder trên GPU")
+    g.add_argument("--muc-selftest", type=int, default=0, metavar="N",
+                   help="so cách chạy tách view với Fusion_Net gốc trên N frame (cần trimesh)")
+    g.add_argument("--muc-keep-videos", action="store_true", help="giữ video đã tải sau khi chạy MUC")
+    g.add_argument("--muc-ref-name", default="{seq}_convex_ext",
+                   help="thư mục kết quả GVHMR để so trong báo cáo MUC (cùng --root)")
+    ap.add_argument("--report-mode", choices=["c123", "muc"], default="c123",
+                    help="c123: c123_all.py (cần <main>, naive, adaptive_naive); muc: summary.md + bảng MUC")
+    a = ap.parse_args(argv)
+    if not (a.seq or a.segments):
+        ap.error("cần --seq hoặc --segments")
+    a.replaced_cfgs, a.pending_cfgs, a.kept_cfgs = set(), set(), []
+    a.muc_attempts = {}
+    a.muc_pred_dir = (ROOT / a.muc_pred_dir).resolve()
+    a.muc_root = a.muc_root or first_existing(os.environ.get("MUC_ROOT"), ROOT.parent / "MUC_BK", "/workspace/MUC_BK")
+    a.muc_python = a.muc_python or first_existing(os.environ.get("MUC_PYTHON"),
+                                                  ROOT.parent / "miniconda3/envs/muc/bin/python",
+                                                  "/workspace/miniconda3/envs/muc/bin/python")
     signal.signal(signal.SIGTERM, stop_children)
     signal.signal(signal.SIGINT, stop_children)
 
     cpus, mem = cpu_limit(), mem_limit_gb()
     n_auto = max(1, min(int(round(a.cpu_factor * cpus)), int(mem * 0.8 / a.gb_per_worker)))
     root = (ROOT / a.root).resolve()
-    specs = expand_specs(a.seq)
+    skipped = []
+    if a.segments:
+        if not Path(a.segments).expanduser().is_file():
+            sys.exit(f"--segments {a.segments}: không có tệp này")
+        a.segments = str(Path(a.segments).expanduser().resolve())
+        specs, skipped = segment_specs(a, root)
+    else:
+        specs = expand_specs(a.seq)
     log(f"pod: {cpus} vCPU, {mem:.0f} GB RAM -> "
         + (f"{a.workers} worker" if a.workers else f"{n_auto} worker (tự chọn)")
         + f", {a.threads} luồng/worker; EXT={int(a.ext)}; phương pháp: {' '.join(a.methods)}")
     log(f"{len(specs)} sequence, chạy lần lượt: {', '.join(resolve_spec(s)[0] for s in specs)}")
+    if uses_muc(a):
+        if a.muc_videos:
+            a.muc_videos = str(Path(a.muc_videos).expanduser().resolve())
+            if not Path(a.muc_videos).is_file():
+                sys.exit(f"--muc-videos {a.muc_videos}: không có tệp này")
+        log(f"MUC: MUC_BK {a.muc_root or 'KHÔNG THẤY'}, python {a.muc_python or 'KHÔNG THẤY'}, checkpoint {a.muc_ckpt}; "
+            f"dự đoán ở {rel(a.muc_pred_dir)}")
+        if not (a.muc_root and a.muc_python):
+            log("CẢNH BÁO: không thấy MUC_BK / env muc (--muc-root, --muc-python): chỉ chạy được các sequence đã có "
+                "đủ tệp dự đoán MUC")
     if a.workers and a.workers * a.gb_per_worker > 0.8 * mem:
         log(f"CẢNH BÁO: {a.workers} worker × {a.gb_per_worker:g} GB > 80% RAM: worker có thể bị hệ thống giết (hết RAM)")
 
-    summary, ran, statuses = [], [], []
+    summary, ran, statuses = list(skipped), [], ["fail"] * len(skipped)
     a.dl_attempts = {}   # số lần đã chạy label_persons của từng sequence
     queue, waiting = list(specs), {}   # waiting: sequence chờ tải lại -> thời điểm được thử lại
     t_all = time.time()
@@ -740,6 +987,9 @@ def main():
     log(f"TÓM TẮT sau {(time.time() - t_all) / 3600:.1f} giờ:")
     for s_, r in summary:
         log(f"  {s_}: {r}")
+    if a.kept_cfgs:
+        log(f"  CẢNH BÁO: chạy bằng config có sẵn, khác tệp segments {a.segments}: {', '.join(a.kept_cfgs)} "
+            "(--segments-replace để dùng tệp segments)")
     if a.stop_pod and not a.dry_run:
         stop_pod()
     if "fail" in statuses:   # mã thoát 1 khi có sequence lỗi, để nối lệnh bằng && cho đúng
