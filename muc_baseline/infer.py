@@ -536,8 +536,12 @@ def selftest(m, job, n_frames):
     b = encode(m, [crops[(vs["camera"], f)] for f in pick])
     mine, _ = fuse_views(m, a, b)
     ref = out["smplx_pose"].float().cpu().numpy()
+    root = out["smplx_root"][0].float().cpu().numpy()   # fuse.py permutes the stacked roots to (V, B, 3); 0 = master
+    if mine.shape != ref.shape or a["root"].shape != root.shape:
+        raise RuntimeError(f"selftest: shapes differ: split pose {mine.shape} vs Fusion_Net {ref.shape}, "
+                           f"master root {a['root'].shape} vs {root.shape}")
     d_pose = float(np.abs(mine - ref).max())
-    d_root = float(np.abs(a["root"] - out["smplx_root"][:, 0].cpu().numpy()).max())
+    d_root = float(np.abs(a["root"] - root).max())
     d_shape = float(np.abs(out["smplx_shape"].cpu().numpy() - 0.5).max())
     d_expr = float(np.abs(out["smplx_expr"].cpu().numpy() - 0.5).max())
     log(f"selftest {p['person']} {p['master']}->{p['slave']}, frames {pick}:")
