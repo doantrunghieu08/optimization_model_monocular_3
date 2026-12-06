@@ -201,8 +201,8 @@ proposed method per joint, figure `joints_variants`); tables md/csv/tex, figures
 there, not an ablation variant). The per-joint numbers come from the `<met>_mono_<joint>` / `<met>_<joint>` columns
 every run already writes to `results_w*.csv`, so they need no rerun.
 The HTML opens with a summary (`summary_masked`): the proposed method against MUC first, then each baseline, on the
-pairs both share (mean PA of mono, the method and the proposed one; ΔPA/ΔMPJPE/ΔAccel with CI95; % of pairs won / lost
-by more than 1 mm). Figures are embedded in the page and also saved as png/pdf under `all_methods_<main>/figs`
+pairs both share (mono / method / proposed: mean PA, MPJPE, Accel and the median over pairs of Accel; ΔPA/ΔMPJPE/ΔAccel
+with CI95; % of pairs won / lost by more than 1 mm). Figures are embedded in the page and also saved as png/pdf under `all_methods_<main>/figs`
 (`scatter_muc`: per-pair PA, MUC vs proposed).
 
 While a run is going (it does not touch the pipeline), compare the finished pairs of each variant with convex_l2 of

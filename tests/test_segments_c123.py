@@ -388,8 +388,14 @@ class MergeTests(unittest.TestCase):
         self.assertIn("Naive", [r["so với"] for r in summ])
         both = [v for v in data.values() if "muc" in v and "convex_l2" in v]
         self.assertEqual(summ[0]["cặp"], str(len(both)))
-        self.assertAlmostEqual(float(summ[0]["PA phương pháp"]),
-                               np.mean([v["muc"]["pa_mono"] - v["muc"]["pa"] for v in both]), places=2)
+        trio = lambda col: [float(x) for x in summ[0][f"{col}: mono / phương pháp / Convex-L2"].split(" / ")]
+        fused = lambda m, met: [v[m][f"{met}_mono"] - v[m][met] for v in both]
+        self.assertAlmostEqual(trio("PA")[1], np.mean(fused("muc", "pa")), places=2)
+        self.assertAlmostEqual(trio("PA")[2], np.mean(fused("convex_l2", "pa")), places=2)
+        self.assertAlmostEqual(trio("PA")[0], np.mean([v["convex_l2"]["pa_mono"] for v in both]), places=2)
+        self.assertAlmostEqual(trio("Accel")[1], np.mean(fused("muc", "accel")), places=2)
+        self.assertAlmostEqual(trio("Accel trung vị")[1], np.median(fused("muc", "accel")), places=2)
+        self.assertEqual(len(trio("MPJPE")), 3)
         page = (self.d / "ana" / "report_all_methods_convex_l2.html").read_text(encoding="utf-8")
         self.assertLess(page.index("<h2>Tóm tắt</h2>"), page.index("<h2>Hình (masked)</h2>"))
         self.assertNotIn("summary_masked", [t for t in figs])

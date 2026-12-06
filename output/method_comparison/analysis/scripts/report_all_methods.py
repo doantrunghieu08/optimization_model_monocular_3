@@ -267,17 +267,24 @@ def h2h_tables(T, L, methods, mask, B):
 
 
 def summary_table(T, L, methods, res, mask):
-    """Tóm tắt đầu trang HTML: đề xuất so với từng baseline ngoài (MUC trước) và baseline, gộp mọi sequence. Cũng ghi
-    ra summary_<mask>.{md,csv,tex}. -> mục bảng (không nằm trong T.items, HTML đặt riêng ở đầu) hoặc None."""
+    """Tóm tắt đầu trang HTML: đề xuất so với từng baseline ngoài (MUC trước) và baseline, gộp mọi sequence: giá trị
+    tuyệt đối mono / phương pháp / đề xuất (PA, MPJPE, Accel trung bình; Accel trung vị), Δ có CI95, % thắng / thua.
+    Cũng ghi ra summary_<mask>.{md,csv,tex}. -> mục bảng (không nằm trong T.items, HTML đặt riêng ở đầu) hoặc None."""
     others = sorted((m for m in methods if role(m) in ("baseline ngoài", "baseline")),
                     key=lambda m: (role(m) != "baseline ngoài", ordered(methods).index(m)))
     main = pretty(rc.MAIN)
+
+    def trio(o, met, stat=np.mean):
+        keys, mono, F = matrix(L, [rc.MAIN, o], met)   # MPJPE: bỏ master ngoại lai (như mọi bảng MPJPE)
+        return "—" if not len(keys) else " / ".join(f2(float(stat(x))) for x in (mono, F[:, 1], F[:, 0]))
+
     rows, best = [], set()
     for o in others:
-        keys, mono, F = matrix(L, [rc.MAIN, o], "pa")
+        keys, _, _ = matrix(L, [rc.MAIN, o], "pa")
         if not len(keys):
             continue
-        row = [pretty(o), role(o), len(keys), f2(mono.mean()), f2(F[:, 1].mean()), f2(F[:, 0].mean())]
+        row = [pretty(o), role(o), len(keys), trio(o, "pa"), trio(o, "mpjpe"), trio(o, "accel"),
+               trio(o, "accel", np.median)]
         for met in FIG_METS:
             r = res[met].get(o)
             if r and excludes_zero(r):
@@ -288,12 +295,16 @@ def summary_table(T, L, methods, res, mask):
         rows.append(row)
     if not rows:
         return None
+    trio_h = f"mono / phương pháp / {main}"
     T.add(f"summary_{mask}", f"{main} so với baseline ngoài và baseline ({mask}, gộp {len(L)} sequence)",
-          ["so với", "vai trò", "cặp", "PA mono", "PA phương pháp", f"PA {main}", "ΔPA [CI95]", "ΔMPJPE [CI95]",
-           "ΔAccel [CI95]", f"{main} thắng / thua % (PA)"], rows, best,
-          note=f"PA (mm) trung bình trên các cặp có cả hai phương pháp. Δ = sai số của phương pháp − sai số của {main}"
-               f" trên các cặp có cả hai; dương = {main} tốt hơn; in đậm: CI95 (bootstrap theo cụm sequence, person, "
-               f"master) không chứa 0. MPJPE bỏ master ngoại lai. Thắng / thua: chênh PA hơn {TAU:g} mm.")
+          ["so với", "vai trò", "cặp", f"PA: {trio_h}", f"MPJPE: {trio_h}", f"Accel: {trio_h}",
+           f"Accel trung vị: {trio_h}", "ΔPA [CI95]", "ΔMPJPE [CI95]", "ΔAccel [CI95]", f"{main} thắng / thua % (PA)"],
+          rows, best,
+          note=f"Giá trị tuyệt đối (mm; Accel mm/frame²): trung bình (hoặc trung vị) trên các cặp có cả hai phương pháp; "
+               f"MPJPE bỏ master ngoại lai nên có thể ít cặp hơn cột 'cặp'. Accel trung vị: trung vị theo cặp của Accel "
+               f"trung bình mỗi cặp, ít bị vài cặp có Accel rất lớn kéo lên hơn trung bình. Δ = sai số của phương pháp − sai số của {main} trên các cặp có cả hai; "
+               f"dương = {main} tốt hơn; in đậm: CI95 (bootstrap theo cụm sequence, person, master) không chứa 0. "
+               f"Thắng / thua: chênh PA hơn {TAU:g} mm.")
     return T.items.pop()
 
 
