@@ -280,5 +280,62 @@ class JobTests(unittest.TestCase):
             self.assertEqual(job["regressor"]["names"][0], "head")
 
 
+class ReleasedMucGapTests(unittest.TestCase):
+    """infer.py fills two gaps of the released MUC code (AbsterZhu/MUC = bkhnk48/MUC_BK) without editing it."""
+
+    def test_encoder_config_copy_without_missing_base(self):
+        import os
+        from muc_baseline import infer
+        with tempfile.TemporaryDirectory() as d:
+            enc = Path(d) / "pose_nets/transformer_utils/configs/smpler_x/encoder/body_encoder_base.py"
+            enc.parent.mkdir(parents=True)
+            enc.write_text("_base_ = [\n    '../../../../_base_/default_runtime.py',\n"
+                           "    '../../../../_base_/datasets/coco.py'\n]\n"
+                           "model = dict(type='TopDown', backbone=dict(type='ViT', depth=12))\n"
+                           "data = dict(test=dict(dataset_info={{_base_.dataset_info}}))\n")
+            out, missing = infer.encoder_config_without_missing_base(enc, Path(d) / "copy")
+            self.assertEqual(missing, ["../../../../_base_/default_runtime.py", "../../../../_base_/datasets/coco.py"])
+            ns = {}
+            exec(out.read_text(encoding="utf-8"), ns)
+            self.assertNotIn("_base_", ns)
+            self.assertEqual(ns["model"], dict(type="TopDown", backbone=dict(type="ViT", depth=12)))
+            self.assertIsNone(ns["data"]["test"]["dataset_info"])
+            for b in missing:   # bases present (as in SMPLer-X): the config is used as is
+                f = Path(os.path.normpath(enc.parent / b))
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("dataset_info = dict()\n")
+            self.assertEqual(infer.encoder_config_without_missing_base(enc, Path(d) / "copy2"), (enc, []))
+
+    def test_config_old_alias(self):
+        import importlib
+        import sys
+        from muc_baseline import infer
+        saved = {k: v for k, v in sys.modules.items() if k == "common" or k.startswith("common.")}
+        notes = list(infer.NOTES)
+        with tempfile.TemporaryDirectory() as d:
+            pkg = Path(d) / "common" / "pose_nets"   # namespace packages, like MUC (no __init__.py)
+            pkg.mkdir(parents=True)
+            (pkg / "config.py").write_text("cfg = {'marker': 42}\n")
+            for k in saved:
+                del sys.modules[k]
+            sys.path.insert(0, d)
+            importlib.invalidate_caches()
+            try:
+                self.assertTrue(infer.alias_missing_config_old())
+                from common.pose_nets.config_old import cfg
+                import common.pose_nets.config as config
+                self.assertIs(cfg, config.cfg)
+                del sys.modules["common.pose_nets.config_old"]
+                (pkg / "config_old.py").write_text("cfg = 'own'\n")   # a real config_old.py wins
+                importlib.invalidate_caches()
+                self.assertFalse(infer.alias_missing_config_old())
+            finally:
+                sys.path.remove(d)
+                for k in [k for k in sys.modules if k == "common" or k.startswith("common.")]:
+                    del sys.modules[k]
+                sys.modules.update(saved)
+                infer.NOTES[:] = notes
+
+
 if __name__ == "__main__":
     unittest.main()

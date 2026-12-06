@@ -22,6 +22,7 @@ Released MUC code (github bkhnk48/MUC_BK, test.py + common/pose_nets/fuse.py), s
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import types
@@ -140,6 +141,41 @@ def human_model_path(muc_root):
     return mirror
 
 
+def alias_missing_config_old():
+    """transformer_utils/mmpose/models/utils/transformer.py imports cfg from common.pose_nets.config_old, which the
+    released repo (AbsterZhu/MUC, bkhnk48/MUC_BK) does not contain and which that file never uses: point the name at
+    common.pose_nets.config. A real config_old.py, if present, is imported as is."""
+    import importlib.util
+    if importlib.util.find_spec("common.pose_nets.config_old") is not None:
+        return False
+    import common.pose_nets.config as config
+    sys.modules["common.pose_nets.config_old"] = config
+    NOTES.append("common/pose_nets/config_old.py absent: aliased to config.py (transformer.py imports it, unused)")
+    return True
+
+
+def encoder_config_without_missing_base(path, out_dir):
+    """The encoder config (transformer_utils/configs/smpler_x/encoder/body_encoder_*.py) lists
+    ../../../../_base_/default_runtime.py and _base_/datasets/coco.py, i.e. common/pose_nets/_base_/, which the
+    released repo does not contain (SMPLer-X keeps them in main/_base_/). get_model only builds vit_cfg.model; the
+    bases feed the training `data` section alone (dataset_info). If a base is missing, return a copy in out_dir
+    without the _base_ list and with its {{_base_.*}} placeholders set to None, and the missing names."""
+    path = Path(path)
+    text = path.read_text(encoding="utf-8")
+    m = re.search(r"^_base_\s*=\s*\[(.*?)\]", text, re.S | re.M)
+    if not m:
+        return path, []
+    missing = [b for b in re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)) if not (path.parent / b).is_file()]
+    if not missing:
+        return path, []
+    body = re.sub(r"\{\{\s*_base_\.[\w.]+\s*\}\}", "None", text[:m.start()] + text[m.end():])
+    out = Path(out_dir) / path.name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(f"# {path} without its missing _base_ files (they only feed the training data section)\n"
+                   + body, encoding="utf-8")
+    return out, missing
+
+
 def setup_muc(a, ckpt_name):
     """Import MUC like test.py does and return the models."""
     muc_root = Path(a.muc_root).resolve()
@@ -155,6 +191,12 @@ def setup_muc(a, ckpt_name):
     cfg.set_additional_args(encoder_setting="base", dataset=ckpt_name, srn_loss=True, jrn_loss=True, froze=True,
                             full_test=False, num_thread=1, end_epoch=1)
     cfg.human_model_path = str(human_model_path(muc_root))
+    alias_missing_config_old()
+    enc_cfg, missing_base = encoder_config_without_missing_base(
+        cfg.encoder_config_file, Path(os.environ.get("TMPDIR", "/tmp")) / "muc_encoder_config")
+    if missing_base:
+        cfg.encoder_config_file = str(enc_cfg)
+        NOTES.append(f"encoder config bases absent {missing_base}: built from {enc_cfg} (same model dict)")
     from common.utils.human_models import smpl_x
     from common.pose_nets.smpler_x import get_model
 
