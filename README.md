@@ -107,8 +107,8 @@ python run_drive_benchmark.py --local-only configs/003_grappling2.yml --workers 
 python brute_force_runner.py --config configs/pipeline.yml --brute-config configs/brute_force.yml --workers 6
 
 # MUC baseline (GPU pod that sees this repo + MUC_BK + miniconda3/envs/muc): MUC stage + the same evaluator
-python run_muc_compare.py --seq 013_grappling2 --smoke --muc-selftest 4 --muc-videos "videos của Harmony4D.xlsx"
-python run_muc_compare.py --seq '0*_grappling2' --muc-videos "videos của Harmony4D.xlsx" --stop-pod
+python run_muc_compare.py --seq 013_grappling2 --smoke --muc-selftest 4   # videos: configs/harmony4D-train.xlsx
+python run_muc_compare.py --seq '0*_grappling2' --stop-pod
 
 # Run unit tests
 python -m unittest discover -s tests -p "test_convex_l2.py" -v
@@ -130,8 +130,13 @@ to be identical, or within 0.01 mm for 013's GVHMR re-run). `--segments-replace`
 kept as `.bak-<time>`; old results of that sequence are not resumed). Both workspaces must make the same choice, or
 `run_c123.py` drops the MUC rows whose mono numbers no longer match. Missing pkl,
 keypoints, GT and COLMAP are downloaded. A sequence with fewer than two cameras (e.g. `003_mma3`) has no
-Master/Slave pair and is skipped before anything is downloaded. The segments file has no videos: MUC still needs
-`--muc-videos` / `--muc-video-dir` (or `video` in the config).
+Master/Slave pair and is skipped before anything is downloaded. The segments file has no videos: MUC reads them from
+[configs/harmony4D-train.xlsx](configs/harmony4D-train.xlsx) by default (columns `action`, `cam`,
+`original_video`: the videos GVHMR ran on, every camera of the 30 sequences; `--muc-videos` / `--muc-video-dir` or
+`video` in the config override it). A camera listed twice with different videos (008/010/013_grappling2: the old
+and the second upload, whose GVHMR results agree within 0.01 mm) uses the first row and the job log notes it; the job
+also warns when the video file name differs from the `source_path` GVHMR stored in the pkl. Drive **folder** links
+(the mma sequences) are not videos and are reported as missing.
 
 Each sequence runs in three stages that resume independently: the main methods (`--methods`, default `naive`,
 `adaptive_naive`, `convex_l2`, `convex_l2@static_orientation=false`) into `<seq>_convex_ext`, then the convex_l2
@@ -172,7 +177,7 @@ venv311/bin/python run_gvhmr_pipeline.py --segments configs/harmony4d_segments.y
 # GPU workspace (volume with MUC_BK + miniconda3/envs/muc; clone this repo there once)
 bash muc_baseline/setup_workspace.sh /workspace        # venv311 via conda, numpy<2 in env muc, checks
 venv311/bin/python run_muc_compare.py --segments configs/harmony4d_segments.yml --seq '0*_grappling2' \
-    --muc-videos "videos của Harmony4D.xlsx" --stop-pod  # -> output_muc/method_comparison/<seq>_muc_ext
+    --stop-pod                                              # -> output_muc/method_comparison/<seq>_muc_ext
 
 # Anywhere (usually the CPU workspace): fetch MUC results, merge, every table and figure
 venv311/bin/python run_c123.py \
@@ -186,9 +191,19 @@ and adds the rows of every other `--source` (default: `<seq>_abl_ext`, `<seq>_se
 `output/method_comparison/analysis/scripts/report_all_methods.py` (mono, baselines, MUC, ablations, proposed on the
 pairs all of them share: absolute errors, MG/WG10/HR/HBR with cluster-bootstrap CI, head-to-head, per sequence, and
 the ablation table and `ablation_forest` figure with PA/MPJPE/MBLE/Accel, the sensitivity table and
-`sensitivity_lambda` figure; tables md/csv/tex, figures png/pdf,
+`sensitivity_lambda` figure, per-joint PA-MPJPE/MPJPE over the 13 report joints (`joints_<met>_<mask>`: mono and
+the compared methods, figure `joints_abs`; `joints_var_<met>_<mask>`: Δ of every ablation/sensitivity variant vs the
+proposed method per joint, figure `joints_variants`); tables md/csv/tex, figures png/pdf,
 `report_all_methods_<main>.html`) and `c123_all.py` (C1–C3; MUC is an external baseline
-there, not an ablation variant).
+there, not an ablation variant). The per-joint numbers come from the `<met>_mono_<joint>` / `<met>_<joint>` columns
+every run already writes to `results_w*.csv`, so they need no rerun.
+
+While a run is going (it does not touch the pipeline), compare the finished pairs of each variant with convex_l2 of
+the main stage on the same pairs:
+```bash
+venv311/bin/python peek_progress.py 001_grappling2            # overall PA/MPJPE/MBLE/Accel, progress, ETA
+venv311/bin/python peek_progress.py 001_grappling2 --joints   # + per-joint PA-MPJPE/MPJPE tables
+```
 
 Each method and parameter set writes an isolated report `output/brute_force_report_<method>_<hash>.csv` (protocol hash covers method config, occlusion settings, identity mask contents, and scoring protocol — stale caches are never mixed).
 
@@ -201,6 +216,7 @@ compat.py                          GVHMR/WHAM loader, bundle unwrap, SMPL verts,
 configs/
   pipeline.yml                     Main config (default: fusion.method=convex_l2, static_orientation=true)
   harmony4d_segments.yml           Combined segments file (sheet GVHMR_All, 30 sequences) for --segments
+  harmony4D-train.xlsx             Videos GVHMR ran on (action, cam, original_video), default MUC video table
   *_grappling2.yml                 14 GVHMR_All Harmony4D Drive configs (PKL + keypoints_2d + GT + colmap)
   harmony4d_extrinsics.json        Bundled 0%-GT COLMAP extrinsics (evaluation only)
 preprocess_pipeline/               Offset sync, 2D keypoint extraction, intrinsics (calib.txt / K_fullimg)
@@ -222,9 +238,10 @@ muc_baseline/                      MUC stage: jobs.py (venv311: crops, K, videos
                                    setup_workspace.sh (one-time GPU workspace setup)
 preprocessing_data/segments.py     Combined segments file (many sequences) -> configs/<seq>.yml, keeps a differing config unless --segments-replace
 run_c123.py                        Fetch + merge results of all workspaces into output_all/, then every report
+peek_progress.py                   Read-only look at a running sequence: each variant vs convex_l2, overall and per joint
 output/method_comparison/analysis/scripts/
   c123_all.py, report_c123.py      C1–C3 report (proposed vs naive, adaptive_naive; ablations)
-  report_all_methods.py            Every method incl. MUC on common pairs: tables + figures + HTML
+  report_all_methods.py            Every method incl. MUC on common pairs: tables + figures + HTML (incl. per joint)
 colab_drive_benchmark.ipynb        1-click Colab GVHMR benchmark → Google Sheets
 colab_train_v4.ipynb               Colab trainer for partwise weight_model
 build_colab_v4.py                  Rebuilds & syncs runtime snapshots into Colab notebooks

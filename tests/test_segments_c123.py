@@ -269,14 +269,29 @@ def rows_for(methods, seed, mono_shift=0.0, quality=None):
     return out
 
 
-def write_dir(d, rows, methods, ext=True):
+def write_dir(d, rows, methods, ext=True, cols=None):
     d.mkdir(parents=True)
     with open(d / "results_w0.csv", "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=COLS)
+        w = csv.DictWriter(f, fieldnames=cols or COLS)
         w.writeheader()
         w.writerows(rows)
     json.dump({"methods": methods, "ext": ext, "input_model": "gvhmr", "config_sha": "abc", "brute": "configs/s.yml",
                "units_total": 12}, open(d / "run_meta.json", "w"))
+
+
+JOINTS = ("neck", "left_shoulder", "right_shoulder", "left_elbow", "right_elbow", "left_wrist", "right_wrist",
+          "left_hip", "right_hip", "left_knee", "right_knee", "left_ankle", "right_ankle")
+JCOLS = COLS + [f"{m}{s}_{j}" for m in ("pa", "mpjpe") for s in ("_mono", "") for j in JOINTS]
+
+
+def with_joints(rows, bump=None):
+    """Cột theo khớp như run_method_comparison ghi: khớp thứ i = sai số chung + i; bump[method] cộng thêm ở cổ tay trái."""
+    for r in rows:
+        for met in ("pa", "mpjpe"):
+            for i, j in enumerate(JOINTS):
+                r[f"{met}_mono_{j}"] = r[f"{met}_mono"] + i
+                r[f"{met}_{j}"] = r[met] + i + ((bump or {}).get(r["method"], 0.0) if j == "left_wrist" else 0.0)
+    return rows
 
 
 class MergeTests(unittest.TestCase):
@@ -396,6 +411,42 @@ class MergeTests(unittest.TestCase):
         self.assertEqual((ram.role(sens[0]), ram.role(abl[0])), ("độ nhạy", "ablation"))
         figs = {p.name for p in (self.d / "ana" / "all_methods_convex_l2" / "figs").glob("*.png")}
         self.assertTrue({"sensitivity_lambda.png", "ablation_forest.png"} <= figs)
+
+    def test_joint_tables_figures_and_peek(self):
+        """Bảng/hình theo khớp của report_all_methods và peek_progress --joints đọc cột <met>_<khớp> có sẵn."""
+        import peek_progress
+        import report_all_methods as ram
+        main = with_joints(rows_for(METHODS, 1))
+        var = ["convex_l2@use_prior=false", "convex_l2@lambda_accel=4"]
+        # biến thể = convex_l2 y hệt, riêng cổ tay trái kém hơn 3 mm (use_prior) / tốt hơn 1 mm (λ_accel=4)
+        vrows = [dict(r, method=v) for v in var for r in rows_for(METHODS, 1) if r["method"] == "convex_l2"]
+        vrows = with_joints(vrows, {var[0]: 3.0, var[1]: -1.0})
+        write_dir(self.d / "gj" / "s1_convex_ext", main, METHODS, cols=JCOLS)
+        write_dir(self.d / "gj" / "s1_abl_ext", [r for r in vrows if r["method"] == var[0]], var[:1], cols=JCOLS)
+        write_dir(self.d / "gj" / "s1_sens_ext", [r for r in vrows if r["method"] == var[1]], var[1:], cols=JCOLS)
+        src = [str(self.d / "gj" / f"{{seq}}_{x}_ext") for x in ("convex", "abl", "sens")]
+        out, _ = run_c123.merge_seq("s1", src, self.d / "allj", 1e-3, False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ram.main(["--seq", "s1", str(out), "--main", "convex_l2", "--out", str(self.d / "anaj"),
+                                       "--B", "50"]), 0)
+        tab = self.d / "anaj" / "all_methods_convex_l2" / "tables"
+        absr = list(csv.DictReader(open(tab / "joints_pa_masked.csv")))
+        self.assertEqual(len(absr), 13)
+        self.assertAlmostEqual(float(absr[1]["mono"]) - float(absr[0]["mono"]), 1.0, places=2)
+        self.assertNotIn("Convex-L2 w/o reliability priors", absr[0])          # biến thể ở bảng riêng
+        varr = {r["khớp"]: r for r in csv.DictReader(open(tab / "joints_var_pa_masked.csv"))}
+        self.assertEqual((varr["cổ tay trái"]["w/o reliability priors"], varr["cổ tay trái"]["λ_accel=4"]),
+                         ("+3.00", "-1.00"))
+        self.assertEqual(varr["cổ (giữa 2 vai)"]["w/o reliability priors"], "0.00")
+        figs = {p.name for p in (self.d / "anaj" / "all_methods_convex_l2" / "figs").glob("*.png")}
+        self.assertTrue({"joints_abs.png", "joints_variants.png"} <= figs)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            peek_progress.main(["s1", "--root", str(self.d / "gj"), "--joints", "--metric", "pa"])
+        lines = [ln.split() for ln in buf.getvalue().splitlines()]
+        wrist = [ln for ln in lines if ln[:2] == ["L", "wrist"]]
+        self.assertEqual(len(wrist), 3)                       # bộ chính, abl, sens
+        self.assertEqual((wrist[1][-1], wrist[2][-1]), ("+3.00", "-1.00"))
 
 
 if __name__ == "__main__":

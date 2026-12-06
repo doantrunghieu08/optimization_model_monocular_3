@@ -8,13 +8,13 @@ pair), so the MUC files cover the same pairs the evaluator will score. Per (pers
   K           the same intrinsics the fusion uses (preprocess_pipeline.calib.resolve_intrinsics: size-based
               estimate f = hypot(W, H) unless the project put a calib.txt there). Only used to place MUC's
               body in the camera frame; MUC itself never sees K;
-  video       YAML video_local / video, else the --videos table (e.g. 'videos của Harmony4D.xlsx', column
+  video       YAML video_local / video, else the --videos table (e.g. configs/harmony4D-train.xlsx, column
               original_video), else a file under --video-dir; Drive IDs are downloaded into
               <data-dir>/<seq>/exo/<cam>/images/.
 Views whose npz already matches the job (fingerprint) are not recomputed and need no video.
 
   venv311/bin/python -m muc_baseline.jobs configs/013_grappling2.yml --pred-dir output_muc/predictions \\
-      --videos "videos của Harmony4D.xlsx" [--video-dir /workspace/videos] [--no-download]
+      --videos configs/harmony4D-train.xlsx [--video-dir /workspace/videos] [--no-download]
 Exit code: 0 ready (or already done), 2 missing videos / bad input, 3 download failed (retry later).
 """
 import argparse
@@ -30,7 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from muc_baseline.shared import (PAIR_REVISION, VIEW_REVISION, camera_id, drive_id, fingerprint, job_json,  # noqa: E402
+from muc_baseline.shared import (PAIR_REVISION, VIEW_REVISION, camera_id, drive_folder_id, drive_id,  # noqa: E402
+                                 fingerprint, job_json,
                                  muc_crop_boxes, npz_meta, pair_npz, read_video_table, view_npz)
 
 PIPELINE_CONFIG = "configs/pipeline.yml"   # paths.j_regressor_3d / paths.keypoints3d_map: same joints as run_pose_export
@@ -65,6 +66,21 @@ def _payload(pkl, person, cache):
     return resolve_person_payload(cache[key], pkl_path=Path(pkl), target_person=person)
 
 
+def gvhmr_video_name(pkl, cache):
+    """File name of the video GVHMR ran on (people.<p>.source_path of a gvhmr-harmony4d pkl), or None."""
+    from compat import load_joblib_compat
+    key = str(pkl)
+    if key not in cache:
+        cache[key] = load_joblib_compat(pkl)
+    raw = cache[key]   # compat unwraps the bundle to {p0: {...}, p1: {...}}; a raw pkl keeps it under "people"
+    people = (raw.get("people") or raw) if isinstance(raw, dict) else {}
+    for p in people.values():
+        src = p.get("source_path") if isinstance(p, dict) else None
+        if src:
+            return Path(str(src)).name
+    return None
+
+
 def view_inputs(entry, person, cache):
     """(spec without video, reason) for one camera entry of the YAML; spec None when the person has no
     usable track there (reason says why)."""
@@ -94,7 +110,8 @@ def view_inputs(entry, person, cache):
         boxes, own = muc_crop_boxes(aligned, image_size)
     except ValueError as ex:
         return None, f"{person} in {entry['id']}: {ex}"
-    return {"camera": entry["id"], "person": person, "pkl": str(pkl), "frame_ids": frame_ids.tolist(),
+    return {"camera": entry["id"], "person": person, "pkl": str(pkl), "gvhmr_video": gvhmr_video_name(pkl, cache),
+            "frame_ids": frame_ids.tolist(),
             "boxes": np.round(boxes, 3).tolist(), "own_box_frames": int(own.sum()),
             "K": K.tolist(), "K_source": k_source, "image_size": image_size}, None
 
@@ -124,6 +141,8 @@ def find_video(entry, sequence, table, video_dirs):
                           if h.lower().endswith(VIDEO_EXT) and Path(h).is_file())
             if hits:
                 return hits[0], None, f"--video-dir {d}"
+    if drive_folder_id(value):   # a folder link cannot be downloaded as one video: say so instead of "no row"
+        return None, None, "folder"
     return None, None, None
 
 
@@ -161,7 +180,8 @@ def build_job(config, pred_dir, data_dir="inputs/drive_gvhmr", videos=None, vide
     if len(sequences) != 1:
         raise JobError(f"{config}: one sequence per job, got {sequences}")
     seq = sequences[0]
-    table = read_video_table(videos) if videos else None
+    conflicts = []
+    table = read_video_table(videos, conflicts=conflicts) if videos else None
     reg = regressor_spec()
     import hashlib   # content, not path: the same files on the Mac and on the pod give the same fingerprint
     reg_id = {k: reg[k] for k in ("names", "indices", "face_vertex_ids")}
@@ -217,12 +237,21 @@ def build_job(config, pred_dir, data_dir="inputs/drive_gvhmr", videos=None, vide
             path = str(download_video(did, dest, f"{seq} {cam} video"))
             downloaded.append(path)
         if path is None:
-            missing.append(cam)
+            missing.append(f"{cam} (the table links a Drive FOLDER, not a video file)" if source == "folder" else cam)
             continue
         video_of[cam] = {"path": str(Path(path).resolve()), "source": source}
+        for a_, c_, kept, other in conflicts:
+            if a_ == seq.lower() and c_ == cam and source == "table":
+                log(f"[muc jobs] NOTE {seq} {cam}: the table has another video for this camera ({other}); "
+                    f"using the first row ({kept})")
+        want = {views[k].get("gvhmr_video") for k in todo_views if k[1] == cam} - {None}
+        if want and Path(path).name not in want:
+            log(f"[muc jobs] WARNING {seq} {cam}: video file {Path(path).name} != the one GVHMR ran on "
+                f"({', '.join(sorted(want))}); frame ids only match if it is the same video")
     if missing:
-        hint = (f" (the table {videos} has no row for action {seq.lower()} and these cameras)" if videos
-                else " (pass --videos <table> or --video-dir, or set video_local in the YAML)")
+        no_row = [m for m in missing if " " not in m]   # the others already say why (--no-download, folder link)
+        hint = ("" if not no_row else f" (the table {videos} has no row for action {seq.lower()} and "
+                f"{', '.join(no_row)})" if videos else " (pass --videos <table> or --video-dir, or set video_local in the YAML)")
         raise JobError(f"{seq}: no video for {len(missing)} camera(s): {', '.join(missing)}{hint}")
 
     job = {"sequence": seq, "config": str(Path(config).resolve()), "ckpt": ckpt,

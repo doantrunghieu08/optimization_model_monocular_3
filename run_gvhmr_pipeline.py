@@ -64,6 +64,8 @@ ROOT = Path(__file__).resolve().parent
 PY = sys.executable
 REPORT = ROOT / "output" / "method_comparison" / "analysis" / "scripts" / "c123_all.py"
 DEFAULT_METHODS = ["naive", "adaptive_naive", "convex_l2", "convex_l2@static_orientation=false"]
+# Bảng video cho MUC (cột action, cam, original_video) của các sequence train mà GVHMR đã chạy; --muc-videos thay thế.
+DEFAULT_MUC_VIDEOS = "configs/harmony4D-train.xlsx"
 # Ablation của convex_l2: mỗi biến thể bỏ đúng một thành phần (các khoá trong fusion.convex_l2, configs/pipeline.yml).
 # Chạy SAU phương pháp chính, vào thư mục riêng --abl-out-name (resume độc lập; sequence đã chạy xong phương pháp chính
 # chỉ phải chạy phần này); run_c123.py gộp hai thư mục (kiểm tra mono khớp) trước khi báo cáo.
@@ -984,8 +986,8 @@ def main(argv=None):
     g.add_argument("--muc-python", help="python của env muc (mặc định $MUC_PYTHON, "
                                         "../miniconda3/envs/muc/bin/python, /workspace/miniconda3/envs/muc/bin/python)")
     g.add_argument("--muc-ckpt", default="rich", choices=["rich", "human36m"], help="checkpoint MUC")
-    g.add_argument("--muc-videos", help="bảng video (.xlsx/.csv: cột action, cam, original_video), "
-                                        "vd 'videos của Harmony4D.xlsx'")
+    g.add_argument("--muc-videos", help="bảng video (.xlsx/.csv: cột action, cam, original_video); mặc định "
+                                        f"{DEFAULT_MUC_VIDEOS} (video GVHMR đã chạy của 30 sequence train)")
     g.add_argument("--muc-video-dir", nargs="+", default=[], help="thư mục có sẵn video <seq>*cam<NN>*.mp4")
     g.add_argument("--muc-pred-dir", default="output_gvhmr/muc_predictions", help="nơi ghi tệp dự đoán MUC")
     g.add_argument("--muc-batch", type=int, default=32, help="số ảnh cắt mỗi lượt encoder trên GPU")
@@ -1045,12 +1047,14 @@ def main(argv=None):
             log(f"{label} ({len(ms)}, chạy sau phương pháp chính, vào {name}): " + " ".join(ms))
     log(f"{len(specs)} sequence, chạy lần lượt: {', '.join(resolve_spec(s)[0] for s in specs)}")
     if uses_muc(a):
+        if not a.muc_videos and (ROOT / DEFAULT_MUC_VIDEOS).is_file():
+            a.muc_videos = str(ROOT / DEFAULT_MUC_VIDEOS)
         if a.muc_videos:
             a.muc_videos = str(Path(a.muc_videos).expanduser().resolve())
             if not Path(a.muc_videos).is_file():
                 sys.exit(f"--muc-videos {a.muc_videos}: không có tệp này")
         log(f"MUC: MUC_BK {a.muc_root or 'KHÔNG THẤY'}, python {a.muc_python or 'KHÔNG THẤY'}, checkpoint {a.muc_ckpt}; "
-            f"dự đoán ở {rel(a.muc_pred_dir)}")
+            f"dự đoán ở {rel(a.muc_pred_dir)}; video: " + (rel(a.muc_videos) if a.muc_videos else "YAML / --muc-video-dir"))
         if not (a.muc_root and a.muc_python):
             log("CẢNH BÁO: không thấy MUC_BK / env muc (--muc-root, --muc-python): chỉ chạy được các sequence đã có "
                 "đủ tệp dự đoán MUC")

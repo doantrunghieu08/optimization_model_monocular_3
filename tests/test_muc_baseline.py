@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import yaml
 
 from fusion_pipeline.aotr_benchmark import evaluation_protocol, report_csv_name, verify_aotr_execution
 from fusion_pipeline.muc import fuse_muc
@@ -104,8 +105,47 @@ class VideoTableTests(unittest.TestCase):
                 w.writerow([1, "013_Grappling2", "01", "1L66V_oquOd9jka5xYQzaSyoLhpF4dfWm"])
                 w.writerow([2, "013_grappling2", "2", ""])                      # blank: skipped
                 w.writerow([3, "013_grappling2", "01", "ignored-duplicate"])
-            t = read_video_table(p)
+                w.writerow([4, "013_grappling2", "01", "https://drive.google.com/file/d/1L66V_oquOd9jka5xYQzaSyoLhpF4dfWm/view"])
+            conflicts = []
+            t = read_video_table(p, conflicts=conflicts)
             self.assertEqual(t, {("013_grappling2", "cam01"): "1L66V_oquOd9jka5xYQzaSyoLhpF4dfWm"})
+            # lặp cùng video (link hay ID) không phải xung đột; lặp video khác thì có
+            self.assertEqual(conflicts, [("013_grappling2", "cam01", "1L66V_oquOd9jka5xYQzaSyoLhpF4dfWm",
+                                          "ignored-duplicate")])
+
+    def test_folder_link_is_reported_not_downloaded(self):
+        from muc_baseline.jobs import find_video
+        from muc_baseline.shared import drive_folder_id
+        link = "https://drive.google.com/drive/folders/1LmYBuMJO8yX4VYkWBm0hXsP01RVKUidg"
+        self.assertIsNone(drive_id(link))
+        self.assertEqual(drive_folder_id(link), "1LmYBuMJO8yX4VYkWBm0hXsP01RVKUidg")
+        self.assertEqual(find_video({"id": "cam01"}, "001_mma4", {("001_mma4", "cam01"): link}, []),
+                         (None, None, "folder"))
+        self.assertEqual(find_video({"id": "cam02"}, "001_mma4", {("001_mma4", "cam01"): link}, []), (None, None, None))
+
+    def test_train_video_table_covers_heldout_sequences(self):
+        """configs/harmony4D-train.xlsx: mọi camera của 12 sequence grappling2 held-out có link tệp video."""
+        p = ROOT / "configs" / "harmony4D-train.xlsx"
+        if not p.is_file():
+            self.skipTest("no configs/harmony4D-train.xlsx")
+        conflicts = []
+        t = read_video_table(p, conflicts=conflicts)
+        segs = yaml.safe_load(open(ROOT / "configs" / "harmony4d_segments.yml", encoding="utf-8"))["segments"]
+        held = {f"{n:03d}_grappling2" for n in (1, 4, 5, 8, 10, 12, 14, 16, 17, 20, 21, 24)}
+        need = {(s["name"].rsplit("_", 1)[0], camera_id(c["id"])) for s in segs for c in s["cameras"]
+                if s["name"].rsplit("_", 1)[0] in held}
+        self.assertEqual(len(need), 240)
+        self.assertEqual([k for k in sorted(need) if not drive_id(t.get(k))], [])
+        self.assertEqual({a for a, *_ in conflicts if "grappling2" in a},
+                         {"008_grappling2", "010_grappling2", "013_grappling2"})
+
+    def test_gvhmr_video_name_from_pkl(self):
+        from muc_baseline.jobs import gvhmr_video_name
+        pkl = ROOT / "inputs/drive_gvhmr/013_grappling2/exo/cam01/013_grappling2_cam01_wham/wham_013_grappling2_cam01.pkl"
+        if not pkl.is_file():
+            self.skipTest("013 pkl not on this machine")
+        name = gvhmr_video_name(pkl, {})
+        self.assertTrue(name and "013_grappling2_cam01" in name, name)
 
     def test_harmony4d_sheet_if_present(self):
         p = Path.home() / "Downloads" / "videos của Harmony4D.xlsx"

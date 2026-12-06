@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """So sánh MỌI phương pháp trên cùng các cặp: mono, baseline (naive, adaptive_naive), baseline ngoài (MUC),
-ablation (<main>@...), đề xuất (<main>). Bảng (md/csv/tex), hình (png/pdf), trang HTML.
+ablation (<main>@...), đề xuất (<main>). Bảng (md/csv/tex), hình (png/pdf), trang HTML. Có cả bảng/hình theo 13 khớp
+(PA-MPJPE, MPJPE: joints_*, joints_var_*), đọc từ các cột theo khớp có sẵn trong results_w*.csv.
 
   venv311/bin/python output/method_comparison/analysis/scripts/report_all_methods.py --main convex_l2 \\
       --seq 013_grappling2 output_all/method_comparison/013_grappling2_all_ext [--seq ...] \\
@@ -41,6 +42,16 @@ SENS_METS = ("pa", "mpjpe", "accel")   # λ của convex_l2 không đổi MBLE (
 SENS_NAME = {"lambda_accel": "λ_accel (gia tốc D2 của khớp và gốc)", "lambda_ori_accel": "λ_ori (gia tốc hướng SO(3))"}
 SENS_TEX = {"lambda_accel": r"$\lambda_{\mathrm{accel}}$", "lambda_ori_accel": r"$\lambda_{\mathrm{ori}}$"}
 SENS_DEFAULT = {"lambda_accel": 1.0, "lambda_ori_accel": 4.0}   # dự phòng khi không đọc được configs/pipeline.yml
+# Theo khớp: report_c123.load_dir đọc cột <met>_mono_<khớp>, <met>_<khớp> của results_w*.csv thành "<met>@<khớp>".
+JOINT_METS = ("pa", "mpjpe")
+JOINT_VI = {"neck": "cổ (giữa 2 vai)", "left_shoulder": "vai trái", "right_shoulder": "vai phải",
+            "left_elbow": "khuỷu trái", "right_elbow": "khuỷu phải", "left_wrist": "cổ tay trái",
+            "right_wrist": "cổ tay phải", "left_hip": "hông trái", "right_hip": "hông phải", "left_knee": "gối trái",
+            "right_knee": "gối phải", "left_ankle": "cổ chân trái", "right_ankle": "cổ chân phải"}
+JOINT_EN = {"neck": "Neck (mid-shoulder)", "left_shoulder": "L shoulder", "right_shoulder": "R shoulder",
+            "left_elbow": "L elbow", "right_elbow": "R elbow", "left_wrist": "L wrist", "right_wrist": "R wrist",
+            "left_hip": "L hip", "right_hip": "R hip", "left_knee": "L knee", "right_knee": "R knee",
+            "left_ankle": "L ankle", "right_ankle": "R ankle"}
 
 
 # ----------------------------------------------------------------------------- phương pháp
@@ -101,13 +112,14 @@ def methods_in(L, n=None):
 
 
 def matrix(L, methods, met, only=None):
-    """(keys [(seq, person, master, slave)], mono (n,), fused (n, len(methods))) trên các cặp có đủ methods."""
+    """(keys [(seq, person, master, slave)], mono (n,), fused (n, len(methods))) trên các cặp có đủ methods.
+    met có thể là chỉ số theo khớp "pa@<khớp>" / "mpjpe@<khớp>": chỉ lấy cặp có số liệu khớp đó ở mọi phương pháp."""
     keys, mono, fused = [], [], []
     for n, (M, excl) in L.items():
         if only and n not in only:
             continue
         for k, v in M.items():
-            if not all(m in v for m in methods) or (met == "mpjpe" and k[:2] in excl):
+            if not all(m in v and met in v[m] for m in methods) or (met.split("@")[0] == "mpjpe" and k[:2] in excl):
                 continue
             keys.append((n,) + k)
             mono.append(v[rc.MAIN][met + "_mono"])
@@ -346,6 +358,88 @@ def sensitivity_tables(T, L, methods, mask, B):
     return out
 
 
+def has_joints(L):
+    return any(f"pa@{j}" in r for M, _ in L.values() for v in M.values() for r in v.values() for j in rc.JOINTS)
+
+
+def boot_pairs(keys, d, B, seed=0):
+    """(mean, lo, hi) của d theo cặp, bootstrap theo cụm (sequence, person, master): cùng phép lấy mẫu lại như
+    boot_mean nhưng tính bằng tổng theo cụm (nhanh, cho bảng 13 khớp × nhiều biến thể)."""
+    if len(keys) < 2:
+        o = float(d.mean()) if len(keys) else np.nan
+        return o, o, o
+    ids = {}
+    cid = np.array([ids.setdefault(k[:3], len(ids)) for k in keys])
+    S, N = np.bincount(cid, weights=d), np.bincount(cid).astype(float)
+    W = np.random.default_rng(seed).multinomial(len(S), np.full(len(S), 1.0 / len(S)), size=B)
+    lo, hi = np.percentile((W @ S) / (W @ N), [2.5, 97.5])
+    return float(d.mean()), float(lo), float(hi)
+
+
+def short(v):
+    """Nhãn ngắn của biến thể <main>@...: tên thành phần bị bỏ (ablation) hoặc λ=giá trị (độ nhạy)."""
+    ov = v.partition("@")[2]
+    return rf.ABL_NAME.get(ov) or ov.replace("lambda_ori_accel", "λ_ori").replace("lambda_accel", "λ_accel")
+
+
+def joint_tables(T, L, methods, mask, B):
+    """PA-MPJPE / MPJPE theo 13 khớp, gộp mọi sequence.
+    (a) joints_<met>_<mask>: sai số tuyệt đối của mono và các phương pháp so sánh (baseline, MUC, đề xuất) trên các cặp
+        chung có số liệu khớp đó;
+    (b) joints_var_<met>_<mask>: Δ = biến thể − đề xuất (ablation, độ nhạy) theo khớp, trên các cặp có đề xuất và mọi
+        biến thể; in đậm khi CI95 không chứa 0.
+    -> {"abs": {met: [(khớp, n, mono, {pp: sai số})]}, "var": {met: (biến thể, [(khớp, n, đề xuất, [(Δ, lo, hi)])])}}."""
+    out = {"abs": {}, "var": {}}
+    if not has_joints(L):
+        return out
+    cmp = [m for m in methods if role(m) not in ("ablation", "độ nhạy")]
+    var = [m for m in methods if role(m) == "ablation"] + [m for m in methods if role(m) == "độ nhạy"]
+    for met in JOINT_METS:
+        rows, best, res = [], set(), []
+        for j in rc.JOINTS:
+            keys, mono, F = matrix(L, cmp, f"{met}@{j}")
+            if not len(keys):
+                continue
+            v = F.mean(0)
+            best.add((len(rows), 3 + int(np.argmin(v))))
+            rows.append([JOINT_VI.get(j, j), len(keys), f2(mono.mean())] + [f2(x) for x in v])
+            res.append((j, len(keys), float(mono.mean()), dict(zip(cmp, map(float, v)))))
+        if not rows:
+            continue
+        out["abs"][met] = res
+        T.add(f"joints_{met}_{mask}", f"{NAME[met]} theo khớp (mm, {mask}, gộp mọi sequence, cặp chung)",
+              ["khớp", "cặp", "mono"] + [pretty(m) for m in cmp], rows, best,
+              "Trung bình theo cặp của sai số từng khớp (cùng frame với sai số chung). Sai số chung ở bảng abs_ là "
+              "trung bình trên nhóm khớp ưu tiên (priority1) của bộ chấm nên không bằng trung bình cộng các khớp ở "
+              "đây; cổ = trung điểm hai vai, chỉ để báo cáo. In đậm: phương pháp dung hợp tốt nhất của hàng."
+              + (" MPJPE bỏ master ngoại lai như report_c123." if met == "mpjpe" else ""))
+        if not var:
+            continue
+        rows, best, res = [], set(), []
+        for j in rc.JOINTS:
+            ms = [rc.MAIN] + var
+            keys, _, F = matrix(L, ms, f"{met}@{j}")
+            if not len(keys):
+                continue
+            cells = [boot_pairs(keys, F[:, i] - F[:, 0], B) for i in range(1, len(ms))]
+            row = [JOINT_VI.get(j, j), len(keys), f2(F[:, 0].mean())]
+            for c in cells:
+                if excludes_zero((None,) + c) and abs(c[0]) >= 0.005:
+                    best.add((len(rows), len(row)))
+                row.append("0.00" if abs(c[0]) < 0.005 else f"{c[0]:+.2f}")
+            rows.append(row)
+            res.append((j, len(keys), float(F[:, 0].mean()), cells))
+        if rows:
+            out["var"][met] = (var, res)
+            T.add(f"joints_var_{met}_{mask}", f"{NAME[met]} theo khớp: biến thể − {pretty(rc.MAIN)} ({mask}, gộp mọi "
+                  "sequence)", ["khớp", "cặp", f"{pretty(rc.MAIN)} (mm)"] + [short(v) for v in var], rows, best,
+                  f"Δ (mm) = sai số khớp của biến thể − của {pretty(rc.MAIN)} đầy đủ, trên các cặp có {pretty(rc.MAIN)} "
+                  "và mọi biến thể; dương = biến thể kém hơn (thành phần bị bỏ có ích ở khớp đó). In đậm: CI95 bootstrap "
+                  "theo cụm (sequence, person, master) không chứa 0 và |Δ| ≥ 0,005 mm. Cột λ_… là độ nhạy (λ đổi "
+                  "riêng, còn lại mặc định).")
+    return out
+
+
 def coverage_table(T, L, methods, mask):
     rows = []
     for n, (M, _) in L.items():
@@ -548,6 +642,67 @@ def fig_sensitivity(figdir, sens, captions):
          "0. A value of 0 switches the term off (the ablation).", captions)
 
 
+def fig_joints(figdir, jt, col, captions):
+    """PA-MPJPE và MPJPE theo khớp (2 cột): mỗi phương pháp so sánh một marker, mono là vạch xám."""
+    mets = [m for m in JOINT_METS if m in jt["abs"]]
+    if not mets:
+        return
+    methods = list(jt["abs"][mets[0]][0][3])
+    nj = max(len(jt["abs"][m]) for m in mets)
+    fig, axes = plt.subplots(1, len(mets), figsize=(7.2, 0.26 * nj + 1.1), sharey=True)
+    axes = np.atleast_1d(axes)
+    off = np.linspace(-0.2, 0.2, len(methods)) if len(methods) > 1 else [0.0]
+    for ax, met in zip(axes, mets):
+        rows = jt["abs"][met]
+        y = np.arange(len(rows))[::-1]
+        ax.plot([r[2] for r in rows], y, ls="none", marker="|", color=rf.C_MONO, ms=9, mew=1.2, zorder=2,
+                label="Monocular")
+        for i, m in enumerate(methods):
+            ax.plot([r[3][m] for r in rows], y + off[i], ls="none", marker=MARKER[role(m)], color=col.get(m, rf.INK),
+                    ms=4, label=pretty(m), zorder=3)
+        ax.set_yticks(y)
+        ax.set_yticklabels([JOINT_EN.get(r[0], r[0]) for r in rows])
+        ax.set_xlabel(f"{rf.MET_NAME[met]} (mm)")
+        ax.grid(axis="y", visible=False)
+    axes[0].legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=min(5, len(methods) + 1), handletextpad=0.3,
+                   columnspacing=1.0)
+    n = jt["abs"][mets[0]][0][1]
+    save(fig, figdir, "joints_abs", f"Per-joint error, pooled over sequences on the pairs every compared method shares "
+         f"(about {n} pairs); bar: monocular input. Neck is the mid-shoulder point, reported only.", captions)
+
+
+def fig_joint_variants(figdir, jt, captions):
+    """Bản đồ nhiệt Δ theo khớp × biến thể (ablation, độ nhạy), mỗi chỉ số một hàng; thang phân kỳ quanh 0 (xanh =
+    biến thể tốt hơn, đỏ = kém hơn); số trong ô là Δ (mm), * = CI95 không chứa 0."""
+    mets = [m for m in JOINT_METS if m in jt["var"]]
+    if not mets:
+        return
+    var = jt["var"][mets[0]][0]
+    nj = max(len(jt["var"][m][1]) for m in mets)
+    fig, axes = plt.subplots(len(mets), 1, figsize=(max(5.0, 0.62 * len(var) + 2.2), len(mets) * (0.24 * nj + 0.7) + 1.0),
+                             squeeze=False)
+    for k, (ax, met) in enumerate(zip(axes[:, 0], mets)):
+        rows = jt["var"][met][1]
+        D = np.array([[c[0] for c in r[3]] for r in rows])
+        S = np.array([[excludes_zero((None,) + c) for c in r[3]] for r in rows])
+        lim = float(np.nanmax(np.abs(D))) or 1.0
+        im = ax.imshow(D, cmap="RdBu_r", vmin=-lim, vmax=lim, aspect="auto")
+        for (i, j), d in np.ndenumerate(D):   # |Δ| < 0,05 mm: ghi "0", bỏ dấu * (khác biệt nhỏ hơn độ chính xác in ra)
+            ax.text(j, i, "0" if abs(d) < 0.05 else f"{d:+.1f}" + ("*" if S[i, j] else ""), ha="center", va="center",
+                    fontsize=5.5, color="white" if abs(d) > 0.6 * lim else rf.INK)
+        ax.set_yticks(range(len(rows)))
+        ax.set_yticklabels([JOINT_EN.get(r[0], r[0]) for r in rows], fontsize=6.5)
+        ax.set_xticks(range(len(var)))
+        ax.set_xticklabels([short(v) for v in var] if k == len(mets) - 1 else [], rotation=35, ha="right", fontsize=6.5)
+        ax.set_title(f"({'ab'[k]}) {rf.MET_NAME[met]}: error(variant) − error({pretty(rc.MAIN)})", loc="left", fontsize=8)
+        ax.grid(False)
+        fig.colorbar(im, ax=ax, fraction=0.03, pad=0.01).set_label("Δ (mm), > 0 = variant worse", fontsize=6.5)
+    fig.tight_layout(h_pad=1.0)
+    save(fig, figdir, "joints_variants", f"Per-joint change when one component of {pretty(rc.MAIN)} is removed "
+         "(ablation) or one weight is changed (λ columns), on the pairs that have the full method and every variant; "
+         "* = 95% cluster-bootstrap CI excludes 0; |Δ| < 0.05 mm is shown as 0.", captions)
+
+
 def fig_scatter(figdir, L, ext, col, captions):
     keys, _, F = matrix(L, [rc.MAIN, ext], "pa")
     if len(keys) < 3:
@@ -651,6 +806,7 @@ def main(argv=None):
         res = h2h_tables(T, L, methods, mask, a.B)
         abl = ablation_tables(T, L, methods, mask, a.B)
         sens = sensitivity_tables(T, L, methods, mask, a.B)
+        jt = joint_tables(T, L, methods, mask, a.B)
         if mask == "masked" and not a.no_figs:
             fig_absolute(figdir, saf, methods, col, captions)
             # hình có chú giải màu: chỉ đề xuất + baseline (ablation có hình riêng fig7 của c123, nhãn theo trục)
@@ -661,6 +817,8 @@ def main(argv=None):
             fig_h2h(figdir, res, nab, col, captions)
             fig_ablation(figdir, abl, captions)
             fig_sensitivity(figdir, sens, captions)
+            fig_joints(figdir, jt, col, captions)
+            fig_joint_variants(figdir, jt, captions)
             for ext in [m for m in methods if role(m) == "baseline ngoài"]:
                 fig_scatter(figdir, L, ext, col, captions)
         shown = shown or methods

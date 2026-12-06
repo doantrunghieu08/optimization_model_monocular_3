@@ -176,6 +176,12 @@ def drive_id(text):
     return s if DRIVE_ID.match(s) else None
 
 
+def drive_folder_id(text):
+    """Drive FOLDER ID from a folder link (.../drive/folders/<id>), else None: a folder is not a video file."""
+    m = re.search(r"/folders/([A-Za-z0-9_-]{20,})", str(text or ""))
+    return m.group(1) if m else None
+
+
 def camera_id(text):
     """'01', '1', '1.0', 'cam01', 'CAM1' -> 'cam01'."""
     s = str(text or "").strip().lower()
@@ -225,10 +231,11 @@ def _xlsx_rows(path):
     return sheets
 
 
-def read_video_table(path, video_columns=("original_video", "video", "video_id", "video_path")):
+def read_video_table(path, video_columns=("original_video", "video", "video_id", "video_path"), conflicts=None):
     """{(action, 'camXX'): Drive ID or path} from a .xlsx / .csv / .tsv with columns action, cam and a video
-    column (first of video_columns present), e.g. 'videos của Harmony4D.xlsx'. Blank cells are skipped;
-    the first row wins when an (action, cam) repeats."""
+    column (first of video_columns present), e.g. configs/harmony4D-train.xlsx. Blank cells are skipped;
+    the first row wins when an (action, cam) repeats. conflicts (a list): gets (action, cam, kept, other) for
+    every repeat that points to a different video."""
     import csv
     path = Path(path)
     if path.suffix.lower() in (".xlsx", ".xlsm"):
@@ -252,7 +259,9 @@ def read_video_table(path, video_columns=("original_video", "video", "video_id",
             r = list(r) + [""] * (len(head) - len(r))
             action, cam, value = str(r[ia]).strip().lower(), camera_id(r[ic]), str(r[vcol]).strip()
             if action and cam and value:
-                table.setdefault((action, cam), value)
+                kept = table.setdefault((action, cam), value)
+                if conflicts is not None and (drive_id(kept) or kept) != (drive_id(value) or value):
+                    conflicts.append((action, cam, kept, value))
     if not table:
         raise ValueError(f"{path}: no sheet has the columns action, cam and one of {list(video_columns)}")
     return table

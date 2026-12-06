@@ -14,15 +14,17 @@ Hai workspace (mỗi pod RunPod chỉ gắn được một network volume):
   * workspace GPU (volume có MUC_BK + miniconda3/envs/muc; clone repo này lên đó, chuẩn bị một lần bằng
     bash muc_baseline/setup_workspace.sh /workspace):
       venv311/bin/python run_muc_compare.py --segments configs/harmony4d_segments.yml --seq 013_grappling2 --smoke \\
-          --muc-selftest 4 --muc-videos "videos của Harmony4D.xlsx"        # thử 1 cặp + kiểm tra MUC tách view
+          --muc-selftest 4                                                # thử 1 cặp + kiểm tra MUC tách view
       nohup venv311/bin/python run_muc_compare.py --segments configs/harmony4d_segments.yml --seq '0*_grappling2' \\
-          --muc-videos "videos của Harmony4D.xlsx" --stop-pod > logs_muc.out 2>&1 &
+          --stop-pod > logs_muc.out 2>&1 &
     -> output_muc/method_comparison/<seq>_muc_ext
   * gom + báo cáo (ở đâu cũng được, thường là workspace CPU): run_c123.py kéo output_muc về (S3 của volume GPU
     hoặc thư mục đã chép), kiểm tra mono từng cặp khớp nhau, gộp vào output_all/ rồi làm mọi bảng / hình.
 Video: MUC cần ảnh RGB, tệp segments KHÔNG có video. Nguồn: video_local / video trong config, bảng --muc-videos
-(cột action, cam, original_video: Drive ID hay link, tải về <data>/<seq>/exo/<cam>/images/ rồi xoá sau khi chạy),
-hoặc --muc-video-dir. Phải là video GVHMR đã chạy (frame_ids của GVHMR là chỉ số frame của video đó).
+(mặc định configs/harmony4D-train.xlsx, đủ 30 sequence train; cột action, cam, original_video: Drive ID hay link
+tệp, tải về <data>/<seq>/exo/<cam>/images/ rồi xoá sau khi chạy; link THƯ MỤC Drive chưa dùng được, báo thiếu),
+hoặc --muc-video-dir. Phải là video GVHMR đã chạy (frame_ids của GVHMR là chỉ số frame của video đó): jobs so tên
+tệp video với source_path ghi trong pkl GVHMR và cảnh báo nếu khác; camera có hai dòng video khác nhau dùng dòng đầu.
 Mọi tuỳ chọn khác như run_gvhmr_pipeline.py (--workers, --dry-run, --smoke, --stop-pod, --root, ...).
 """
 import sys
