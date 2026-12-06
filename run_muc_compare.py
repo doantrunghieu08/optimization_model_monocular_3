@@ -18,6 +18,10 @@ Hai workspace (mỗi pod RunPod chỉ gắn được một network volume):
       nohup venv311/bin/python run_muc_compare.py --segments configs/harmony4d_segments.yml --seq '0*_grappling2' \\
           --stop-pod > logs_muc.out 2>&1 &
     -> output_muc/method_comparison/<seq>_muc_ext
+    Xong mọi sequence (trước --stop-pod), nếu output_gvhmr/method_comparison/<seq>_convex_ext có trên pod này (pod GPU
+    gắn cả volume của workspace CPU) thì tự chạy run_c123.py cho các sequence của lượt này: gộp + bảng / hình / HTML ở
+    output_all/method_comparison/analysis (report_all_methods_convex_l2.html: đầu trang là tóm tắt đề xuất so với MUC
+    và baseline; hình png/pdf ở all_methods_convex_l2/figs). --no-compare để bỏ.
   * gom + báo cáo (ở đâu cũng được, thường là workspace CPU): run_c123.py kéo output_muc về (S3 của volume GPU
     hoặc thư mục đã chép), kiểm tra mono từng cặp khớp nhau, gộp vào output_all/ rồi làm mọi bảng / hình.
 Video: MUC cần ảnh RGB, tệp segments KHÔNG có video. Nguồn: video_local / video trong config, bảng --muc-videos

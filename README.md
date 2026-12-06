@@ -179,6 +179,8 @@ venv311/bin/python run_gvhmr_pipeline.py --segments configs/harmony4d_segments.y
 bash muc_baseline/setup_workspace.sh /workspace        # venv311 via conda, numpy<2 in env muc, checks
 venv311/bin/python run_muc_compare.py --segments configs/harmony4d_segments.yml --seq '0*_grappling2' \
     --stop-pod                                              # -> output_muc/method_comparison/<seq>_muc_ext
+# at the end (before --stop-pod) it runs run_c123.py itself when output_gvhmr/<seq>_convex_ext is on this pod
+# (GPU pod mounting the CPU workspace's volume too): -> output_all/method_comparison/analysis/*.html; --no-compare skips
 
 # Anywhere (usually the CPU workspace): fetch MUC results, merge, every table and figure
 venv311/bin/python run_c123.py \
@@ -198,6 +200,10 @@ proposed method per joint, figure `joints_variants`); tables md/csv/tex, figures
 `report_all_methods_<main>.html`) and `c123_all.py` (C1–C3; MUC is an external baseline
 there, not an ablation variant). The per-joint numbers come from the `<met>_mono_<joint>` / `<met>_<joint>` columns
 every run already writes to `results_w*.csv`, so they need no rerun.
+The HTML opens with a summary (`summary_masked`): the proposed method against MUC first, then each baseline, on the
+pairs both share (mean PA of mono, the method and the proposed one; ΔPA/ΔMPJPE/ΔAccel with CI95; % of pairs won / lost
+by more than 1 mm). Figures are embedded in the page and also saved as png/pdf under `all_methods_<main>/figs`
+(`scatter_muc`: per-pair PA, MUC vs proposed).
 
 While a run is going (it does not touch the pipeline), compare the finished pairs of each variant with convex_l2 of
 the main stage on the same pairs:

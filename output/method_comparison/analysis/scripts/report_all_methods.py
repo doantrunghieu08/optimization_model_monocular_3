@@ -10,7 +10,8 @@ ablation (<main>@...), đề xuất (<main>). Bảng (md/csv/tex), hình (png/pd
 Công bằng: bảng gộp và hình dùng các cặp có ĐỦ mọi phương pháp; so đối đầu (đề xuất vs từng phương pháp) dùng các
 cặp có cả hai; bảng theo sequence dùng các cặp có đủ các phương pháp có mặt ở sequence đó. MPJPE bỏ các master ngoại
 lai như report_c123 (mono MPJPE > 3 × trung vị của sequence). CI95: bootstrap theo cụm (sequence, person, master).
-Ra: <out>/all_methods_<main>/{tables,figs}/ và <out>/report_all_methods_<main>.html.
+Ra: <out>/all_methods_<main>/{tables,figs}/ và <out>/report_all_methods_<main>.html; đầu trang là bảng tóm tắt
+đề xuất so với MUC và baseline (summary_masked).
 """
 import argparse
 import base64
@@ -263,6 +264,37 @@ def h2h_tables(T, L, methods, mask, B):
           note=f"Δ (mm) [CI95] = PA của phương pháp ở cột − PA của {pretty(rc.MAIN)}; dương = {pretty(rc.MAIN)} tốt "
                "hơn; in đậm: CI không chứa 0 (tốt hơn có ý nghĩa).")
     return res
+
+
+def summary_table(T, L, methods, res, mask):
+    """Tóm tắt đầu trang HTML: đề xuất so với từng baseline ngoài (MUC trước) và baseline, gộp mọi sequence. Cũng ghi
+    ra summary_<mask>.{md,csv,tex}. -> mục bảng (không nằm trong T.items, HTML đặt riêng ở đầu) hoặc None."""
+    others = sorted((m for m in methods if role(m) in ("baseline ngoài", "baseline")),
+                    key=lambda m: (role(m) != "baseline ngoài", ordered(methods).index(m)))
+    main = pretty(rc.MAIN)
+    rows, best = [], set()
+    for o in others:
+        keys, mono, F = matrix(L, [rc.MAIN, o], "pa")
+        if not len(keys):
+            continue
+        row = [pretty(o), role(o), len(keys), f2(mono.mean()), f2(F[:, 1].mean()), f2(F[:, 0].mean())]
+        for met in FIG_METS:
+            r = res[met].get(o)
+            if r and excludes_zero(r):
+                best.add((len(rows), len(row)))
+            row.append("—" if r is None else ci(r[1], r[2], r[3]))
+        r = res["pa"].get(o)
+        row.append("—" if r is None else f"{r[4]:.0f} / {r[5]:.0f}")
+        rows.append(row)
+    if not rows:
+        return None
+    T.add(f"summary_{mask}", f"{main} so với baseline ngoài và baseline ({mask}, gộp {len(L)} sequence)",
+          ["so với", "vai trò", "cặp", "PA mono", "PA phương pháp", f"PA {main}", "ΔPA [CI95]", "ΔMPJPE [CI95]",
+           "ΔAccel [CI95]", f"{main} thắng / thua % (PA)"], rows, best,
+          note=f"PA (mm) trung bình trên các cặp có cả hai phương pháp. Δ = sai số của phương pháp − sai số của {main}"
+               f" trên các cặp có cả hai; dương = {main} tốt hơn; in đậm: CI95 (bootstrap theo cụm sequence, person, "
+               f"master) không chứa 0. MPJPE bỏ master ngoại lai. Thắng / thua: chênh PA hơn {TAU:g} mm.")
+    return T.items.pop()
 
 
 def excludes_zero(r, eps=1e-6):
@@ -735,7 +767,7 @@ def html_table(header, rows, best):
     return "".join(out) + "</table>"
 
 
-def write_html(path, a, seqs, tables, figdir, captions, methods, col):
+def write_html(path, a, seqs, tables, figdir, captions, methods, col, head=None):
     from c123_all import CSS
     W = [f"<!doctype html><html lang='vi'><head><meta charset='utf-8'><meta name='viewport' "
          f"content='width=device-width,initial-scale=1'><title>Mọi phương pháp ({html.escape(rc.MAIN)})</title>"
@@ -748,6 +780,10 @@ def write_html(path, a, seqs, tables, figdir, captions, methods, col):
          + "".join(f"<tr><td><span class='key' style='background:{col[m]}'></span>{html.escape(pretty(m))} "
                    f"<span class='muted'>{html.escape(m)}</span></td><td>{html.escape(role(m))}</td></tr>"
                    for m in methods) + "</table></div>"]
+    if head:   # tóm tắt: đề xuất so với MUC và baseline, trước mọi bảng / hình
+        stem, title, header, rows, best, note = head
+        W.append(f"<h2>Tóm tắt</h2><h3>{html.escape(title)}</h3><div class='card'>{html_table(header, rows, best)}"
+                 f"<p class='muted'>{html.escape(note)} Tệp: {html.escape(stem)}.csv / .tex / .md</p></div>")
     cap = dict(captions)
     figs = [s for s, _ in captions]
     for stem, title, header, rows, best, note in tables:
@@ -789,7 +825,7 @@ def main(argv=None):
     out = out if os.path.isabs(out) else os.path.join(ROOT, out)
     base = os.path.join(out, f"all_methods_{a.main}")
     tabdir, figdir = os.path.join(base, "tables"), os.path.join(base, "figs")
-    T, captions, col, shown = Tables(tabdir), [], {}, None
+    T, captions, col, shown, head = Tables(tabdir), [], {}, None, None
     for mask in ("masked", "unmasked"):
         L = load_all(seqs, mask)
         if not L:
@@ -807,6 +843,8 @@ def main(argv=None):
         abl = ablation_tables(T, L, methods, mask, a.B)
         sens = sensitivity_tables(T, L, methods, mask, a.B)
         jt = joint_tables(T, L, methods, mask, a.B)
+        if mask == "masked":
+            head = summary_table(T, L, methods, res, mask)
         if mask == "masked" and not a.no_figs:
             fig_absolute(figdir, saf, methods, col, captions)
             # hình có chú giải màu: chỉ đề xuất + baseline (ablation có hình riêng fig7 của c123, nhãn theo trục)
@@ -830,7 +868,7 @@ def main(argv=None):
     order_ = sorted(T.items, key=lambda t: (t[0].endswith("unmasked"), rank(t[0]), met_i(t[0]), t[0]))
     rf.write_captions(figdir, captions)
     path = os.path.join(out, f"report_all_methods_{a.main}.html")
-    write_html(path, a, seqs, order_, figdir, captions, shown, col)
+    write_html(path, a, seqs, order_, figdir, captions, shown, col, head)
     show = lambda p: os.path.relpath(p, ROOT) if p.startswith(ROOT + os.sep) else p
     print(f"-> {show(path)}  (bảng: {show(tabdir)}, hình: {show(figdir)})")
     return 0

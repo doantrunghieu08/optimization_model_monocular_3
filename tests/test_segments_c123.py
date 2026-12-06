@@ -382,6 +382,41 @@ class MergeTests(unittest.TestCase):
         abl = list(csv.DictReader(open(tab / "ablation_masked.csv")))
         self.assertEqual([r["biến thể"] for r in abl], ["Convex-L2 w/o SO(3)"])
         self.assertEqual(set(abl[0]) >= {"Δ PA-MPJPE [CI95]", "Δ MBLE [CI95]", "Δ Accel [CI95]"}, True)
+        # tóm tắt đầu trang: MUC trước rồi các baseline, PA = trung bình tay trên cặp có cả MUC và đề xuất
+        summ = list(csv.DictReader(open(tab / "summary_masked.csv")))
+        self.assertEqual([r["so với"] for r in summ][0], "MUC")
+        self.assertIn("Naive", [r["so với"] for r in summ])
+        both = [v for v in data.values() if "muc" in v and "convex_l2" in v]
+        self.assertEqual(summ[0]["cặp"], str(len(both)))
+        self.assertAlmostEqual(float(summ[0]["PA phương pháp"]),
+                               np.mean([v["muc"]["pa_mono"] - v["muc"]["pa"] for v in both]), places=2)
+        page = (self.d / "ana" / "report_all_methods_convex_l2.html").read_text(encoding="utf-8")
+        self.assertLess(page.index("<h2>Tóm tắt</h2>"), page.index("<h2>Hình (masked)</h2>"))
+        self.assertNotIn("summary_masked", [t for t in figs])
+
+    def test_compare_after_muc_run(self):
+        """run_muc_compare.py: xong MUC thì gộp với kết quả GVHMR có ở đây (run_c123.py), trước --stop-pod."""
+        ref = str(self.d / "gv" / "{seq}_convex_ext")
+        a = SimpleNamespace(main="convex_l2", root="output_muc/method_comparison", out_name="{seq}_muc_ext",
+                            dry_run=True)
+        buf = io.StringIO()
+        with mock.patch.object(run_c123, "DEFAULT_SOURCES", [ref] + run_c123.DEFAULT_SOURCES[1:]), \
+                contextlib.redirect_stdout(buf):
+            pipe.compare_all(a, ["s1", "s9"])
+        out = buf.getvalue()
+        self.assertIn("chưa có", out)
+        self.assertIn("s9", out.split("chưa có")[1].splitlines()[0])        # s9 không có kết quả GVHMR: bỏ
+        cmd = next(ln for ln in out.splitlines() if "run_c123.py --main" in ln)
+        self.assertIn("--seq s1 ", cmd + " ")
+        self.assertNotIn("s9", cmd)
+        self.assertIn("--source output_muc/method_comparison/{seq}_muc_ext", cmd)   # MUC của chính lượt chạy
+        self.assertIn(f"--source {ref}", cmd)
+        buf = io.StringIO()
+        with mock.patch.object(run_c123, "DEFAULT_SOURCES", [str(self.d / "none" / "{seq}_x")]), \
+                contextlib.redirect_stdout(buf):
+            pipe.compare_all(a, ["s1"])
+        self.assertIn("--fetch", buf.getvalue())                             # workspace GPU riêng: chỉ in lệnh
+        self.assertNotIn("run_c123.py --main", buf.getvalue())
 
     def test_sensitivity_table_and_figure(self):
         import report_all_methods as ram

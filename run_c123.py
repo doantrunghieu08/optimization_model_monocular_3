@@ -11,7 +11,8 @@ workspace GPU chạy MUC (run_muc_compare.py -> output_muc/method_comparison/<se
      cùng số frame, tức cùng pose export, cùng frame, cùng mask; phương pháp đã có ở nguồn trước thì bỏ. Khác EXT hay
      khác loại đầu vào thì bỏ cả nguồn. Mọi hàng bị loại được kê trong <out>/<seq>_all_ext/merge.md.
   2. report_all_methods.py: mọi phương pháp (mono, baseline, MUC, ablation, đề xuất) trên các cặp chung: bảng
-     (md/csv/tex), hình (png/pdf), <out>/analysis/report_all_methods_<main>.html
+     (md/csv/tex), hình (png/pdf), <out>/analysis/report_all_methods_<main>.html (đầu trang: tóm tắt đề xuất so với
+     MUC và baseline)
   3. c123_all.py trên <out>: C1–C3 của <main> so với naive, adaptive_naive, ablation (MUC không bị coi là ablation),
      <out>/analysis/report_<main>.html
 

@@ -694,6 +694,39 @@ def report(a, root, ran):
     log(f"  báo cáo {'xong' if rc == 0 else f'có bước lỗi (mã {rc})'} sau {time.time() - t0:.0f} s")
 
 
+def compare_all(a, seqs):
+    """--report-mode muc (run_muc_compare.py), sau mọi sequence và trước --stop-pod: gộp kết quả MUC với kết quả
+    GVHMR trong repo này (output_gvhmr: đề xuất, baseline, ablation, độ nhạy) bằng run_c123.py, ra bảng / hình /
+    HTML ở output_all/method_comparison/analysis. Chỉ khi thư mục gốc (<seq>_convex_ext) có ở đây, tức workspace GPU
+    gắn chung volume với workspace CPU; không thì in lệnh để chạy ở workspace CPU (run_c123.py --fetch)."""
+    import run_c123
+    ref = run_c123.DEFAULT_SOURCES[0]
+    have = [s for s in seqs if glob.glob(str(ROOT / ref.format(seq=s) / "results_w*.csv"))]
+    log()
+    log("======== so với kết quả GVHMR: gộp + bảng / hình / HTML (run_c123.py)")
+    missing = [s for s in seqs if s not in have]
+    if missing:
+        log(f"  chưa có {ref} cho {', '.join(missing)}: bỏ các sequence này")
+    if not have:
+        log("  không có kết quả GVHMR ở đây (workspace GPU riêng): ở workspace CPU chạy "
+            + show([PY, "run_c123.py", "--fetch", f"s3://<volume GPU>/<repo>/{a.root}", a.root, "--seq", *seqs]))
+        return
+    cmd = [PY, "run_c123.py", "--main", a.main, "--seq", *have]
+    for src in run_c123.DEFAULT_SOURCES[:-1] + [f"{a.root}/{a.out_name}"]:   # MUC: thư mục của chính lượt này
+        cmd += ["--source", src]
+    log(f"  {show(cmd)}")
+    if a.dry_run:
+        return
+    t0 = time.time()
+    try:
+        rc = subprocess.run([str(c) for c in cmd], cwd=ROOT).returncode
+    except OSError as ex:
+        rc = f"{type(ex).__name__}: {ex}"
+    out = "output_all/method_comparison/analysis"
+    log(f"  so sánh {'xong' if rc == 0 else f'có bước lỗi ({rc})'} sau {time.time() - t0:.0f} s: "
+        f"{out}/report_all_methods_{a.main}.html (+ report_{a.main}.html; hình: {out}/all_methods_{a.main}/figs)")
+
+
 def stop_pod():
     pod = os.environ.get("RUNPOD_POD_ID")
     if not pod or not shutil.which("runpodctl"):
@@ -994,6 +1027,8 @@ def main(argv=None):
     g.add_argument("--muc-selftest", type=int, default=0, metavar="N",
                    help="so cách chạy tách view với Fusion_Net gốc trên N frame (cần trimesh)")
     g.add_argument("--muc-keep-videos", action="store_true", help="giữ video đã tải sau khi chạy MUC")
+    g.add_argument("--no-compare", action="store_true",
+                   help="--report-mode muc: không tự gộp với kết quả GVHMR + làm HTML/hình (run_c123.py) lúc xong")
     g.add_argument("--muc-ref-name", default="{seq}_convex_ext",
                    help="thư mục kết quả GVHMR để so trong báo cáo MUC (cùng --root)")
     ap.add_argument("--report-mode", choices=["c123", "muc"], default="c123",
@@ -1102,6 +1137,8 @@ def main(argv=None):
     # báo cáo cuối: khi chọn --report-at-end, khi chỉ xem kế hoạch, hoặc khi chưa có lần báo cáo nào ở trên
     if ran and not (a.no_report or a.smoke) and (a.report_at_end or a.dry_run or "ran" not in statuses):
         report(a, root, ran)
+    if a.report_mode == "muc" and not (a.no_compare or a.no_report or a.smoke):
+        compare_all(a, list(dict.fromkeys(resolve_spec(x)[0] for x in specs)))
     log()
     log(f"TÓM TẮT sau {(time.time() - t_all) / 3600:.1f} giờ:")
     for s_, r in summary:
