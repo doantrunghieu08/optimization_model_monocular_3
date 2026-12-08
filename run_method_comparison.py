@@ -142,6 +142,35 @@ def parse_path_maps(items):
     return maps
 
 
+# Every worker of one --out reads and then writes <out>/run_meta.json at start-up. A plain write_text truncates first, so
+# on a slow network volume another worker could read an empty file and die (JSONDecodeError, RunPod 2026-12-08).
+def read_run_meta(path, tries=20, wait=0.5):
+    """run_meta.json as a dict; an empty / half-written file (a writer without write_run_meta) is read again."""
+    for i in range(tries):
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            if i == tries - 1:
+                raise SystemExit(f"{path} is not valid JSON after {tries} reads: delete it (workers rewrite it) "
+                                 "and rerun")
+            time.sleep(wait)
+
+
+def write_run_meta(path, meta, worker):
+    """Write meta atomically (per-worker temp file + os.replace): readers see the old or the new file, never a
+    truncated one. Unchanged content is not rewritten (all workers of one run write the same meta)."""
+    import os
+    path, text = Path(path), json.dumps(meta, indent=1)
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return
+    except OSError:
+        pass
+    tmp = path.with_name(f"{path.name}.w{worker}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def build_units(brute_cfg, splits=None, persons=None, segments=None):
     units = []
     for seg in brute_cfg["segments"]:
@@ -391,7 +420,7 @@ def cmd_run(a):
     commit = _git_commit()
     meta_path = out_dir / "run_meta.json"
     if rows and meta_path.exists():
-        prev = json.loads(meta_path.read_text(encoding="utf-8"))
+        prev = read_run_meta(meta_path)
         prev_ext = bool(prev.get("ext", False))
         if prev_ext != ext:
             raise SystemExit(f"{out_dir} holds results with EXT={int(prev_ext)}, this run has EXT={int(ext)}: "
@@ -413,7 +442,7 @@ def cmd_run(a):
         meta["path_map"], meta["runs_root"] = [f"{o}={n}" for o, n in path_maps], a.runs_root
     if muc_job is not None:
         meta["muc_pred"] = str(a.muc_pred)
-    (out_dir / "run_meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    write_run_meta(meta_path, meta, a.worker)
     print(f"[compare w{a.worker}] {len(mine)} of {len(units)} units, methods={a.methods}, commit={commit}")
 
     for u in mine:

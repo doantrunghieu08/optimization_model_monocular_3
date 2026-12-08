@@ -245,6 +245,10 @@ exists, and keep their per-pair scratch folders directly on the local disk with 
 `TQDM_DISABLE=1`, because tqdm flushed the log on the volume at every frame. Only where files are read changes:
 a staged and an unstaged run of one 013 pair matched in all 79 columns of all 28 rows, and resuming is unaffected.
 `--no-stage` reads from the volume as before. Only one sequence is staged at a time (the container disk is about 5 GB).
+With staging, one 001 pair (4 methods) took 17–22 s instead of about 300 s. Worker start-up still reads Python and its
+libraries from the volume, which took about 4.5 min per launch. All workers of one `--out` read and write
+`run_meta.json` at start-up. That file is now written atomically (temp file + `os.replace`, skipped when unchanged), and
+an empty file is read again: with a plain `write_text`, worker 0 once read a truncated file and died (`JSONDecodeError`).
 
 **Full disk / second volume.** A full RunPod network volume shows up as `OSError: [Errno 122] Disk quota exceeded`
 (an ordinary disk gives `Errno 28`). Both pipelines (`run_gvhmr_pipeline.py`, `run_muc_compare.py`) now treat it as

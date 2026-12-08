@@ -132,5 +132,61 @@ class StageInputsTests(unittest.TestCase):
             self.assertNotIn("PYTHONUNBUFFERED", env)
 
 
+class RunMetaTests(unittest.TestCase):
+    """Mọi worker cùng ghi run_meta.json lúc khởi động: không worker nào được đọc thấy tệp rỗng (w0 chết vì
+    JSONDecodeError trên RunPod 2026-12-08)."""
+
+    def test_atomic_write_skips_unchanged(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "run_meta.json"
+            rmc.write_run_meta(p, {"a": 1}, 3)
+            self.assertEqual(rmc.read_run_meta(p), {"a": 1})
+            self.assertEqual([f.name for f in Path(t).iterdir()], ["run_meta.json"])   # không để lại tệp tạm
+            mt = os.stat(p).st_mtime_ns
+            rmc.write_run_meta(p, {"a": 1}, 4)
+            self.assertEqual(os.stat(p).st_mtime_ns, mt)   # giống hệt: không ghi lại
+            rmc.write_run_meta(p, {"a": 2}, 4)
+            self.assertEqual(rmc.read_run_meta(p), {"a": 2})
+
+    def test_readers_never_see_a_truncated_file(self):
+        import threading
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "run_meta.json"
+            rmc.write_run_meta(p, {"k": 0, "pad": "x" * 5000}, 0)
+            stop, bad = threading.Event(), []
+
+            def writer(w):
+                i = 0
+                while not stop.is_set():
+                    i += 1
+                    rmc.write_run_meta(p, {"k": i % 2, "pad": "x" * 5000}, w)
+
+            ths = [threading.Thread(target=writer, args=(w,)) for w in range(4)]
+            for th in ths:
+                th.start()
+            try:
+                for _ in range(500):
+                    try:
+                        rmc.json.loads(p.read_text(encoding="utf-8"))   # đọc một lần, không thử lại
+                    except ValueError as e:
+                        bad.append(e)
+            finally:
+                stop.set()
+                for th in ths:
+                    th.join()
+            self.assertEqual(bad, [])
+
+    def test_read_retries_then_stops(self):
+        import threading
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "run_meta.json"
+            p.write_text("", encoding="utf-8")   # người ghi kiểu cũ: vừa truncate, chưa ghi xong
+            threading.Timer(0.2, lambda: p.write_text('{"x": 1}', encoding="utf-8")).start()
+            self.assertEqual(rmc.read_run_meta(p, tries=50, wait=0.02), {"x": 1})
+            p.write_text("", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                rmc.read_run_meta(p, tries=3, wait=0.01)
+
+
 if __name__ == "__main__":
     unittest.main()
