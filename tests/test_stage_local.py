@@ -176,6 +176,25 @@ class RunMetaTests(unittest.TestCase):
                     th.join()
             self.assertEqual(bad, [])
 
+    def test_results_csv_survives_a_kill_while_writing(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t) / "results_w0.csv"
+            rows = [{"segment": "s", "method": "naive", "status": "ok", "pa": 1.5}]
+            rmc.save_rows(rows, out)
+            before = out.read_bytes()
+
+            def killed(self_df, path, **kw):   # worker bị giết khi đang ghi: tệp dở, không xong
+                Path(path).write_text("segment,meth", encoding="utf-8")
+                raise KeyboardInterrupt
+
+            with mock.patch.object(rmc.pd.DataFrame, "to_csv", killed), self.assertRaises(KeyboardInterrupt):
+                rmc.save_rows(rows + [{"segment": "s", "method": "adaptive_naive", "status": "ok", "pa": 2.0}], out)
+            self.assertEqual(out.read_bytes(), before)   # bản trước còn nguyên
+            self.assertEqual(rmc.pd.read_csv(out).to_dict("records"), rows)
+            rmc.save_rows(rows * 2, out)   # lượt sau ghi đè tệp tạm sót lại
+            self.assertEqual(len(rmc.pd.read_csv(out)), 2)
+            self.assertFalse(list(Path(t).glob("results_w*.csv.tmp")))
+
     def test_read_retries_then_stops(self):
         import threading
         with tempfile.TemporaryDirectory() as t:

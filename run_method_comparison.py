@@ -171,6 +171,17 @@ def write_run_meta(path, meta, worker):
     os.replace(tmp, path)
 
 
+def save_rows(rows, out_csv):
+    """results_w<k>.csv through a temp file + os.replace. A worker killed while writing (pod stopped, pipeline
+    stopped) leaves the previous complete CSV, never a cut one: a cut CSV would lose that worker's rows on resume, or
+    keep a pair as done with some of its method rows missing."""
+    import os
+    out_csv = Path(out_csv)
+    tmp = out_csv.with_name(out_csv.name + ".tmp")
+    pd.DataFrame(rows).to_csv(tmp, index=False)
+    os.replace(tmp, out_csv)
+
+
 def build_units(brute_cfg, splits=None, persons=None, segments=None):
     units = []
     for seg in brute_cfg["segments"]:
@@ -483,7 +494,7 @@ def cmd_run(a):
             synced, reason = check_cameras_synchronized(cfg)
             if not synced:
                 rows.append({**rec_base, "status": f"skip: {reason}"})
-                pd.DataFrame(rows).to_csv(out_csv, index=False)
+                save_rows(rows, out_csv)
                 continue
             run_preprocess(cfg, extract_frames=False)
             run_pose_export(cfg)
@@ -534,7 +545,7 @@ def cmd_run(a):
                 f.write(f"{rec_base}\n{traceback.format_exc()}\n")
         finally:
             shutil.rmtree(work, ignore_errors=True)
-        pd.DataFrame(rows).to_csv(out_csv, index=False)
+        save_rows(rows, out_csv)
         brief = " ".join(f"{r['method']} {r['pa']:.1f}" for r in new_rows if r["mask"] == new_rows[0]["mask"]) \
             if new_rows else rows[-1].get("status")
         mono = f"mono {new_rows[0]['pa_mono']:.1f} " if new_rows else ""

@@ -249,6 +249,9 @@ With staging, one 001 pair (4 methods) took 17–22 s instead of about 300 s. Wo
 libraries from the volume, which took about 4.5 min per launch. All workers of one `--out` read and write
 `run_meta.json` at start-up. That file is now written atomically (temp file + `os.replace`, skipped when unchanged), and
 an empty file is read again: with a plain `write_text`, worker 0 once read a truncated file and died (`JSONDecodeError`).
+`results_w<k>.csv` is also written through a temp file + `os.replace`. A worker killed while writing (pod stopped, or the
+pipeline stopped) therefore leaves the previous complete CSV, never a cut one. Resume is per pair, so killing the
+pipeline (SIGTERM, not `-9`) and rerunning the same command only redoes the pairs that were running.
 
 **Full disk / second volume.** A full RunPod network volume shows up as `OSError: [Errno 122] Disk quota exceeded`
 (an ordinary disk gives `Errno 28`). Both pipelines (`run_gvhmr_pipeline.py`, `run_muc_compare.py`) now treat it as
