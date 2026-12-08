@@ -8,7 +8,7 @@ from zipfile import ZipFile
 
 import numpy as np
 
-from run_drive_benchmark import extract_poses, is_drive_segment, main, prepare_segment_inputs, report_complete, run_segment, segment_protocol
+from run_drive_benchmark import _download_gt_archive, extract_poses, is_drive_segment, load_configs_from_sheet, main, prepare_segment_inputs, report_complete, run_segment, segment_protocol
 
 
 class DriveBenchmarkTest(unittest.TestCase):
@@ -168,3 +168,144 @@ class DriveBenchmarkTest(unittest.TestCase):
                     patch("run_drive_benchmark.run_brute_force", side_effect=lambda cfg, bc, **kw: {s["name"]: [] for s in bc["segments"]}):
                 main()
             self.assertEqual(seen, [("002_sword3_aria01", ["cam02", "cam01"]), ("001_mma5_aria01", ["cam02", "cam01"])])
+
+    def test_load_configs_from_sheet_csv_and_gt_folder_zip(self):
+        fid = lambda s: f"1{s}_drive_id_0123456789012345"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "gvhmr_test.csv"
+            csv_path.write_text(
+                "action,cam,status,file PKL,GT,tracking_result,person_ids,keypoints_2d,colmap\n"
+                f"001_Grappling2,cam01,SUCCESS,https://drive.google.com/file/d/{fid('p1')}/view,{fid('gt')},{fid('t1')},\"p0,p1\",\"{fid('k0')}\n{fid('k1')}\",{fid('cm')}\n"
+                f"001_Grappling2,2,SUCCESS,{fid('p2')},{fid('gt')},,,,{fid('cm')}\n"
+                f"001_Grappling2,aria01,SUCCESS,{fid('ego')},{fid('gt')},,,,{fid('cm')}\n"
+                f"002_skip,cam01,FAILED,{fid('p3')},{fid('gt')},,,,\n",
+                encoding="utf-8",
+            )
+            with patch("run_drive_benchmark.ROOT", root):
+                paths = load_configs_from_sheet(csv_path, tab="GVHMR_Test")
+            self.assertEqual([p.name for p in paths], ["001_grappling2.yml"])
+            import yaml
+            seg = yaml.safe_load(paths[0].read_text(encoding="utf-8"))["segments"][0]
+            self.assertEqual(seg["name"], "001_grappling2_aria01")
+            self.assertEqual([c["id"] for c in seg["cameras"]], ["cam01", "cam02"])
+            self.assertEqual(seg["cameras"][0]["keypoints_2d"], {"p0": fid("k0"), "p1": fid("k1")})
+            self.assertEqual(seg["colmap_dir"], fid("cm"))
+
+            archive = root / "poses3d.zip"
+            def fake_fetch(entries, dst):
+                dst.mkdir(parents=True, exist_ok=True)
+                (dst / "00001.npy").write_bytes(b"npy")
+            with patch("run_drive_benchmark.download", side_effect=RuntimeError("not a zip")), \
+                    patch("preprocessing_data.gdrive_folder.list_folder", return_value=[(fid("f1"), "00001.npy", False)]), \
+                    patch("preprocessing_data.gdrive_folder.fetch_gt_folder", side_effect=fake_fetch):
+                _download_gt_archive(fid("gt"), archive)
+            with ZipFile(archive) as zf:
+                self.assertEqual(zf.namelist(), ["poses3d/00001.npy"])
+
+    def test_cleanup_removes_inputs_and_resume_skips_completed_sequence(self):
+        file_id = "1example_drive_id_0123456789"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "configs").mkdir()
+            (root / "configs/002_sword3.yml").write_text(
+                "segments:\n- name: 002_sword3_aria01\n  target_person: aria01\n"
+                f"  ground_truth_dir: {file_id}\n  cameras:\n"
+                f"  - id: cam01\n    pkl: {file_id}\n  - id: cam02\n    pkl: {file_id}\n",
+                encoding="utf-8",
+            )
+            dataset_dir = root / "input" / "drive_benchmark" / "002_sword3"
+            dataset_dir.mkdir(parents=True)
+            (dataset_dir / "person_labels_report.json").write_text('{"persons": ["aria01"]}', encoding="utf-8")
+            base_cfg = {"fusion": {"aotr": {"enabled": True}, "method": "aotr"}, "paths": {"fused_output_dir": "out"}}
+
+            def fake_run_bf(cfg, brute_cfg, *, local_report_dir, workers):
+                (Path(local_report_dir) / "brute_force_workers").mkdir(parents=True, exist_ok=True)
+                from fusion_pipeline.aotr_benchmark import report_csv_name
+                csv_path = Path(local_report_dir) / report_csv_name(cfg)
+                with csv_path.open("w", newline="", encoding="utf-8-sig") as f:
+                    w = csv.writer(f)
+                    w.writerow(["Segment", "Protocol", "Cam Master", "Cam Slave"])
+                    s = brute_cfg["segments"][0]
+                    p = segment_protocol(cfg, s)
+                    w.writerow([s["name"], p, "cam01", "cam02"])
+                    w.writerow([s["name"], p, "cam02", "cam01"])
+                return {s["name"]: [{}, {}]}
+
+            with patch("run_drive_benchmark.ROOT", root), \
+                    patch("sys.argv", ["run_drive_benchmark.py", "--local-only", "--cleanup"]), \
+                    patch("run_drive_benchmark.load_config", return_value=base_cfg), \
+                    patch("run_drive_benchmark.stage_segment", side_effect=lambda s, d, **kw: {**s, "ground_truth_dir": str(d), "_persons": ["aria01"]}) as st, \
+                    patch("run_drive_benchmark.run_brute_force", side_effect=fake_run_bf):
+                self.assertEqual(main(), 0)
+                self.assertFalse(dataset_dir.exists())
+                self.assertFalse((root / "output" / "drive_benchmark" / "002_sword3" / "brute_force_workers").exists())
+                # Second run must skip without re-staging even though input cache was deleted
+                self.assertEqual(main(), 0)
+                self.assertEqual(st.call_count, 1)
+
+    def test_report_write_retries_windows_lock_and_uses_single_fallback(self):
+        import brute_force_runner as bfr
+        with TemporaryDirectory() as tmp:
+            old_dir, old_name = bfr.ACTIVE_LOCAL_REPORT_DIR, bfr.ACTIVE_REPORT_CSV_NAME
+            bfr.ACTIVE_LOCAL_REPORT_DIR, bfr.ACTIVE_REPORT_CSV_NAME = Path(tmp), "rep.csv"
+            try:
+                sample = {"seg": [{"master": "cam01", "supplement": "cam02", "mpjpe": 10.0}]}
+                with patch.object(Path, "replace", side_effect=PermissionError("locked")), \
+                        patch("brute_force_runner.time.sleep"):
+                    bfr.generate_spreadsheet_report(sample, "s", silent=True)
+                    bfr.generate_spreadsheet_report(sample, "s", silent=True)
+                csvs = sorted(p.name for p in Path(tmp).glob("*.csv"))
+                self.assertEqual(csvs, ["rep_fallback.csv"])
+            finally:
+                bfr.ACTIVE_LOCAL_REPORT_DIR, bfr.ACTIVE_REPORT_CSV_NAME = old_dir, old_name
+
+    def test_methods_runs_convex_l2_and_naive_on_single_stage_and_writes_compare(self):
+        file_id = "1example_drive_id_0123456789"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "configs").mkdir()
+            (root / "configs/002_sword3.yml").write_text(
+                "segments:\n- name: 002_sword3_aria01\n  target_person: aria01\n"
+                f"  ground_truth_dir: {file_id}\n  cameras:\n"
+                f"  - id: cam01\n    pkl: {file_id}\n  - id: cam02\n    pkl: {file_id}\n",
+                encoding="utf-8",
+            )
+            dataset_dir = root / "input" / "drive_benchmark" / "002_sword3"
+            dataset_dir.mkdir(parents=True)
+            (dataset_dir / "person_labels_report.json").write_text('{"persons": ["aria01"]}', encoding="utf-8")
+            base_cfg = {"fusion": {"aotr": {"enabled": True}, "method": "convex_l2", "convex_l2": {}, "naive": {}, "adaptive_naive": {}},
+                        "paths": {"fused_output_dir": "out"}}
+            ran_methods = []
+
+            def fake_run_bf(cfg, brute_cfg, *, local_report_dir, workers):
+                m = cfg["fusion"]["method"]
+                ran_methods.append(m)
+                from fusion_pipeline.aotr_benchmark import report_csv_name
+                csv_path = Path(local_report_dir) / report_csv_name(cfg)
+                with csv_path.open("w", newline="", encoding="utf-8-sig") as f:
+                    w = csv.writer(f)
+                    w.writerow(["Segment", "Target Person", "Protocol", "Cam Master", "Cam Slave", "Evaluated Frames",
+                                "pa-mpjpe.all_baseline", "pa-mpjpe.all_method", "mpjpe.all_baseline", "mpjpe.all_method",
+                                "accel.baseline", "accel.method", "mble.baseline", "mble.method"])
+                    s = brute_cfg["segments"][0]
+                    p = segment_protocol(cfg, s)
+                    val = {"convex_l2": 50.0, "naive": 60.0, "adaptive_naive": 55.0}[m]
+                    for a, b in (("cam01", "cam02"), ("cam02", "cam01")):
+                        w.writerow([s["name"], "aria01", p, a, b, 100, 70.0, val, 90.0, val + 10, 10.0, 5.0, 20.0, 20.0])
+                return {s["name"]: [{}, {}]}
+
+            with patch("run_drive_benchmark.ROOT", root), \
+                    patch("sys.argv", ["run_drive_benchmark.py", "--local-only", "--methods", "convex_l2", "naive", "adaptive_naive", "--cleanup"]), \
+                    patch("run_drive_benchmark.load_config", return_value=base_cfg), \
+                    patch("run_drive_benchmark.stage_segment", side_effect=lambda s, d, **kw: {**s, "ground_truth_dir": str(d), "_persons": ["aria01"]}) as st, \
+                    patch("run_drive_benchmark.run_brute_force", side_effect=fake_run_bf):
+                self.assertEqual(main(), 0)
+            self.assertEqual(ran_methods, ["convex_l2", "naive", "adaptive_naive"])
+            self.assertEqual(st.call_count, 1)
+            self.assertFalse(dataset_dir.exists())
+            comp = root / "output" / "drive_benchmark" / "002_sword3" / "compare_convex_l2_vs_naive_adaptive_naive.csv"
+            self.assertTrue(comp.is_file())
+            txt = comp.read_text(encoding="utf-8-sig")
+            self.assertIn("%dPA_vs_adaptive_naive", txt)
+            self.assertIn("AVERAGE", txt)

@@ -59,9 +59,9 @@ def _unwrap_gvhmr_bundle(raw):
     return raw
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=max(4, int(os.environ.get("PKL_CACHE_SIZE", "4"))))
 def _load_joblib_cached(abs_path, mtime_ns, size):
-    # ponytail: cache 4 hot pkl/pt/pth files per process; handle torch GVHMR .pt/.pth & people bundles seamlessly
+    # ponytail: cache hot pkl/pt/pth per worker (raise via PKL_CACHE_SIZE on High-RAM)
     if Path(abs_path).suffix.lower() in ('.pt', '.pth'):
         try:
             import torch
@@ -397,6 +397,10 @@ def _gvhmr_to_payload(data, pkl_path=None, target_str=None):
     if verts is None and pose is not None and trans is not None and betas is not None and n_frames > 0:
         try:
             verts = smpl_verts_from_params(pose, trans, betas)
+            if verts is not None and isinstance(data, dict):
+                # ponytail: memoize synthesized SMPL verts on cached PKL dict (1x/cam instead of ~150x)
+                verts.flags.writeable = False
+                data["verts_cam"] = verts
         except Exception:
             verts = None
 

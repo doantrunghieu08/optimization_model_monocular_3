@@ -207,7 +207,16 @@ def _extract_label_tracks(raw):
             fids = track["tracking_results_for_reproj"].get("frame_id")
         if fids is None:
             fids = np.arange(verts_arr.shape[0], dtype=int)
-        tracks[str(tid)] = {"frame_ids": np.asarray(fids).astype(int).reshape(-1), "verts": verts_arr}
+        fids = np.asarray(fids).astype(int).reshape(-1)
+        obs = next((track.get(k) for k in ("observed_mask", "observed", "valid_mask") if track.get(k) is not None), None)
+        if obs is not None:
+            mask = np.asarray(obs, dtype=bool).reshape(-1)
+            if len(mask) == len(fids) == verts_arr.shape[0]:
+                # ponytail: vote only on detector-observed GVHMR frames, not padded/hallucinated frames
+                if not mask.any():
+                    continue
+                fids, verts_arr = fids[mask], verts_arr[mask]
+        tracks[str(tid)] = {"frame_ids": fids, "verts": verts_arr}
     return tracks
 
 

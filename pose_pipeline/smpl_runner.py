@@ -1,3 +1,5 @@
+from functools import lru_cache
+import os
 from pathlib import Path
 from contextlib import redirect_stdout, redirect_stderr
 import io
@@ -7,19 +9,25 @@ import smplx
 from keypoints_map import load_keypoints3d_map
 
 
-def create_smpl_model(model_path):
-    model_path = Path(model_path)
-    if not model_path.exists():
-        raise FileNotFoundError("SMPL model not found: {}".format(model_path))
+@lru_cache(maxsize=2)
+def _create_smpl_model_cached(abs_path: str):
+    # ponytail: load SMPL_NEUTRAL.pkl once per worker instead of every camera pair
     sink = io.StringIO()
     with redirect_stdout(sink), redirect_stderr(sink):
         model = smplx.create(
-            str(model_path),
+            abs_path,
             model_type="smpl",
             batch_size=1,
             gender="neutral",
         )
     return model.eval()
+
+
+def create_smpl_model(model_path):
+    model_path = Path(model_path)
+    if not model_path.exists():
+        raise FileNotFoundError("SMPL model not found: {}".format(model_path))
+    return _create_smpl_model_cached(os.path.abspath(str(model_path)))
 
 
 # COCO face keypoints taken from SMPL mesh vertices (same vertex ids as smplx's extra joints).

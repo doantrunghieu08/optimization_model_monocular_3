@@ -77,7 +77,7 @@ def extract_poses(archive_path, poses_dir):
 
 
 def _download_gt_archive(gt_id, archive):
-    # ponytail: support both zip file IDs (WHAM) and raw poses3d/*.npy Drive folder IDs (GVHMR)
+    # ponytail: support zip file IDs (WHAM) AND >50-file poses3d/*.npy Drive folders via gdrive_folder
     if archive.is_file() and archive.stat().st_size:
         return
     try:
@@ -85,13 +85,19 @@ def _download_gt_archive(gt_id, archive):
         return
     except Exception:
         pass
-    import gdown
+    from preprocessing_data import gdrive_folder
+    entries = gdrive_folder.list_folder(gt_id)
+    if not entries:
+        raise RuntimeError(f"Cannot download GT archive or public folder {gt_id}")
+    zip_id = next((fid for fid, name, is_dir in entries if not is_dir and name.lower() == "poses3d.zip"), None)
+    if zip_id:
+        download(zip_id, archive)
+        return
     tmp_dir = archive.parent / "_gt_folder_tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    gdown.download_folder(id=gt_id, output=str(tmp_dir), quiet=True, use_cookies=False)
-    npys = sorted(tmp_dir.rglob("*.npy"))
+    gdrive_folder.fetch_gt_folder(entries, tmp_dir)
+    npys = sorted(tmp_dir.glob("*.npy"))
     if not npys:
-        raise RuntimeError(f"Cannot download GT archive or folder {gt_id}")
+        raise RuntimeError(f"GT folder {gt_id} has no *.npy frames")
     tmp_zip = archive.with_suffix(".zip.part")
     with ZipFile(tmp_zip, "w") as zf:
         for p in npys:
@@ -133,7 +139,13 @@ def prepare_segment_inputs(segment, dataset_dir, *, local_only=False):
             raise FileNotFoundError(f"Missing {len(missing)} of {len(required)} local inputs: {', '.join(missing)}")
     else:
         _download_gt_archive(segment["ground_truth_dir"], archive)
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        if segment.get("colmap_dir") and DRIVE_ID.fullmatch(str(segment["colmap_dir"])):
+            try:
+                from preprocessing_data import gdrive_folder
+                gdrive_folder.fetch_colmap(str(segment["colmap_dir"]), dataset_dir)
+            except Exception as exc:
+                print(f"[Drive] COLMAP skip ({name}): {exc}", flush=True)
+        with ThreadPoolExecutor(max_workers=8) as pool:
             futures = [pool.submit(download, file_id, path) for file_id, path in downloads]
             for future in futures:
                 future.result()
@@ -172,15 +184,18 @@ def _expand_person_segments(seq_name, seq_segments, persons):
     return expanded
 
 
-def _cached_persons(dataset_dir, seq_segments):
-    report = dataset_dir / "person_labels_report.json"
-    if report.is_file():
-        try:
-            persons = json.loads(report.read_text(encoding="utf-8")).get("persons") or []
-            if persons:
-                return persons
-        except Exception:
-            pass
+def _cached_persons(dataset_dir, seq_segments, report_dir=None):
+    for base in (dataset_dir, report_dir):
+        if base is None:
+            continue
+        report = Path(base) / "person_labels_report.json"
+        if report.is_file():
+            try:
+                persons = json.loads(report.read_text(encoding="utf-8")).get("persons") or []
+                if persons:
+                    return persons
+            except Exception:
+                pass
     return [s["target_person"] for s in seq_segments if s.get("target_person")]
 
 
@@ -208,18 +223,165 @@ def run_segment(base_config, segment, report_dir, *, workers=6):
     return run_segments(base_config, [segment], report_dir, workers=workers)[segment["name"]]
 
 
+_DRIVE_URL_ID = re.compile(r"(?:/d/|/folders/|[?&]id=)([A-Za-z0-9_-]{20,})")
+
+
+def _extract_id(val):
+    s = str(val or "").strip()
+    m = _DRIVE_URL_ID.search(s)
+    return m.group(1) if m else (s if DRIVE_ID.fullmatch(s) else "")
+
+
+def load_configs_from_sheet(sheet_ref, tab="GVHMR_Test", only=None):
+    """Build configs/<tab>/<seq>.yml from a local CSV export or public Google Sheet ID/URL."""
+    import io
+    path = Path(sheet_ref)
+    if path.is_file():
+        text = path.read_text(encoding="utf-8-sig")
+    else:
+        import requests
+        sid = _extract_id(sheet_ref)
+        if not sid:
+            raise FileNotFoundError(f"Sheet CSV not found and not a Drive/Sheet ID: {sheet_ref}")
+        r = requests.get(
+            f"https://docs.google.com/spreadsheets/d/{sid}/gviz/tq",
+            params={"tqx": "out:csv", "sheet": tab},
+            timeout=(15, 60),
+        )
+        r.raise_for_status()
+        if r.text.lstrip().startswith("<"):
+            raise RuntimeError(f"Sheet {sid} is not public; export tab '{tab}' to CSV and pass --sheet <file.csv>")
+        text = r.text
+    rows = list(csv.reader(io.StringIO(text)))
+    if len(rows) < 2:
+        raise ValueError(f"Empty sheet/CSV: {sheet_ref}")
+    headers = [h.strip().lower() for h in rows[0]]
+    wanted = {Path(str(x)).stem.lower() for x in (only or ())}
+    col = lambda rl, *ks: next((rl[k] for k in ks if rl.get(k)), "")
+    by_seq = {}
+    for raw in rows[1:]:
+        if not any(c.strip() for c in raw):
+            continue
+        rl = dict(zip(headers, [c.strip() for c in raw] + [""] * max(0, len(headers) - len(raw))))
+        status = col(rl, "status").upper()
+        if status and status not in ("SUCCESS", "OK", "DONE", "READY"):
+            continue
+        seq = re.sub(r"_cam\d+$", "", col(rl, "action", "sequence", "seq", "segment")).strip().lower()
+        cam = col(rl, "cam", "camera", "cam_id").strip().lower()
+        cam = f"cam{int(cam):02d}" if cam.isdigit() else cam
+        # ponytail: keep only exocentric camXX rows (skip egocentric aria01/aria02 glasses rows)
+        if not re.fullmatch(r"cam\d+", cam):
+            continue
+        pkl_id = _extract_id(col(rl, "file pkl", "pkl", "gvhmr_pkl", "file_pkl", "pkl_id"))
+        gt_id = _extract_id(col(rl, "gt", "ground_truth", "ground_truth_dir", "poses3d"))
+        if not (seq and cam and pkl_id and gt_id) or (wanted and seq not in wanted):
+            continue
+        rank = (1 if "second_upload" in col(rl, "source_path") else 0, col(rl, "finished_at", "updated_at"))
+        prev = by_seq.setdefault(seq, {}).get(cam)
+        if prev is not None and prev["_rank"] >= rank:
+            continue
+        pids = [p.strip() for p in col(rl, "person_ids", "persons", "person_id").split(",") if p.strip()]
+        kp_urls = [u.strip() for u in re.split(r"[\r\n,]+", col(rl, "keypoints_2d", "kp2d", "keypoints2d")) if u.strip()]
+        kp2d = {pids[i] if i < len(pids) else f"p{i}": fid for i, u in enumerate(kp_urls) if (fid := _extract_id(u))}
+        trk_id = _extract_id(col(rl, "tracking_result", "tracking", "tracking_results"))
+        by_seq[seq][cam] = {
+            "_rank": rank, "gt_id": gt_id, "colmap_id": _extract_id(col(rl, "colmap", "colmap_dir")),
+            "cam": {"id": cam, "pkl": pkl_id, **({"tracking_result": trk_id} if trk_id else {}), **({"keypoints_2d": kp2d} if kp2d else {})},
+        }
+    slug = re.sub(r"[^a-z0-9]+", "_", tab.lower()).strip("_") or "sheet"
+    out_dir = ROOT / "configs" / slug
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for seq in sorted(by_seq):
+        entries = [by_seq[seq][k] for k in sorted(by_seq[seq])]
+        if len(entries) < 2:
+            continue
+        seg = {"name": f"{seq}_aria01", "target_person": "aria01", "ground_truth_dir": entries[-1]["gt_id"], "cameras": [e["cam"] for e in entries]}
+        if entries[-1]["colmap_id"]:
+            seg["colmap_dir"] = entries[-1]["colmap_id"]
+        p = out_dir / f"{seq}.yml"
+        p.write_text(yaml.safe_dump({"segments": [seg]}, sort_keys=False), encoding="utf-8")
+        written.append(p)
+    print(f"[Sheet] Wrote {len(written)} configs to {out_dir}: {[p.stem for p in written]}", flush=True)
+    return written
+
+
+def _write_compare_csv(report_dir, method_csvs):
+    """Write side-by-side compare CSV for primary method (first) vs baseline & all other methods."""
+    loaded = {}
+    for name, path in method_csvs:
+        if not path.is_file():
+            continue
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            loaded[name] = {
+                (r.get("Segment"), r.get("Target Person"), r.get("Cam Master"), r.get("Cam Slave")): r
+                for r in csv.DictReader(f) if r.get("Protocol") != "End" and r.get("Cam Master")
+            }
+    names = [n for n, _ in method_csvs if n in loaded]
+    if len(names) < 2:
+        return None
+    primary, others = names[0], names[1:]
+    keys = sorted(set().union(*(loaded[n] for n in names)))
+    if not keys:
+        return None
+    def _f(v):
+        try:
+            x = float(str(v).strip())
+            return x if x == x and abs(x) < 1e12 else None
+        except (ValueError, TypeError):
+            return None
+    pct = lambda ref, val: round((ref - val) * 100.0 / ref, 2) if (ref is not None and val is not None and ref != 0) else "N/A"
+    metrics = [("PA", "pa-mpjpe.all_baseline", "pa-mpjpe.all_method"), ("MP", "mpjpe.all_baseline", "mpjpe.all_method"),
+               ("Acc", "accel.baseline", "accel.method"), ("MBLE", "mble.baseline", "mble.method")]
+    header = ["Segment", "Target Person", "Cam Master", "Cam Slave", "Frames"]
+    for t, _, _ in metrics:
+        header += [f"{t}_baseline", *(f"{t}_{n}" for n in others), f"{t}_{primary}", f"%d{t}_vs_base", *(f"%d{t}_vs_{n}" for n in others)]
+    rows, acc = [header], [[] for _ in range(len(header) - 5)]
+    for k in keys:
+        recs = {n: loaded[n].get(k, {}) for n in names}
+        frames = next((recs[n].get("Evaluated Frames") for n in names if recs[n].get("Evaluated Frames")), "")
+        row, ci = [*k, frames], 0
+        for _, bc, mc in metrics:
+            vb = next((_f(recs[n].get(bc)) for n in names if _f(recs[n].get(bc)) is not None), None)
+            vm = _f(recs[primary].get(mc))
+            v_others = [_f(recs[n].get(mc)) for n in others]
+            vals = [
+                round(vb, 2) if vb is not None else "N/A",
+                *(round(v, 2) if v is not None else "N/A" for v in v_others),
+                round(vm, 2) if vm is not None else "N/A",
+                pct(vb, vm),
+                *(pct(v, vm) for v in v_others),
+            ]
+            for v in vals:
+                if isinstance(v, (int, float)):
+                    acc[ci].append(v)
+                ci += 1
+            row.extend(vals)
+        rows.append(row)
+    rows.append(["AVERAGE", "", f"{len(keys)} pairs", "", ""] + [round(sum(xs) / len(xs), 2) if xs else "N/A" for xs in acc])
+    out = report_dir / f"compare_{primary}_vs_{'_'.join(others)}.csv"
+    with out.open("w", encoding="utf-8-sig", newline="") as f:
+        csv.writer(f).writerows(rows)
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("configs", nargs="*", type=Path, help="Default: all Drive brute-force configs in configs/")
+    parser.add_argument("configs", nargs="*", type=Path, help="Default: all Drive brute-force configs in configs/ (or sequence names when --sheet is set)")
+    parser.add_argument("--sheet", type=str, default=None, help="Local CSV export or public Google Sheet URL/ID (generates configs/<tab>/*.yml)")
+    parser.add_argument("--tab", type=str, default="GVHMR_Test", help="Google Sheet tab name when --sheet is a Sheet URL/ID (default: GVHMR_Test)")
+    parser.add_argument("--methods", nargs="+", default=None, help="Fusion methods to run per sequence on the same cached inputs (e.g. --methods convex_l2 naive)")
     parser.add_argument("--workers", type=int, default=6, help="Parallel pair workers (default: 6)")
     parser.add_argument("--reverse", action="store_true", help="Run configs and cameras from bottom to top")
+    parser.add_argument("--cleanup", action="store_true", help="Delete input cache and worker temp dirs after each completed sequence (keeps CSV + person_labels_report.json for resume)")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--download-only", action="store_true", help="Cache inputs without launching the benchmark")
     modes.add_argument("--local-only", action="store_true", help="Evaluate using cached inputs only")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be >= 1")
-    segments = [segment for path in args.configs or sorted((ROOT / "configs").glob("*.yml"))
+    cfg_paths = load_configs_from_sheet(args.sheet, tab=args.tab, only=args.configs) if args.sheet else (args.configs or sorted((ROOT / "configs").glob("*.yml")))
+    segments = [segment for path in cfg_paths
                 for segment in (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("segments", [])
                 if is_drive_segment(segment)]
     if args.reverse:
@@ -242,6 +404,8 @@ def main():
         config = load_config(ROOT / "configs" / "pipeline.yml")
         # These per-pair overrides were selected on Hugging.
         config["fusion"].setdefault("master_protection", {})["pair_modes"] = {}
+        methods = [m.strip().lower() for m in args.methods] if args.methods else [str(config["fusion"].get("method", "aotr")).strip().lower()]
+        method_configs = [(m, {**config, "fusion": {**config["fusion"], "method": m}}) for m in methods]
     reports = ROOT / "output" / "drive_benchmark"
     datasets = ROOT / "input" / "drive_benchmark"
     downloaded = 0
@@ -255,14 +419,15 @@ def main():
         if not report_dir.exists() and (reports / f"{seq_name}_aria01").exists():
             report_dir = reports / f"{seq_name}_aria01"
         if not args.download_only:
-            known_persons = _cached_persons(dataset_dir, seq_segments)
+            known_persons = _cached_persons(dataset_dir, seq_segments, report_dir=report_dir)
             known_segments = _expand_person_segments(seq_name, seq_segments, known_persons)
-            if (dataset_dir / "person_labels_report.json").is_file() and all(
-                report_complete(report_dir / report_csv_name(config), seg, segment_protocol(config, seg))
-                for seg in known_segments
+            has_labels = (dataset_dir / "person_labels_report.json").is_file() or (report_dir / "person_labels_report.json").is_file()
+            if has_labels and all(
+                report_complete(report_dir / report_csv_name(m_cfg), seg, segment_protocol(m_cfg, seg))
+                for _, m_cfg in method_configs for seg in known_segments
             ):
-                print(f"[Drive] {seq_name} ({', '.join(known_persons)}): already complete", flush=True)
-                final_checks.extend((report_dir, seg) for seg in known_segments)
+                print(f"[Drive] {seq_name} ({', '.join(known_persons)}, {','.join(methods)}): already complete", flush=True)
+                final_checks.extend((report_dir, m_cfg, seg) for _, m_cfg in method_configs for seg in known_segments)
                 continue
         print(f"[Drive] Starting {seq_name} | cache={dataset_dir}", flush=True)
         try:
@@ -280,19 +445,35 @@ def main():
             )
             report_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(dataset_dir / "person_labels_report.json", report_dir)
-            results = run_segments(config, local_segments, report_dir, workers=args.workers)
             cameras = len(primary["cameras"])
-            for seg in local_segments:
-                print(f"[Drive] {seg['name']}: {len(results.get(seg['name'], []))}/{cameras * (cameras - 1)} pairs reported", flush=True)
-            final_checks.extend((report_dir, seg) for seg in local_segments)
+            for method_name, m_cfg in method_configs:
+                if all(report_complete(report_dir / report_csv_name(m_cfg), seg, segment_protocol(m_cfg, seg)) for seg in local_segments):
+                    print(f"[Drive] {seq_name} [{method_name}]: already complete", flush=True)
+                else:
+                    results = run_segments(m_cfg, local_segments, report_dir, workers=args.workers)
+                    for seg in local_segments:
+                        print(f"[Drive] {seg['name']} [{method_name}]: {len(results.get(seg['name'], []))}/{cameras * (cameras - 1)} pairs reported", flush=True)
+                final_checks.extend((report_dir, m_cfg, seg) for seg in local_segments)
+            if len(method_configs) >= 2:
+                comp = _write_compare_csv(report_dir, [(m, report_dir / report_csv_name(mc)) for m, mc in method_configs])
+                if comp is not None:
+                    print(f"[Drive] {seq_name}: wrote {comp.name}", flush=True)
+            if args.cleanup and all(
+                report_complete(report_dir / report_csv_name(m_cfg), seg, segment_protocol(m_cfg, seg))
+                for _, m_cfg in method_configs for seg in local_segments
+            ):
+                # ponytail: free disk only after ALL requested methods complete; CSV + person_labels_report.json stay for resume
+                shutil.rmtree(report_dir / "brute_force_workers", ignore_errors=True)
+                shutil.rmtree(dataset_dir, ignore_errors=True)
+                print(f"[Drive] {seq_name}: cleaned input cache & worker temp", flush=True)
         except Exception as exc:
             print(f"[Drive] {seq_name}: {exc}", flush=True)
-            final_checks.extend((report_dir, seg) for seg in seq_segments)
+            final_checks.extend((report_dir, m_cfg, seg) for _, m_cfg in method_configs for seg in seq_segments)
     if args.download_only:
         print(f"[Drive] Inputs ready for {downloaded}/{len(grouped)} datasets", flush=True)
         return int(downloaded != len(grouped))
-    return 0 if all(report_complete(rdir / report_csv_name(config), seg, segment_protocol(config, seg))
-                    for rdir, seg in final_checks) else 1
+    return 0 if all(report_complete(rdir / report_csv_name(m_cfg), seg, segment_protocol(m_cfg, seg))
+                    for rdir, m_cfg, seg in final_checks) else 1
 
 
 if __name__ == "__main__":

@@ -746,11 +746,19 @@ def generate_spreadsheet_report(all_results, sheet_name, worksheet_title=None, s
             writer = csv.writer(f)
             writer.writerows(rows_to_insert)
         if write_path != csv_path:
-            write_path.replace(csv_path)
+            # ponytail: Windows Defender/IDE briefly locks csv_path during rapid pair writes; retry before fallback
+            for attempt in range(5):
+                try:
+                    write_path.replace(csv_path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (2 ** attempt))
         if not silent:
             print(f"\n[Local] Đã lưu báo cáo CSV: {csv_path.resolve()}")
     except PermissionError:
-        fallback_path = csv_path.with_name(f"{csv_path.stem}_{int(time.time())}.csv")
+        fallback_path = csv_path.with_name(f"{csv_path.stem}_fallback.csv")
         with open(fallback_path, "w", newline="", encoding="utf-8-sig") as f:
             csv.writer(f).writerows(rows_to_insert)
         if not silent:
