@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Xem nhanh mot sequence DANG CHAY (khong dung toi pipeline): doc results_w*.csv cua bo chinh (<seq>_convex_ext),
-ablation (<seq>_abl_ext) va do nhay (<seq>_sens_ext), so moi bien the voi convex_l2 cua bo chinh tren CUNG cac cap
-da xong. In chu khong dau de hien dung ca trong tmux khong bat UTF-8.
+"""Xem nhanh mot hay nhieu sequence DANG CHAY (khong dung toi pipeline): doc results_w*.csv cua bo chinh
+(<seq>_convex_ext), ablation (<seq>_abl_ext) va do nhay (<seq>_sens_ext), so moi bien the voi convex_l2 cua bo chinh
+tren CUNG cac cap da xong. Nhieu sequence: tien do tung sequence, bang thi GOP moi cap cua cac sequence do (trung binh
+theo cap). In chu khong dau de hien dung ca trong tmux khong bat UTF-8.
 
   venv311/bin/python peek_progress.py 001_grappling2                  # PA, MPJPE, MBLE, Accel tong
   venv311/bin/python peek_progress.py 001_grappling2 --joints         # them PA-MPJPE / MPJPE theo 13 khop
   venv311/bin/python peek_progress.py 001_grappling2 --joints --mask unmasked --metric pa
+  venv311/bin/python peek_progress.py 028_grappling2 025_grappling2 034_grappling2   # gop 3 sequence
+  venv311/bin/python peek_progress.py '03*_grappling2'                   # mau (nho dau nhay don): moi 03x da co
+  venv311/bin/python peek_progress.py 001_grappling2 --disable-depth-flag   # luot run_gvhmr_pipeline --disable-depth-flag
 
 Bang day du (CI, hinh) sau khi chay xong: run_c123.py (report_all_methods: joints_*, joints_var_*).
 """
@@ -13,9 +17,13 @@ import argparse
 import csv
 import glob
 import json
+import os
+import sys
 import statistics as st
 
 METS = ("pa", "mpjpe", "mble", "accel")
+STAGES = ("convex", "abl", "sens")
+SFX = "_ext"   # --disable-depth-flag: "_nodepth_ext" (run_gvhmr_pipeline.nodepth_name)
 JOINTS = ("neck", "left_shoulder", "right_shoulder", "left_elbow", "right_elbow", "left_wrist", "right_wrist",
           "left_hip", "right_hip", "left_knee", "right_knee", "left_ankle", "right_ankle")
 JNAME = {"neck": "neck(mid-sh)", "left_shoulder": "L shoulder", "right_shoulder": "R shoulder",
@@ -46,6 +54,20 @@ def load(d, mask):
     return ok, units, total, len(files)
 
 
+def expand(root, pats):
+    """Ten sequence theo thu tu nhap; mau kieu shell ('0*_grappling2') mo theo thu muc <root>/<seq>_<giai doan>_ext."""
+    out = []
+    for p in pats:
+        if not any(ch in p for ch in "*?["):
+            out.append(p)
+            continue
+        hit = {os.path.basename(d)[:-len(f"_{s}{SFX}")] for s in STAGES for d in glob.glob(f"{root}/{p}_{s}{SFX}")}
+        if not hit:
+            print(f"(mau {p}: khong khop thu muc nao trong {root})")
+        out += sorted(hit)
+    return list(dict.fromkeys(out))
+
+
 def short(m):
     ov = m.partition("@")[2]
     return SHORT.get(ov or m, (ov or m)[:7])
@@ -72,12 +94,14 @@ def cell(x, w=8, sign=False):
     return f"{x:{w}.2f}"
 
 
-def progress(stage, units, total, rows, nw):
+def progress(units, total, rows, nw):
+    if not units:
+        return "chua bat dau"
     secs = [float(r["seconds"]) for r in rows.values() if r.get("seconds")]
     eta = ""
     if secs and total and nw and len(units) < total:
         eta = f", con khoang {(total - len(units)) * st.mean(secs) / nw / 60:.0f} phut ({nw} worker)"
-    print(f"\n== {stage}: {len(units)}/{total or '?'} cap da xong{eta}")
+    return f"{len(units)}/{total or '?'} cap da xong{eta}"
 
 
 def overall(rows, ref, methods):
@@ -129,31 +153,56 @@ def joints_delta(rows, ref, methods, met):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
-    ap.add_argument("seq")
+    ap.add_argument("seq", nargs="+", help="mot hay nhieu sequence, hoac mau '0*_grappling2'; nhieu thi gop cac cap")
     ap.add_argument("--mask", default="masked", choices=("masked", "unmasked"))
-    ap.add_argument("--root", default="output_gvhmr/method_comparison")
+    ap.add_argument("--root", help="mac dinh output_gvhmr/method_comparison; voi --disable-depth-flag: "
+                                   "output_gvhmr/method_comparison_nodepth")
+    ap.add_argument("--disable-depth-flag", action="store_true",
+                    help="luot khong co co no depth: thu muc <seq>_convex_nodepth_ext, _abl_nodepth_ext, _sens_nodepth_ext")
     ap.add_argument("--main", default="convex_l2")
     ap.add_argument("--joints", action="store_true", help="them bang PA-MPJPE / MPJPE theo 13 khop")
     ap.add_argument("--metric", choices=("pa", "mpjpe", "both"), default="both", help="chi so theo khop (--joints)")
     a = ap.parse_args(argv)
+    global SFX
+    SFX = "_nodepth_ext" if a.disable_depth_flag else "_ext"
+    a.root = a.root or ("output_gvhmr/method_comparison_nodepth" if a.disable_depth_flag
+                        else "output_gvhmr/method_comparison")
     jm = ("pa", "mpjpe") if a.metric == "both" else (a.metric,)
 
-    main_rows, main_units, main_total, _ = load(f"{a.root}/{a.seq}_convex_ext", a.mask)
+    seqs = expand(a.root, a.seq)
+    if not seqs:
+        return 1
+    many = len(seqs) > 1
+    main_rows = {}                  # khoa (phuong phap, seq, nguoi, master, slave): cap cua moi sequence tach biet
+    for s in seqs:
+        rows, _, total, _ = load(f"{a.root}/{s}_convex{SFX}", a.mask)
+        main_rows.update({(k[0], s) + k[1:]: r for k, r in rows.items()})
+        n_ok = sum(k[0] == a.main for k in rows)
+        print(f"{s}  [{a.mask}]  {a.main} cua bo chinh: {n_ok} cap ok / {total or '?'} cap")
     ref = {k[1:]: r for k, r in main_rows.items() if k[0] == a.main}
-    print(f"{a.seq}  [{a.mask}]  {a.main} cua bo chinh: {len(ref)} cap ok / {main_total or '?'} cap")
+    if many:
+        print(f"\nGOP {len(seqs)} sequence: cac bang duoi la trung binh tren moi cap da xong cua ca "
+              f"{len(seqs)} sequence ({a.main} bo chinh: {len(ref)} cap ok)")
     if a.joints and main_rows:
         ms = [m for m in ("naive", "adaptive_naive", a.main) if any(k[0] == m for k in main_rows)]
         ms += sorted({k[0] for k in main_rows} - set(ms))
         print("\n== bo chinh")
         for met in jm:
             joints_abs(main_rows, ms, met)
-    for stage in ("abl", "sens"):
-        d = f"{a.root}/{a.seq}_{stage}_ext"
-        rows, units, total, nw = load(d, a.mask)
-        if not units:
-            print(f"\n== {stage}: chua bat dau")
+    for stage in STAGES[1:]:
+        rows, done = {}, 0
+        if many:
+            print(f"\n== {stage}")
+        for s in seqs:
+            r_, units, total, nw = load(f"{a.root}/{s}_{stage}{SFX}", a.mask)
+            rows.update({(k[0], s) + k[1:]: r for k, r in r_.items()})
+            done += bool(total) and len(units) >= total
+            msg = progress(units, total, r_, nw)
+            print(f"   {s}: {msg}" if many else f"\n== {stage}: {msg}")
+        if many:
+            print(f"   => {done}/{len(seqs)} sequence xong giai doan {stage}")
+        if not rows:
             continue
-        progress(stage, units, total, rows, nw)
         methods = sorted({k[0] for k in rows})
         overall(rows, ref, methods)
         if a.joints:
@@ -165,4 +214,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

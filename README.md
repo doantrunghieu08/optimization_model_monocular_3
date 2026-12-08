@@ -168,12 +168,29 @@ not an ablation; `λ = 0` (the ablation) is drawn as the first point of its curv
 Both later stages are added only when `--methods` is the default (so `run_muc_compare.py` gets none);
 `--no-ablations` / `--no-sensitivity` turn them off. `run_c123.py` merges `<seq>_abl_ext` and `<seq>_sens_ext` with
 `<seq>_convex_ext` (same mono check as for MUC).
+
+**Without the depth flag (`--disable-depth-flag`).** Reruns every stage with `fusion.convex_l2.depth_outlier_weight = 1.0`
+(no frame is down-weighted for a depth explosion) for every convex_l2 variant: the main method, the other ablations and
+the sensitivity points. It goes through a copy of `configs/pipeline.yml` that differs in that one key only
+(`<root>/pipeline_nodepth.yml`, written again on each run and checked with `config_loader`; `configs/pipeline.yml` is
+not touched) and is passed to the workers with `--config`. The variant `convex_l2@depth_outlier_weight=1.0` would equal
+convex_l2 and is dropped. `naive` / `adaptive_naive` do not use the flag; they run again so the folder is a complete
+set. Results go to their own root, `output_gvhmr/method_comparison_nodepth/<seq>_{convex,abl,sens}_nodepth_ext`.
+It must differ from `output_gvhmr/method_comparison`, because `c123_all.py` takes the newest folder of each sequence
+in `--root`, so a shared root would mix the two runs. MUC is unchanged (it has no such flag), so
+`run_c123.py --disable-depth-flag` merges these folders with the existing `output_muc/.../<seq>_muc_ext` into
+`output_all/method_comparison_nodepth`. CPU only; no GPU pod is needed.
 ```bash
 # CPU workspace (e.g. workspace-2): main methods, ablations, sensitivity, for every sequence of the file
 venv311/bin/python run_gvhmr_pipeline.py --segments configs/harmony4d_segments.yml --stop-pod
 #   more variants later: own folder, add it to run_c123.py with --source
 venv311/bin/python run_gvhmr_pipeline.py --segments configs/harmony4d_segments.yml --no-sensitivity \
     --abl-methods 'convex_l2@lambda_accel=0.5' 'convex_l2@lambda_accel=2' --abl-out-name '{seq}_abl2_ext'
+#   every stage again without the depth flag -> output_gvhmr/method_comparison_nodepth, then merge with MUC
+venv311/bin/python run_gvhmr_pipeline.py --segments configs/harmony4d_segments.yml --seq '0*_grappling2' \
+    --disable-depth-flag --stop-pod
+venv311/bin/python peek_progress.py 001_grappling2 --disable-depth-flag   # while it runs
+venv311/bin/python run_c123.py --disable-depth-flag --seq '0*_grappling2' # -> output_all/method_comparison_nodepth
 
 # GPU workspace (volume with MUC_BK + miniconda3/envs/muc; clone this repo there once)
 bash muc_baseline/setup_workspace.sh /workspace        # venv311 via conda, numpy<2 in env muc, checks
@@ -210,7 +227,43 @@ the main stage on the same pairs:
 ```bash
 venv311/bin/python peek_progress.py 001_grappling2            # overall PA/MPJPE/MBLE/Accel, progress, ETA
 venv311/bin/python peek_progress.py 001_grappling2 --joints   # + per-joint PA-MPJPE/MPJPE tables
+venv311/bin/python peek_progress.py 028_grappling2 025_grappling2 034_grappling2   # several: pooled over their pairs
+venv311/bin/python peek_progress.py '03*_grappling2' --joints                     # shell pattern (quote it)
 ```
+With several sequences it prints the progress of each one, then one set of tables over all their finished pairs
+(a plain mean over pairs, so a sequence with more pairs weighs more; no CI). Each variant is still compared with
+convex_l2 of the same sequence and pair. For CI and figures use `run_c123.py --seq ...` once the stages are done.
+
+**Full disk / second volume.** A full RunPod network volume shows up as `OSError: [Errno 122] Disk quota exceeded`
+(an ordinary disk gives `Errno 28`). Both pipelines (`run_gvhmr_pipeline.py`, `run_muc_compare.py`) now treat it as
+"disk full", never as a Drive download error. Before, the word "quota" made the pipeline retry the download every
+5 minutes forever, so `--stop-pod` never fired. Pairs that failed because the disk was full do not count as done, so
+they run again. Give a second volume with `--backup`:
+```bash
+nohup /workspace/venv311_gpu/bin/python run_muc_compare.py --segments configs/segments/harmony4d_segments.yml \
+    --backup /workspace-4 --seq 001_grappling2 004_grappling2 --stop-pod > logs_muc.out 2>&1 &
+```
+- **When it switches.** It switches before a sequence when `statvfs` reports less than `--min-free-gb` free on the
+  main volume (default 30; `0` = only on an error), or as soon as a disk-full error happens. On a network volume
+  `statvfs` may report the free space of the whole cluster rather than your quota, so the error trigger is the one
+  to rely on. `--backup-always` switches from the first sequence.
+- **Where files go.** A sequence's large directories move to `/workspace-4/OPT/<same path in the repo>`, and the old
+  path becomes a symlink to the new place:
+  - `inputs/drive/<seq>`: pkl, 2D keypoints, GT, COLMAP;
+  - the MUC video folders `.../<seq>/exo/<cam>/images`, even when the rest of the data stays on the main volume;
+  - `<seq>_*_ext`: `results_w*.csv` and `w*.log`;
+  - `logs_pipeline/<seq>`;
+  - `output_muc/predictions/<seq>`.
+
+  Resume, `run_c123.py` and `peek_progress.py` work as before through these links. Log lines that cannot be written
+  to a full disk go to `/workspace-4/OPT/logs/`.
+- **After a disk-full error.** The sequence that hit it is moved to the backup and run once more (half-downloaded
+  gdown `*.part` files are deleted), and every later sequence writes straight to the backup. If the backup is full
+  too, or there is no `--backup`, the whole run stops and lists the sequences not run. `--stop-pod` still fires.
+- **Other pods.** A pod that does not mount the backup volume sees dangling links. `run_c123.py` says so
+  ("volume --backup chưa gắn") instead of silently skipping the sequence.
+- **Videos.** MUC deletes its downloaded videos after inference whether inference succeeded or failed, unless
+  `--muc-keep-videos`.
 
 Each method and parameter set writes an isolated report `output/brute_force_report_<method>_<hash>.csv` (protocol hash covers method config, occlusion settings, identity mask contents, and scoring protocol — stale caches are never mixed).
 
@@ -239,13 +292,17 @@ fusion_pipeline/
 evaluation_pipeline/               COCO-17 PA-MPJPE, COLMAP seq-MPJPE, MBLE, Accel
 run_drive_benchmark.py             Drive staging + multi-worker pair benchmark
 run_gvhmr_pipeline.py              One command per GVHMR sequence: data -> mask -> main methods, ablations, sensitivity -> report
+                                   (--backup DIR: spill large dirs to DIR/OPT via symlinks when the disk is full;
+                                   --disable-depth-flag: every convex_l2 variant with depth_outlier_weight=1.0
+                                   -> output_gvhmr/method_comparison_nodepth)
 run_muc_compare.py                 Same, for the MUC baseline (MUC stage on GPU, then the same evaluator) -> output_muc/
 muc_baseline/                      MUC stage: jobs.py (venv311: crops, K, videos), infer.py (MUC env, GPU),
                                    shared.py (crop boxes, camera placement, video table), report.py,
                                    setup_workspace.sh (one-time GPU workspace setup)
 preprocessing_data/segments.py     Combined segments file (many sequences) -> configs/<seq>.yml, keeps a differing config unless --segments-replace
 run_c123.py                        Fetch + merge results of all workspaces into output_all/, then every report
-peek_progress.py                   Read-only look at a running sequence: each variant vs convex_l2, overall and per joint
+                                   (--disable-depth-flag: the *_nodepth_ext folders + MUC -> output_all/method_comparison_nodepth)
+peek_progress.py                   Read-only look at running sequence(s): each variant vs convex_l2, overall and per joint
 output/method_comparison/analysis/scripts/
   c123_all.py, report_c123.py      C1–C3 report (proposed vs naive, adaptive_naive; ablations)
   report_all_methods.py            Every method incl. MUC on common pairs: tables + figures + HTML (incl. per joint)

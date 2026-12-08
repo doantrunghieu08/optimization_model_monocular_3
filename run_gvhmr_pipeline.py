@@ -44,11 +44,28 @@ chính chỉ chạy các giai đoạn sau. Gộp và báo cáo: run_c123.py. Seq
 Thư mục kết quả ghi pipeline.json (số worker, phương pháp): resume với bộ phương pháp khác bị từ chối (đánh dấu
 xong theo cặp, không theo phương pháp); --workers khác số cũ cũng bị từ chối (chia cặp theo số worker).
 Ctrl+C / kill: dừng mọi worker; chạy lại cùng lệnh để tiếp tục.
+Ổ đầy (network volume RunPod hết quota: OSError Errno 122; ổ thường: Errno 28): không thử lại vô hạn. Có
+--backup DIR (một volume khác, vd /workspace-4): khi ổ chính còn < --min-free-gb (statvfs; trên network volume con số
+này có thể là của cả cụm chứ không phải quota) hoặc khi gặp lỗi ổ đầy, các thư mục lớn của sequence (dữ liệu
+inputs/drive/<seq>: pkl, 2D, GT, video MUC; kết quả <seq>_*_ext: results_w*.csv, w*.log; logs_pipeline/<seq>; dự đoán
+MUC) nằm ở DIR/OPT/<cùng đường dẫn trong repo>, chỗ cũ là symlink tới đó, nên resume, run_c123.py, peek_progress.py
+dùng như cũ. Sequence gặp lỗi ổ đầy được chuyển hẳn sang backup rồi chạy lại một lần; các sequence sau ghi thẳng sang
+backup (--backup-always: ngay từ đầu). Không có --backup, hoặc backup cũng đầy: dừng cả lượt chạy (vẫn --stop-pod).
+  nohup venv311/bin/python run_gvhmr_pipeline.py --seq '0*_grappling2' --backup /workspace-4 --stop-pod > logs.out 2>&1 &
+--disable-depth-flag: tắt cờ "nổ depth" của convex_l2 (fusion.convex_l2.depth_outlier_weight = 1.0: không hạ trọng
+số frame nào) cho MỌI biến thể convex_l2 của lượt chạy (chính, ablation, độ nhạy), qua một bản sao configs/pipeline.yml
+chỉ khác đúng khoá đó (<root>/pipeline_nodepth.yml, sinh lại mỗi lần, không sửa configs/pipeline.yml). Kết quả vào
+thư mục riêng output_gvhmr/method_comparison_nodepth/<seq>_convex_nodepth_ext, _abl_nodepth_ext, _sens_nodepth_ext
+(--root riêng: c123_all.py lấy thư mục mới nhất của mỗi sequence trong --root nên không được trộn với lượt có cờ);
+biến thể ablation convex_l2@depth_outlier_weight=1.0 trùng với convex_l2 nên bị bỏ. naive / adaptive_naive không dùng
+cờ này (chạy lại cho đủ bộ so sánh trong cùng thư mục). Gộp với MUC: run_c123.py --disable-depth-flag.
+  nohup venv311/bin/python run_gvhmr_pipeline.py --seq '0*_grappling2' --disable-depth-flag --stop-pod > logs.out 2>&1 &
 """
 import argparse
 import copy
 import csv
 import datetime
+import errno
 import glob
 import json
 import os
@@ -87,12 +104,30 @@ SENSITIVITY_METHODS = [
     "convex_l2@lambda_ori_accel=1",
     "convex_l2@lambda_ori_accel=16",
 ]
+# --disable-depth-flag: khoá bị đặt 1.0 trong bản sao configs/pipeline.yml, và nhãn chèn vào tên thư mục kết quả.
+DEPTH_FLAG_KEY = "depth_outlier_weight"
+NODEPTH_TAG = "nodepth"
+NODEPTH_CONFIG = "pipeline_nodepth.yml"   # trong --root
+DEFAULT_ROOT, NODEPTH_ROOT = "output_gvhmr/method_comparison", "output_gvhmr/method_comparison_nodepth"
 THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 CHILDREN = []   # worker đang chạy, để dừng khi pipeline bị dừng
 
 
+LOG_FALLBACK = None   # --backup: dòng log không in ra được (tệp log nằm trên ổ đã đầy) thì ghi vào tệp này
+
+
 def log(msg=""):
-    print(f"[{datetime.datetime.now():%H:%M:%S}] {msg}" if msg else "", flush=True)
+    line = f"[{datetime.datetime.now():%H:%M:%S}] {msg}" if msg else ""
+    try:
+        print(line, flush=True)
+    except OSError:   # stdout là tệp trên ổ đã đầy: ghi sang volume backup thay vì làm sập cả lượt chạy
+        if LOG_FALLBACK:
+            try:
+                Path(LOG_FALLBACK).parent.mkdir(parents=True, exist_ok=True)
+                with open(LOG_FALLBACK, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except OSError:
+                pass
 
 
 def rel(p):
@@ -219,11 +254,109 @@ def absent_persons(cfg):
 DOWNLOAD_HINT = re.compile(r"retriev|download|quota|too many|many accesses|access|permission|http|connection|"
                            r"timed? ?out|temporar|reset by peer|ssl|remote|unavailable|incomplete|tải thiếu|"
                            r"\b(429|500|502|503)\b|EOF", re.I)
+# Ổ đầy: network volume hết quota (Errno 122) hay ổ thường hết chỗ (Errno 28). Xét TRƯỚC DOWNLOAD_HINT: "Disk quota
+# exceeded" có chữ "quota" nên từng bị coi là Drive hết lượt tải và cứ 5 phút tải lại, mãi không dừng.
+DISK_FULL = re.compile(r"Errno 122\b|Errno 28\b|Disk quota exceeded|No space left on device", re.I)
+DISK_FULL_ERRNOS = {28, 122, errno.ENOSPC, getattr(errno, "EDQUOT", 122)}
+BACKUP_NAME = "OPT"   # --backup DIR -> DIR/OPT/<đường dẫn trong repo>
+
+
+def is_disk_full(ex):
+    return (isinstance(ex, OSError) and ex.errno in DISK_FULL_ERRNOS) or bool(DISK_FULL.search(str(ex)))
+
+
+def tail_lines(path, n=20, nbytes=65536):
+    """n dòng cuối (đọc 64 KB cuối: w*.log có thể vài chục MB)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - nbytes))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    return [ln.strip() for ln in text.replace("\r", "\n").splitlines() if ln.strip()][-n:]
+
+
+def probe_full(d):
+    """Ghi thử 1 MB vào d: True nếu ổ (quota) của d đã đầy. Dùng khi tiến trình con chết mà không để lại lời nhắn:
+    ổ đầy thì chính tệp log của nó cũng không ghi được."""
+    f = Path(d) / f".disk_probe_{os.getpid()}"
+    try:
+        Path(d).mkdir(parents=True, exist_ok=True)
+        with open(f, "wb") as fh:
+            fh.write(b"\0" * 2**20)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return False
+    except OSError as ex:
+        return is_disk_full(ex)
+    finally:
+        try:
+            f.unlink()
+        except OSError:
+            pass
 
 
 def n_cameras(cfg):
     """Số camera khác nhau của config (mọi segment); < 2 thì không có cặp Master/Slave nào."""
     return len(yaml_cameras(cfg)[1])
+
+
+def nodepth_name(name):
+    """{seq}_convex_ext -> {seq}_convex_nodepth_ext (--disable-depth-flag); tên đã có 'nodepth' thì giữ nguyên."""
+    if NODEPTH_TAG in name:
+        return name
+    return f"{name[:-4]}_{NODEPTH_TAG}_ext" if name.endswith("_ext") else f"{name}_{NODEPTH_TAG}"
+
+
+def turns_depth_flag_off(method):
+    """True với biến thể chỉ đặt cờ depth về 1.0 (vd convex_l2@depth_outlier_weight=1.0): khi --disable-depth-flag nó
+    trùng hẳn convex_l2 nên bỏ. Biến thể đặt giá trị khác (vd =0.05: bật lại cờ) vẫn giữ."""
+    from run_method_comparison import parse_method
+    base, ov = parse_method(method)
+    try:
+        return base == "convex_l2" and DEPTH_FLAG_KEY in ov and float(ov[DEPTH_FLAG_KEY]) == 1.0
+    except (TypeError, ValueError):
+        return False
+
+
+def config_without_depth_flag(src, dst, write=True):
+    """Bản sao src với fusion.convex_l2.depth_outlier_weight = 1.0, giữ nguyên mọi dòng khác (chú thích, ${ENV}).
+    Kiểm tra lại bằng config_loader: ngoài khoá đó mọi thứ phải trùng src, nếu không thì dừng. Chỉ ghi khi nội dung
+    đổi. -> (dst, giá trị cũ của khoá)."""
+    from config_loader import load_config
+    src, dst = Path(src), Path(dst)
+    text = src.read_text(encoding="utf-8")
+    hits = list(re.finditer(rf"^(\s*{DEPTH_FLAG_KEY}:[ \t]*)([^#\n]*?)([ \t]*(#.*)?)$", text, re.M))
+    if len(hits) != 1:
+        sys.exit(f"--disable-depth-flag: cần đúng một dòng '{DEPTH_FLAG_KEY}:' trong {src}, thấy {len(hits)}")
+    m = hits[0]
+    new = (f"# SINH TỰ ĐỘNG bởi run_gvhmr_pipeline.py --disable-depth-flag từ {src.name}: chỉ đổi "
+           f"fusion.convex_l2.{DEPTH_FLAG_KEY} {m.group(2).strip()} -> 1.0. Đừng sửa tay.\n"
+           + text[:m.start(2)] + "1.0" + text[m.end(2):])
+    base = load_config(src)
+    old = (base.get("fusion") or {}).get("convex_l2", {}).get(DEPTH_FLAG_KEY)
+    tmp = dst if write else Path(os.environ.get("TMPDIR", "/tmp")) / f"{NODEPTH_TAG}_{os.getpid()}.yml"
+    if not write or not dst.is_file() or dst.read_text(encoding="utf-8") != new:
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(new, encoding="utf-8")
+    try:
+        got = load_config(tmp)
+    finally:
+        if not write:
+            tmp.unlink(missing_ok=True)
+    want = copy.deepcopy(base)
+    want.setdefault("fusion", {}).setdefault("convex_l2", {})[DEPTH_FLAG_KEY] = 1.0
+    if json.dumps(got, sort_keys=True, default=str) != json.dumps(want, sort_keys=True, default=str):
+        if write:
+            dst.unlink(missing_ok=True)
+        sys.exit(f"--disable-depth-flag: dòng '{DEPTH_FLAG_KEY}:' trong {src} không nằm ở fusion.convex_l2 "
+                 "(bản sao khác nhiều hơn một khoá); sửa tay hoặc báo lại")
+    return dst, old
+
+
+def run_c123_muc_source():
+    import run_c123
+    return run_c123.DEFAULT_SOURCES[-1]
 
 
 def run_stages(a, seq, root):
@@ -233,7 +366,8 @@ def run_stages(a, seq, root):
     if a.smoke:
         sa = copy.copy(a)
         sa.methods = list(dict.fromkeys(a.methods + [m for _, ms, _ in a.extra for m in ms]))
-        return [(sa, root / f"{seq}_smoke", None)]
+        tag = f"_{NODEPTH_TAG}" if getattr(a, "fusion_config", None) else ""
+        return [(sa, root / f"{seq}_smoke{tag}", None)]
     out = [(a, root / a.out_name.format(seq=seq), None)]
     for label, ms, name in a.extra:
         if ms:
@@ -317,12 +451,15 @@ def check_data(cfg, ext):
 
 # ----------------------------------------------------------------------------- thư mục kết quả
 def done_units(out):
-    """{(person, master, slave): trạng thái} đã có trong results_w*.csv (ok thắng nếu lặp)."""
+    """{(person, master, slave): trạng thái} đã có trong results_w*.csv (ok thắng nếu lặp). Cặp lỗi vì ổ đầy không
+    tính là xong: worker chạy lại cặp lỗi khi resume, nhưng chỉ khi pipeline còn khởi động worker."""
     st = {}
     for f in glob.glob(f"{out}/results_w*.csv"):
         try:
             for r in csv.DictReader(open(f)):
                 k, s = (r["person"], r["master"], r["slave"]), str(r.get("status", ""))
+                if s.startswith("error") and DISK_FULL.search(s):
+                    continue
                 if k not in st or s.startswith("ok"):
                     st[k] = s
         except (OSError, KeyError, csv.Error):
@@ -363,6 +500,105 @@ def link_runs(out, runs_root, seq):
     return f"runs -> {target}"
 
 
+# ----------------------------------------------------------------------------- volume backup (--backup)
+def free_gb(path):
+    try:
+        return shutil.disk_usage(path).free / 1e9
+    except OSError:
+        return None
+
+
+def backup_target(a, p):
+    """<backup>/OPT/<đường dẫn của p trong repo>; None nếu p nằm ngoài repo."""
+    try:
+        return a.backup_root / Path(os.path.abspath(p)).relative_to(ROOT)
+    except ValueError:
+        return None
+
+
+def seq_dirs(a, seq, cfg, stages, plogs):
+    """Các thư mục có thể lớn của một sequence: dữ liệu label_persons (pkl, 2D, GT, COLMAP) cũng là chỗ tải video
+    MUC, kết quả từng giai đoạn (results_w*.csv, w*.log), log pipeline, tệp dự đoán MUC."""
+    dirs = [Path(ROOT, a.data_dir or "inputs/drive") / seq]
+    d = data_root(cfg) if (ROOT / cfg).is_file() else None
+    if d is not None:
+        dirs.append(Path(ROOT, d))
+    dirs += [o for _, o, _ in stages] + [plogs] + ([Path(a.muc_pred_dir) / seq] if uses_muc(a) else [])
+    return list(dict.fromkeys(Path(os.path.abspath(p)) for p in dirs))
+
+
+def video_dirs(a, seq, cfg):
+    """Chỗ muc_stage tải video (<dữ liệu>/<seq>/exo/<cam>/images, như muc_stage) khi dữ liệu của sequence đã có sẵn
+    trên ổ chính: thư mục dữ liệu khi đó được giữ, nên riêng các thư mục video (vài GB mỗi camera) phải sang backup."""
+    d = data_root(cfg) if uses_muc(a) and (ROOT / cfg).is_file() else None
+    if d is None:
+        return []
+    base = Path(ROOT, d).parent / seq / "exo"
+    return [Path(os.path.abspath(base / cam / "images")) for cam in sorted(yaml_cameras(cfg)[1])]
+
+
+def drop_partials(d):
+    """Xoá tệp gdown tải dở (*.part): gdown 5 không tự xoá khi lỗi và không resume. -> số tệp đã xoá."""
+    n = 0
+    for f in Path(d).rglob("*.part"):
+        try:
+            f.unlink()
+            n += 1
+        except OSError:
+            pass
+    return n
+
+
+def place_on_backup(a, p, move=False):
+    """Thư mục p trong repo -> symlink tới backup_target(p). Chưa có: tạo bên backup. Đã là thư mục thật: chỉ chuyển
+    nội dung sang khi move (sau lỗi ổ đầy). Đã là symlink: giữ. -> câu mô tả, hoặc None nếu không làm gì."""
+    t = backup_target(a, p)
+    p = Path(os.path.abspath(p))
+    if t is None or p.is_symlink() or (p.exists() and not (move and p.is_dir())):
+        return None
+    if os.path.realpath(p) == os.path.realpath(t):   # cha của p đã là symlink sang đúng chỗ này
+        return None
+    if a.dry_run:
+        return f"(--dry-run) {'chuyển' if p.exists() else 'tạo'} {rel_nofollow(p)} -> {t}"
+    t.mkdir(parents=True, exist_ok=True)
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.symlink_to(t, target_is_directory=True)
+        return f"{rel_nofollow(p)} -> {t}"
+    parts = drop_partials(p)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    items = list(p.iterdir())
+    for c in items:
+        dst = t / c.name
+        if dst.exists() or dst.is_symlink():   # còn sót từ lần trước: cất sang bên, không ghi đè
+            dst.rename(dst.with_name(f"{dst.name}.bak-{stamp}"))
+        shutil.move(str(c), str(dst))         # khác volume: chép rồi xoá (symlink runs/ giữ nguyên là symlink)
+    p.rmdir()
+    p.symlink_to(t, target_is_directory=True)
+    return (f"chuyển {rel_nofollow(p)} -> {t} ({len(items)} mục"
+            + (f", xoá {parts} tệp tải dở" if parts else "") + ")")
+
+
+def use_backup(a, seq, cfg, stages, plogs):
+    """Trước khi sequence ghi gì: ổ chính còn < --min-free-gb thì bật backup (từ đây trở đi); đã bật thì thư mục chưa có
+    của sequence được tạo bên backup; sequence vừa gặp lỗi ổ đầy (a.relocate) thì chuyển hẳn thư mục có sẵn sang."""
+    if not a.backup_on and a.min_free_gb > 0:
+        f = free_gb(ROOT)
+        if f is not None and f < a.min_free_gb:
+            a.backup_on = True
+            log(f"  ổ chính còn {f:.1f} GB < --min-free-gb {a.min_free_gb:g}: từ đây ghi sang {a.backup_root}")
+    if not a.backup_on:
+        return
+    move = seq in a.relocate
+    a.relocate.discard(seq)
+    places = [(p, move) for p in seq_dirs(a, seq, cfg, stages, plogs)]
+    places += [(p, True) for p in video_dirs(a, seq, cfg)]   # video sót trên ổ chính cũng chuyển đi
+    for p, mv in places:
+        msg = place_on_backup(a, p, mv)
+        if msg:
+            log(f"  backup: {msg}")
+
+
 # ----------------------------------------------------------------------------- chạy
 def run_step(name, cmd, logfile, dry):
     log(f"  {name}: {show(cmd)}")
@@ -399,6 +635,8 @@ def run_capture(name, cmd, logfile):
 def worker_cmd(a, cfg, mask, out, k, n):
     cmd = [PY, "run_method_comparison.py", "run", "--brute", cfg, "--methods", *a.methods, "--mask", mask,
            "--out", out, "--worker", str(k), "--n-workers", str(n)]
+    if getattr(a, "fusion_config", None):   # --disable-depth-flag: bản sao pipeline.yml
+        cmd += ["--config", str(a.fusion_config)]
     return cmd + (["--muc-pred", str(a.muc_pred_dir)] if uses_muc(a) else [])
 
 
@@ -434,6 +672,9 @@ def muc_stage(a, seq, cfg, plogs, summary, only=None):
         status, msg, job = build_job(ROOT / cfg, a.muc_pred_dir, data_dir, a.muc_videos, a.muc_video_dir, a.muc_ckpt,
                                      only=only, log=log)
     except DownloadError as ex:
+        if DISK_FULL.search(str(ex)):   # không phải lỗi Drive: tải lại sau 5 phút cũng vô ích
+            log(f"  ổ đầy khi tải video: {str(ex)[:220]}")
+            return "diskfull"
         log(f"  CHƯA tải được video (lần {attempt}): {str(ex)[:220]}")
         if a.download_tries and attempt >= a.download_tries:
             summary.append((seq, f"MUC: chưa tải được video sau {attempt} lần"))
@@ -451,13 +692,12 @@ def muc_stage(a, seq, cfg, plogs, summary, only=None):
         summary.append((seq, "MUC: thiếu env muc hoặc MUC_BK"))
         return "fail"
     if not run_step("muc_infer", [*infer, "--job", job], plogs / "muc.log", False):
+        if any(DISK_FULL.search(ln) for ln in tail_lines(plogs / "muc.log")) or probe_full(a.muc_pred_dir / seq):
+            return "diskfull"   # giữ video: sau khi chuyển sang backup, lần chạy lại dùng tiếp
+        drop_videos(a, job)    # lỗi khác: không để vài GB video của một sequence hỏng nằm lại trên ổ
         summary.append((seq, f"MUC: suy luận lỗi (xem {rel(plogs / 'muc.log')})"))
         return "fail"
-    spec = json.load(open(job, encoding="utf-8"))
-    if spec.get("downloaded_videos") and not a.muc_keep_videos:   # video 4K vài GB: xoá sau khi đã có view
-        for v in spec["downloaded_videos"]:
-            Path(v).unlink(missing_ok=True)
-        log(f"  đã xoá {len(spec['downloaded_videos'])} video vừa tải (--muc-keep-videos để giữ)")
+    drop_videos(a, job)   # video 4K vài GB: xoá ngay khi đã có view
     status, msg, _ = build_job(ROOT / cfg, a.muc_pred_dir, data_dir, a.muc_videos, a.muc_video_dir, a.muc_ckpt,
                                only=only, download=False, log=log)
     if status != "done":
@@ -465,6 +705,18 @@ def muc_stage(a, seq, cfg, plogs, summary, only=None):
         summary.append((seq, "MUC: thiếu tệp dự đoán sau khi chạy"))
         return "fail"
     return "ok"
+
+
+def drop_videos(a, job):
+    """Xoá video job.json đã tải (4K, vài GB mỗi camera), trừ khi --muc-keep-videos."""
+    try:
+        vids = json.load(open(job, encoding="utf-8")).get("downloaded_videos") or []
+    except (OSError, ValueError):
+        return
+    if vids and not a.muc_keep_videos:
+        for v in vids:
+            Path(v).unlink(missing_ok=True)
+        log(f"  đã xoá {len(vids)} video vừa tải (--muc-keep-videos để giữ)")
 
 
 def worker_env(a):
@@ -529,6 +781,27 @@ def run_workers(a, seq, cfg, mask, out, n, total, ks, mem):
         why = " (bị giết: thường do hết RAM)" if code in (-9, 137) else ""
         log(f"  worker {k} thoát mã {code}{why}: {tail[0][:200] if tail else ''}")
     return bad
+
+
+def disk_full_msg(out, bad, err0):
+    """Dấu hiệu ổ đầy sau một lượt worker: đuôi log của worker lỗi, phần errors.log ghi thêm từ byte err0 (worker bắt lỗi
+    từng cặp rồi chạy tiếp), hoặc worker chết mà ghi thử 1 MB vào out không được. -> câu mô tả hoặc None."""
+    for k in bad:
+        hit = [ln for ln in tail_lines(out / f"w{k}.log") if DISK_FULL.search(ln)]
+        if hit:
+            return f"worker {k}: {hit[-1][:200]}"
+    try:
+        with open(out / "errors.log", "rb") as f:
+            f.seek(err0)
+            new = f.read().decode("utf-8", "replace")
+    except OSError:
+        new = ""
+    hit = [ln.strip() for ln in new.splitlines() if DISK_FULL.search(ln)]
+    if hit:
+        return f"errors.log: {hit[-1][:200]}"
+    if bad and probe_full(out):
+        return f"{len(bad)} worker chết, ghi thử 1 MB vào {rel_nofollow(out)} không được"
+    return None
 
 
 def smoke_unit(cfg):
@@ -759,6 +1032,8 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
         summary.append((seq, "không có config"))
         return "fail"
     plogs = root / "logs_pipeline" / seq
+    if a.backup_root:   # trước khi ghi gì: thư mục của sequence nằm bên volume backup nếu cần
+        use_backup(a, seq, cfg, stages, plogs)
     if not a.dry_run:
         plogs.mkdir(parents=True, exist_ok=True)
     for _, out, _ in stages:
@@ -786,6 +1061,10 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
             log(f"  label_persons: {show(cmd)}")
         else:
             ok_run, text = run_capture("label_persons", cmd, plogs / "label.log")
+            full = [ln.strip() for ln in text.splitlines() if DISK_FULL.search(ln)]
+            if full or (not ok_run and probe_full(Path(ROOT, a.data_dir or "inputs/drive") / seq)):
+                log(f"   ổ đầy khi tải dữ liệu: {full[-1][:200] if full else 'ghi thử 1 MB không được'}")
+                return "diskfull"
             miss = missing_inputs(cfg, a.ext)
             errs = [ln.strip() for ln in text.splitlines() if " ERROR" in ln]
             if not errs and not ok_run:   # sập (traceback): dòng cuối là tên lỗi, vd ConnectionError: ...
@@ -834,8 +1113,8 @@ def run_one(a, spec, root, n_auto, mem, ran, summary):
     statuses = []
     for sa, out, stage in stages:
         statuses.append(run_stage(sa, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, stage))
-        if statuses[-1] == "wait":   # MUC chờ tải lại video: chạy lại cả sequence sau (giai đoạn xong được bỏ qua)
-            return "wait"
+        if statuses[-1] in ("wait", "diskfull"):   # MUC chờ tải lại video / ổ đầy: main() quyết định chạy lại sau
+            return statuses[-1]
     for st in ("fail", "ran", "smoke", "prep", "dry", "skip"):
         if st in statuses:
             return st
@@ -933,13 +1212,21 @@ def run_stage(a, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, stage=No
             ran.append((seq, out))
         return "dry"
     json.dump({"n_workers": n, "methods": a.methods, "ext": a.ext, "threads": a.threads, "data_sha": dsha,
-               "config": cfg,
+               "config": cfg, "fusion_config": rel(a.fusion_config) if a.fusion_config else None,
                "updated": datetime.datetime.now().isoformat(timespec="seconds")}, open(meta, "w"), indent=1)
     log(f"5. chạy {n} worker: {total} cặp, đã có {len(st)} từ lần trước")
     t0 = time.time()
+    err = out / "errors.log"
+    err0 = err.stat().st_size if err.is_file() else 0
     bad = run_workers(a, seq, cfg, mask, out, n, total, list(range(n)), mem)
     tries = 0
-    while bad and tries < a.retries and len(done_units(out)) < total:
+    while True:
+        full = disk_full_msg(out, bad, err0)
+        if full:   # chạy lại worker trên ổ đầy là vô ích: main() chuyển sang --backup hoặc dừng
+            log(f"   ổ đầy: {full}")
+            return "diskfull"
+        if not (bad and tries < a.retries and len(done_units(out)) < total):
+            break
         tries += 1
         log(f"   chạy lại {len(bad)} worker lỗi (lần {tries}/{a.retries}): {bad}")
         bad = run_workers(a, seq, cfg, mask, out, n, total, bad, mem)
@@ -981,10 +1268,15 @@ def main(argv=None):
                          + " ".join(SENSITIVITY_METHODS) + " khi --methods là mặc định")
     ap.add_argument("--sens-out-name", default="{seq}_sens_ext", help="thư mục kết quả của khảo sát độ nhạy")
     ap.add_argument("--no-sensitivity", action="store_true", help="không chạy giai đoạn độ nhạy")
+    ap.add_argument("--disable-depth-flag", action="store_true",
+                    help="tắt cờ nổ depth của convex_l2 (depth_outlier_weight = 1.0) cho mọi biến thể convex_l2 (chính, "
+                         "ablation, độ nhạy) qua bản sao <root>/" + NODEPTH_CONFIG + "; kết quả vào các thư mục "
+                         "*_nodepth_ext; bỏ biến thể ablation depth_outlier_weight=1.0 (trùng convex_l2)")
     ap.add_argument("--main", default="convex_l2", help="phương pháp chính của báo cáo")
     ap.add_argument("--persons", nargs="+", default=["aria01", "aria02"])
     ap.add_argument("--data-dir", help="thư mục dữ liệu cho label_persons (mặc định inputs/drive)")
-    ap.add_argument("--root", default="output_gvhmr/method_comparison", help="nơi đặt thư mục kết quả")
+    ap.add_argument("--root", help=f"nơi đặt thư mục kết quả (mặc định {DEFAULT_ROOT}; với --disable-depth-flag: "
+                                   f"{NODEPTH_ROOT}, phải khác {DEFAULT_ROOT})")
     ap.add_argument("--out-name", default="{seq}_convex_ext", help="tên thư mục kết quả")
     ap.add_argument("--workers", type=int,
                     help="mặc định min(--cpu-factor × vCPU, RAM×0,8/--gb-per-worker); sequence đã chạy dở thì "
@@ -1014,6 +1306,15 @@ def main(argv=None):
     ap.add_argument("--stagger", type=float, default=2.0, help="giây giữa hai lần khởi động worker")
     ap.add_argument("--poll", type=float, default=60.0, help="giây giữa hai dòng tiến độ")
     ap.add_argument("--dry-run", action="store_true", help="chỉ in kế hoạch, không chạy gì")
+    b = ap.add_argument_group("ổ đầy: volume thứ hai")
+    b.add_argument("--backup", metavar="DIR",
+                   help="volume thứ hai (vd /workspace-4): khi ổ chính sắp đầy / đã đầy, thư mục lớn của sequence "
+                        "(inputs/drive/<seq>, <seq>_*_ext, logs_pipeline/<seq>, dự đoán MUC) nằm ở DIR/OPT/<cùng đường "
+                        "dẫn trong repo>, chỗ cũ là symlink tới đó")
+    b.add_argument("--min-free-gb", type=float, default=30.0,
+                   help="ổ chính (statvfs) còn ít hơn chừng này GB thì bật --backup từ sequence kế tiếp; 0 = chỉ bật "
+                        "khi gặp lỗi ổ đầy (network volume có thể báo dung lượng cả cụm, không phải quota)")
+    b.add_argument("--backup-always", action="store_true", help="ghi sang --backup ngay từ sequence đầu")
     g = ap.add_argument_group("MUC (khi --methods có muc; xem run_muc_compare.py)")
     g.add_argument("--muc-root", help="thư mục MUC_BK (mặc định $MUC_ROOT, ../MUC_BK, /workspace/MUC_BK)")
     g.add_argument("--muc-python", help="python của env muc (mặc định $MUC_PYTHON, "
@@ -1050,11 +1351,40 @@ def main(argv=None):
             ms = given
         setattr(a, attr, [m for m in ms if m not in a.methods])
     a.sens_methods = [m for m in a.sens_methods if m not in a.abl_methods]
+    a.fusion_config, a.depth_dropped, a.depth_old = None, [], None
+    a.root = a.root or (NODEPTH_ROOT if a.disable_depth_flag else DEFAULT_ROOT)
+    if a.disable_depth_flag:
+        if uses_muc(a):
+            ap.error("--disable-depth-flag chỉ dành cho convex_l2 (MUC không dùng cờ depth)")
+        if (ROOT / a.root).resolve() == (ROOT / DEFAULT_ROOT).resolve():
+            # c123_all.py lấy thư mục MỚI NHẤT của mỗi sequence trong --root và ghi <root>/analysis: chung root
+            # thì báo cáo của lượt có cờ bị trộn / ghi đè
+            ap.error(f"--disable-depth-flag cần --root khác {DEFAULT_ROOT} (mặc định {NODEPTH_ROOT})")
+        a.depth_dropped = [m for m in a.methods + a.abl_methods + a.sens_methods if turns_depth_flag_off(m)]
+        a.methods = [m for m in a.methods if m not in a.depth_dropped]
+        a.abl_methods = [m for m in a.abl_methods if m not in a.depth_dropped]
+        a.sens_methods = [m for m in a.sens_methods if m not in a.depth_dropped]
+        a.out_name, a.abl_out_name, a.sens_out_name = map(nodepth_name, (a.out_name, a.abl_out_name, a.sens_out_name))
+        a.fusion_config, a.depth_old = config_without_depth_flag(ROOT / "configs" / "pipeline.yml",
+                                                                 (ROOT / a.root).resolve() / NODEPTH_CONFIG,
+                                                                 write=not a.dry_run)
     a.extra = [("ablation", a.abl_methods, a.abl_out_name), ("độ nhạy", a.sens_methods, a.sens_out_name)]
     names = [a.out_name] + [n for _, ms, n in a.extra if ms]
     if len({n.format(seq="x") for n in names}) < len(names):
         ap.error("--out-name, --abl-out-name, --sens-out-name phải khác nhau")
     a.muc_attempts = {}
+    a.backup_root, a.backup_on, a.relocate, a.relocated = None, False, set(), set()
+    if a.backup_always and not a.backup:
+        ap.error("--backup-always cần --backup DIR")
+    if a.backup:
+        bdir = Path(a.backup).expanduser().resolve()
+        if not bdir.is_dir() or not os.access(bdir, os.W_OK):
+            sys.exit(f"--backup {a.backup}: không có thư mục này hoặc không ghi được (volume đã gắn vào pod chưa?)")
+        if bdir == ROOT or ROOT in bdir.parents:
+            sys.exit(f"--backup {a.backup}: phải là volume / thư mục NGOÀI repo {ROOT}")
+        a.backup_root, a.backup_on = bdir / BACKUP_NAME, a.backup_always
+        global LOG_FALLBACK
+        LOG_FALLBACK = a.backup_root / "logs" / f"pipeline_{time.strftime('%Y%m%d-%H%M%S')}.log"
     a.muc_pred_dir = (ROOT / a.muc_pred_dir).resolve()
     a.muc_root = a.muc_root or first_existing(os.environ.get("MUC_ROOT"), ROOT.parent / "MUC_BK", "/workspace/MUC_BK")
     a.muc_python = a.muc_python or first_existing(os.environ.get("MUC_PYTHON"),
@@ -1077,6 +1407,10 @@ def main(argv=None):
     log(f"pod: {cpus} vCPU, {mem:.0f} GB RAM -> "
         + (f"{a.workers} worker" if a.workers else f"{n_auto} worker (tự chọn)")
         + f", {a.threads} luồng/worker; EXT={int(a.ext)}; phương pháp: {' '.join(a.methods)}")
+    if a.fusion_config:
+        log(f"--disable-depth-flag: fusion.convex_l2.{DEPTH_FLAG_KEY} {a.depth_old} -> 1.0 cho mọi biến thể convex_l2, "
+            f"config {rel(a.fusion_config)}" + (" (--dry-run: chưa ghi)" if a.dry_run else "")
+            + (f"; bỏ {' '.join(a.depth_dropped)} (trùng convex_l2)" if a.depth_dropped else ""))
     for label, ms, name in a.extra:
         if ms:
             log(f"{label} ({len(ms)}, chạy sau phương pháp chính, vào {name}): " + " ".join(ms))
@@ -1093,6 +1427,13 @@ def main(argv=None):
         if not (a.muc_root and a.muc_python):
             log("CẢNH BÁO: không thấy MUC_BK / env muc (--muc-root, --muc-python): chỉ chạy được các sequence đã có "
                 "đủ tệp dự đoán MUC")
+    if a.backup_root:
+        gb = lambda p: "?" if free_gb(p) is None else f"{free_gb(p):.0f} GB"   # noqa: E731
+        log(f"backup: {a.backup_root} ("
+            + ("bật ngay, --backup-always" if a.backup_on else
+               f"bật khi ổ chính còn < {a.min_free_gb:g} GB hoặc gặp lỗi ổ đầy" if a.min_free_gb > 0 else
+               "bật khi gặp lỗi ổ đầy") + f"); statvfs: ổ chính còn {gb(ROOT)}, backup còn {gb(a.backup_root.parent)} "
+            "(network volume có thể báo dung lượng cả cụm thay vì quota)")
     if a.workers and a.workers * a.gb_per_worker > 0.8 * mem:
         log(f"CẢNH BÁO: {a.workers} worker × {a.gb_per_worker:g} GB > 80% RAM: worker có thể bị hệ thống giết (hết RAM)")
 
@@ -1118,11 +1459,41 @@ def main(argv=None):
             raise
         except Exception as ex:   # một sequence hỏng không được làm dừng cả lượt chạy qua đêm
             import traceback
-            log(f"  LỖI không lường trước ở {spec}: {type(ex).__name__}: {ex}")
-            traceback.print_exc()
+            full = is_disk_full(ex)
+            log(f"  {'ổ đầy' if full else 'LỖI không lường trước'} ở {spec}: {type(ex).__name__}: {ex}")
+            try:
+                traceback.print_exc()
+            except OSError:
+                pass
             stop_children()
-            summary.append((resolve_spec(spec)[0], f"lỗi {type(ex).__name__}"))
-            status = "fail"
+            if full:
+                status = "diskfull"
+            else:
+                summary.append((resolve_spec(spec)[0], f"lỗi {type(ex).__name__}"))
+                status = "fail"
+        ran[:] = list(dict.fromkeys(ran))   # sequence chạy lại sau khi chuyển sang backup: không báo cáo trùng
+        if status == "diskfull":
+            seq = resolve_spec(spec)[0]
+            if a.backup_root and seq not in a.relocated and not probe_full(a.backup_root):
+                a.backup_on = True
+                a.relocate.add(seq)
+                a.relocated.add(seq)
+                log(f"  ổ đầy: chuyển thư mục của {seq} sang {a.backup_root} rồi chạy lại sequence này; "
+                    "các sequence sau ghi thẳng sang đó")
+                queue.insert(0, spec)
+                continue
+            why = ("không có --backup" if not a.backup_root else
+                   "volume backup cũng đầy" if probe_full(a.backup_root) else "vẫn đầy sau khi đã chuyển sang backup")
+            left = list(dict.fromkeys(resolve_spec(x)[0] for x in queue + list(waiting)))
+            log(f"  ổ đầy ({why}): DỪNG cả lượt chạy (các sequence sau cũng sẽ lỗi); giải phóng chỗ hoặc thêm "
+                "--backup <volume khác> rồi chạy lại cùng lệnh")
+            summary.append((seq, f"ổ đầy ({why})"))
+            if left:
+                summary.append(("chưa chạy vì ổ đầy", ", ".join(left)))
+            statuses.append("fail")
+            queue.clear()
+            waiting.clear()
+            continue
         if status == "wait":   # chưa tải đủ: thử lại sau --download-wait, không chặn các sequence khác
             waiting[spec] = time.time() + a.download_wait
             log(f"  tải lại sau {dur(a.download_wait)}"
@@ -1144,7 +1515,15 @@ def main(argv=None):
     for s_, r in summary:
         log(f"  {s_}: {r}")
     extra = [(label, name) for label, ms, name in a.extra if ms]
-    if extra and not a.smoke:
+    if extra and not a.smoke and a.fusion_config:   # gộp với MUC (MUC không có cờ depth, dùng lại kết quả cũ)
+        log(f"  {', '.join(f'{l} ở {n}' for l, n in extra)} (báo cáo trên chỉ gồm {a.out_name}); gộp với MUC, ra "
+            "output_all/method_comparison_nodepth: " + show(
+                [PY, "run_c123.py", "--disable-depth-flag"]
+                + ([] if root == (ROOT / NODEPTH_ROOT).resolve() else   # --root khác: nêu rõ nguồn
+                   [x for n in [a.out_name] + [n for _, n in extra] for x in ("--source", f"{a.root}/{n}")]
+                   + ["--source", run_c123_muc_source()])
+                + (["--seq", *[s for s, _ in ran]] if ran else [])))
+    elif extra and not a.smoke:
         log(f"  {', '.join(f'{l} ở {n}' for l, n in extra)} (báo cáo trên chỉ gồm {a.out_name}); bảng/hình gộp mọi "
             "phương pháp: " + show([PY, "run_c123.py", "--source", f"{a.root}/{a.out_name}"]
                                    + [x for _, n in extra for x in ("--source", f"{a.root}/{n}")]

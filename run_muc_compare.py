@@ -29,6 +29,8 @@ Video: MUC cần ảnh RGB, tệp segments KHÔNG có video. Nguồn: video_loca
 tệp, tải về <data>/<seq>/exo/<cam>/images/ rồi xoá sau khi chạy; link THƯ MỤC Drive chưa dùng được, báo thiếu),
 hoặc --muc-video-dir. Phải là video GVHMR đã chạy (frame_ids của GVHMR là chỉ số frame của video đó): jobs so tên
 tệp video với source_path ghi trong pkl GVHMR và cảnh báo nếu khác; camera có hai dòng video khác nhau dùng dòng đầu.
+Ổ đầy (Errno 122): --backup /workspace-4 đặt thư mục lớn của sequence (dữ liệu, video, kết quả, log, dự đoán MUC) ở
+/workspace-4/OPT/<cùng đường dẫn> bằng symlink khi ổ chính sắp / đã đầy (xem run_gvhmr_pipeline.py --help).
 Mọi tuỳ chọn khác như run_gvhmr_pipeline.py (--workers, --dry-run, --smoke, --stop-pod, --root, ...).
 """
 import sys

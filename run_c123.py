@@ -25,6 +25,12 @@ workspace GPU chạy MUC (run_muc_compare.py -> output_muc/method_comparison/<se
       --source 'output_gvhmr/method_comparison/{seq}_abl2_ext' --source 'output_muc/method_comparison/{seq}_muc_ext'
 Ablation mới chạy vào thư mục khác (run_gvhmr_pipeline.py --methods convex_l2 'convex_l2@k=v' --out-name
 '{seq}_abl2_ext') thì thêm một --source như ví dụ cuối.
+
+--disable-depth-flag: gộp lượt run_gvhmr_pipeline.py --disable-depth-flag (convex_l2 không có cờ nổ depth, các thư mục
+output_gvhmr/method_comparison_nodepth/<seq>_convex_nodepth_ext, _abl_nodepth_ext, _sens_nodepth_ext) với MUC như cũ
+(MUC không dùng cờ này), ra output_all/method_comparison_nodepth (không đè output_all/method_comparison của lượt
+có cờ):
+  venv311/bin/python run_c123.py --disable-depth-flag --seq '0*_grappling2'
 """
 import argparse
 import csv
@@ -44,6 +50,10 @@ PY = sys.executable
 SCRIPTS = ROOT / "output" / "method_comparison" / "analysis" / "scripts"
 DEFAULT_SOURCES = ["output_gvhmr/method_comparison/{seq}_convex_ext", "output_gvhmr/method_comparison/{seq}_abl_ext",
                    "output_gvhmr/method_comparison/{seq}_sens_ext", "output_muc/method_comparison/{seq}_muc_ext"]
+# --disable-depth-flag: thư mục GVHMR mang nhãn _nodepth (run_gvhmr_pipeline.nodepth_name), MUC giữ nguyên
+NODEPTH_SOURCES = [s.replace("output_gvhmr/method_comparison/", "output_gvhmr/method_comparison_nodepth/")[:-len("_ext")]
+                   + "_nodepth_ext" for s in DEFAULT_SOURCES[:-1]] + DEFAULT_SOURCES[-1:]
+DEFAULT_OUT, NODEPTH_OUT = "output_all/method_comparison", "output_all/method_comparison_nodepth"
 KEEP = ("results_w*.csv", "run_meta.json", "pipeline.json", "summary.md")
 MONO = ("pa", "mpjpe", "mble", "accel")
 OWN = "merge.json"   # thư mục gom do lệnh này tạo: chỉ xoá các tệp ghi trong merge.json
@@ -204,11 +214,19 @@ def clean_merged(d):
     return not d.exists() or not any(d.iterdir())
 
 
+def dangling(d):
+    """Thư mục là symlink sang volume --backup của run_gvhmr_pipeline mà volume đó chưa gắn vào máy này."""
+    d = Path(d)
+    if d.is_symlink() and not d.exists():
+        return f" (symlink tới {os.readlink(d)} nhưng không thấy: volume --backup chưa gắn vào máy này?)"
+    return ""
+
+
 def merge_seq(seq, sources, out_dir, tol, dry):
     """Gom một sequence. -> (thư mục gom, [dòng báo cáo]) hoặc (None, [lý do])."""
     dirs = [absolute(s.format(seq=seq)) for s in sources]
     if not (dirs[0].is_dir() and glob.glob(f"{dirs[0]}/results_w*.csv")):
-        return None, [f"không có nguồn gốc {rel(dirs[0])}"]
+        return None, [f"không có nguồn gốc {rel(dirs[0])}{dangling(dirs[0])}"]
     base_rows = read_rows(dirs[0])
     ref = mono_ref(base_rows)
     base_meta = meta_of(dirs[0])
@@ -221,7 +239,7 @@ def merge_seq(seq, sources, out_dir, tol, dry):
     extra, merged_from = [], [{"dir": rel(dirs[0]), "rows": sum(len(rs) for _, _, rs in base_rows), "base": True}]
     for i, d in enumerate(dirs[1:], start=1):
         if not (d.is_dir() and glob.glob(f"{d}/results_w*.csv")):
-            report.append(f"- `{rel(d)}`: chưa có kết quả")
+            report.append(f"- `{rel(d)}`: chưa có kết quả{dangling(d)}")
             continue
         m = meta_of(d)
         why = [f"{k} {m.get(k)} ≠ {base_meta.get(k)}" for k in ("ext", "input_model")
@@ -310,7 +328,10 @@ def main(argv=None):
     ap.add_argument("--source", action="append", metavar="TEMPLATE",
                     help="thư mục kết quả theo mẫu có {seq}; nguồn đầu là gốc (mặc định: "
                          + ", ".join(DEFAULT_SOURCES) + ")")
-    ap.add_argument("--out", default="output_all/method_comparison", help="nơi gom (mỗi sequence: <seq>_all_ext)")
+    ap.add_argument("--out", help=f"nơi gom (mỗi sequence: <seq>_all_ext; mặc định {DEFAULT_OUT}, "
+                                  f"với --disable-depth-flag: {NODEPTH_OUT})")
+    ap.add_argument("--disable-depth-flag", action="store_true",
+                    help="nguồn mặc định là lượt convex_l2 không có cờ nổ depth: " + ", ".join(NODEPTH_SOURCES))
     ap.add_argument("--main", default="convex_l2", help="phương pháp đề xuất")
     ap.add_argument("--tol", type=float, default=1e-3,
                     help="mm: lệch mono tối đa giữa hai nguồn (khác máy ~1e-5 mm do dấu phẩy động)")
@@ -324,7 +345,8 @@ def main(argv=None):
     ap.add_argument("--no-embed", action="store_true", help="HTML trỏ tới PNG thay vì nhúng")
     ap.add_argument("--dry-run", action="store_true", help="chỉ in kế hoạch")
     a = ap.parse_args(argv)
-    sources = a.source or DEFAULT_SOURCES
+    sources = a.source or (NODEPTH_SOURCES if a.disable_depth_flag else DEFAULT_SOURCES)
+    a.out = a.out or (NODEPTH_OUT if a.disable_depth_flag else DEFAULT_OUT)
     out_dir = absolute(a.out)
     if out_dir.resolve() in [absolute(s.format(seq="x")).parent.resolve() for s in sources]:
         sys.exit(f"--out {a.out} trùng thư mục của một nguồn: chọn nơi gom riêng")

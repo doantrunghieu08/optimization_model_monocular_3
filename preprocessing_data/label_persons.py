@@ -406,7 +406,16 @@ def download_drive_file(file_id, dest_dir, what):
     dest_dir = Path(dest_dir).resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
     print(f"[download] {what}: Drive ID {file_id}")
-    out = gdown.download(id=file_id, output=str(dest_dir) + os.sep, quiet=False)
+    before = set(dest_dir.glob("*.part"))
+    try:
+        out = gdown.download(id=file_id, output=str(dest_dir) + os.sep, quiet=False)
+    except BaseException:
+        out = None
+        raise
+    finally:
+        if not out:   # gdown 5 leaves its *.part behind on failure and never resumes it: free the disk
+            for f in set(dest_dir.glob("*.part")) - before:
+                f.unlink(missing_ok=True)
     path = Path(out).resolve() if out else None
     if path is None or not path.is_file() or path.stat().st_size == 0:
         raise RuntimeError(f"cannot download {what} ({file_id}); check the ID and that the file "

@@ -488,6 +488,21 @@ class MergeTests(unittest.TestCase):
         wrist = [ln for ln in lines if ln[:2] == ["L", "wrist"]]
         self.assertEqual(len(wrist), 3)                       # bộ chính, abl, sens
         self.assertEqual((wrist[1][-1], wrist[2][-1]), ("+3.00", "-1.00"))
+        # nhiều sequence: s2 cùng số cặp, cổ tay trái +5 / -3 -> gộp theo cặp ra +4 / -2; mẫu 's*' mở ra s1, s2
+        v2 = with_joints([dict(r, method=v) for v in var for r in rows_for(METHODS, 1) if r["method"] == "convex_l2"],
+                         {var[0]: 5.0, var[1]: -3.0})
+        write_dir(self.d / "gj" / "s2_convex_ext", main, METHODS, cols=JCOLS)
+        write_dir(self.d / "gj" / "s2_abl_ext", [r for r in v2 if r["method"] == var[0]], var[:1], cols=JCOLS)
+        write_dir(self.d / "gj" / "s2_sens_ext", [r for r in v2 if r["method"] == var[1]], var[1:], cols=JCOLS)
+        for args in (["s1", "s2"], ["s*"]):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                peek_progress.main(args + ["--root", str(self.d / "gj"), "--joints", "--metric", "pa"])
+            out_ = buf.getvalue()
+            self.assertIn("GOP 2 sequence", out_)
+            self.assertEqual(out_.count("=> 2/2 sequence xong"), 2)
+            wrist = [ln.split() for ln in out_.splitlines() if ln.split()[:2] == ["L", "wrist"]]
+            self.assertEqual((wrist[1][-1], wrist[2][-1]), ("+4.00", "-2.00"))
 
 
 if __name__ == "__main__":
