@@ -43,6 +43,11 @@ Method muc (MUC, AAAI'25) is precomputed on a GPU by the MUC stage and only read
 Cameras and GT are read from pkl_local / video_local / ground_truth_dir_local when those
 exist on disk (current brute configs keep Drive file IDs in pkl / video / ground_truth_dir);
 nothing is downloaded. --segments restricts a brute config with one segment per person.
+
+Slow network volume: --path-map OLD=NEW reads every brute-config path under OLD from NEW instead (a local copy of the
+sequence's inputs: pkl, 2D, GT, COLMAP), and --runs-root DIR puts the per-pair scratch folders in DIR instead of
+<out>/runs. Only where files are read and written changes, never their content, so results are identical and
+resuming is unaffected (run_gvhmr_pipeline.py stages a sequence to the pod's local disk and passes both).
 """
 import argparse
 import copy
@@ -106,6 +111,35 @@ def _local_video(entry):
         if value and Path(str(value)).expanduser().is_file():
             return str(Path(str(value)).expanduser())
     return None
+
+
+def remap_paths(obj, maps):
+    """--path-map: every string equal to OLD or under OLD/ becomes NEW + the rest (first matching pair wins), but only
+    when that NEW path exists: a file left out of the local copy (e.g. a video) is still read where it was, so the
+    inputs a pair sees never change. Dicts and lists are walked; other strings (Drive IDs, names) are left alone."""
+    if isinstance(obj, dict):
+        return {k: remap_paths(v, maps) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [remap_paths(v, maps) for v in obj]
+    if isinstance(obj, str):
+        for old, new in maps:
+            if obj == old or obj.startswith(old + "/"):
+                cand = new + obj[len(old):]
+                return cand if Path(cand).exists() else obj
+    return obj
+
+
+def parse_path_maps(items):
+    maps = []
+    for item in items or []:
+        old, sep, new = item.partition("=")
+        old, new = old.rstrip("/"), new.rstrip("/")
+        if not (sep and old and new):
+            raise SystemExit(f"--path-map {item!r}: use OLD=NEW")
+        if not Path(new).is_dir():
+            raise SystemExit(f"--path-map {item!r}: {new} is not a folder")
+        maps.append((old, new))
+    return maps
 
 
 def build_units(brute_cfg, splits=None, persons=None, segments=None):
@@ -315,6 +349,9 @@ def cmd_run(a):
     from evaluation_pipeline.executor import run_evaluation
 
     brute = yaml.safe_load(Path(a.brute).read_text(encoding="utf-8"))
+    path_maps = parse_path_maps(a.path_map)
+    if path_maps:
+        brute = remap_paths(brute, path_maps)
     splits = [parse_split(s) for s in a.split] if a.split else None
     units = build_units(brute, splits, a.persons, a.segments)
     methods = [(spec, *parse_method(spec)) for spec in a.methods]
@@ -372,6 +409,8 @@ def cmd_run(a):
             "brute": a.brute, "mask": a.mask,
             "mask_margin_mm": a.mask_margin, "splits": a.split, "methods": a.methods,
             "use_pair_modes": a.use_pair_modes, "units_total": len(units)}
+    if path_maps or a.runs_root:   # where inputs / scratch were read from: never changes the numbers
+        meta["path_map"], meta["runs_root"] = [f"{o}={n}" for o, n in path_maps], a.runs_root
     if muc_job is not None:
         meta["muc_pred"] = str(a.muc_pred)
     (out_dir / "run_meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
@@ -382,7 +421,7 @@ def cmd_run(a):
             continue
         t0 = time.time()
         A, B = u["A"], u["B"]
-        work = out_dir / "runs" / "_".join(unit_key(u))
+        work = (Path(a.runs_root) if a.runs_root else out_dir / "runs") / "_".join(unit_key(u))
         cfg = copy.deepcopy(base_cfg)
         cfg["inputs"].update({"cam1_pkl": _local_or(A, "pkl"), "camera1_video": _local_video(A),
                               "cam2_pkl": _local_or(B, "pkl"), "camera2_video": _local_video(B),
@@ -799,6 +838,10 @@ def main():
                    help="rerun every pair: this worker's old results CSV is moved to <out>/old/ (not deleted)")
     r.add_argument("--redo-masters", nargs="+", metavar="CAM",
                    help="drop and recompute the pairs whose master is one of these cameras (e.g. cam15)")
+    r.add_argument("--path-map", action="append", metavar="OLD=NEW",
+                   help="read brute-config paths under OLD from NEW (local copy of the inputs); repeatable")
+    r.add_argument("--runs-root", metavar="DIR",
+                   help="per-pair scratch folders in DIR instead of <out>/runs (local disk)")
     s = sub.add_parser("summarize")
     s.add_argument("--out", required=True)
     a = ap.parse_args()

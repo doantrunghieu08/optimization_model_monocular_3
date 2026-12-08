@@ -234,6 +234,18 @@ With several sequences it prints the progress of each one, then one set of table
 (a plain mean over pairs, so a sequence with more pairs weighs more; no CI). Each variant is still compared with
 convex_l2 of the same sequence and pair. For CI and figures use `run_c123.py --seq ...` once the stages are done.
 
+**Slow network volume (local staging).** The RunPod volume is MooseFS over FUSE. On a bad day every file operation
+waits on the network: the workers sit in `request_wait_answer`, and the pod uses about 1 of its 16 vCPUs. On 2026-12-08
+fusion ran at 8 frames/s instead of 57. Each pair opens thousands of small files: the GT is one `.npy` per frame, read
+by 8 evaluations, plus the per-frame pose and fusion JSONs. So when `--runs-dir` is a local disk (the default
+`/root/runs` on a pod), `run_gvhmr_pipeline.py` copies the sequence's inputs to `<runs-dir>/../stage/<seq>` before
+starting the workers. That is pkl, 2D, GT and COLMAP, without videos; about 150 MB for 013. The workers then read
+from that copy through `run_method_comparison.py --path-map OLD=NEW`, which applies a path only when the local file
+exists, and keep their per-pair scratch folders directly on the local disk with `--runs-root`. Workers also run with
+`TQDM_DISABLE=1`, because tqdm flushed the log on the volume at every frame. Only where files are read changes:
+a staged and an unstaged run of one 013 pair matched in all 79 columns of all 28 rows, and resuming is unaffected.
+`--no-stage` reads from the volume as before. Only one sequence is staged at a time (the container disk is about 5 GB).
+
 **Full disk / second volume.** A full RunPod network volume shows up as `OSError: [Errno 122] Disk quota exceeded`
 (an ordinary disk gives `Errno 28`). Both pipelines (`run_gvhmr_pipeline.py`, `run_muc_compare.py`) now treat it as
 "disk full", never as a Drive download error. Before, the word "quota" made the pipeline retry the download every
@@ -294,7 +306,8 @@ run_drive_benchmark.py             Drive staging + multi-worker pair benchmark
 run_gvhmr_pipeline.py              One command per GVHMR sequence: data -> mask -> main methods, ablations, sensitivity -> report
                                    (--backup DIR: spill large dirs to DIR/OPT via symlinks when the disk is full;
                                    --disable-depth-flag: every convex_l2 variant with depth_outlier_weight=1.0
-                                   -> output_gvhmr/method_comparison_nodepth)
+                                   -> output_gvhmr/method_comparison_nodepth; inputs staged to the local disk,
+                                   --no-stage reads the volume)
 run_muc_compare.py                 Same, for the MUC baseline (MUC stage on GPU, then the same evaluator) -> output_muc/
 muc_baseline/                      MUC stage: jobs.py (venv311: crops, K, videos), infer.py (MUC env, GPU),
                                    shared.py (crop boxes, camera placement, video table), report.py,

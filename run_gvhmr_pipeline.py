@@ -60,6 +60,13 @@ thư mục riêng output_gvhmr/method_comparison_nodepth/<seq>_convex_nodepth_ex
 biến thể ablation convex_l2@depth_outlier_weight=1.0 trùng với convex_l2 nên bị bỏ. naive / adaptive_naive không dùng
 cờ này (chạy lại cho đủ bộ so sánh trong cùng thư mục). Gộp với MUC: run_c123.py --disable-depth-flag.
   nohup venv311/bin/python run_gvhmr_pipeline.py --seq '0*_grappling2' --disable-depth-flag --stop-pod > logs.out 2>&1 &
+
+Network volume chậm (MooseFS qua FUSE: worker đứng ở request_wait_answer, pod dùng ~1/16 CPU): khi có --runs-dir local
+(mặc định /root/runs trên pod), trước khi chạy worker dữ liệu của sequence (pkl, 2D, GT, COLMAP; bỏ video, ~100 MB) được
+chép sang <runs-dir>/../stage/<seq> và worker đọc từ đó (run_method_comparison.py --path-map), thư mục tạm từng cặp ở
+thẳng ổ local (--runs-root, không đi qua symlink trên volume). GT là một .npy mỗi frame, chấm 8 lần mỗi cặp: hàng
+nghìn lần mở tệp trên volume mỗi cặp. Worker chạy với TQDM_DISABLE=1 (thanh tiến độ flush log lên volume từng frame).
+Kết quả không đổi (chỉ đổi nơi đọc). --no-stage: đọc thẳng trên volume như cũ.
 """
 import argparse
 import copy
@@ -110,6 +117,9 @@ NODEPTH_TAG = "nodepth"
 NODEPTH_CONFIG = "pipeline_nodepth.yml"   # trong --root
 DEFAULT_ROOT, NODEPTH_ROOT = "output_gvhmr/method_comparison", "output_gvhmr/method_comparison_nodepth"
 THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+# chép dữ liệu sang ổ local: bỏ video (chỉ bước MUC đọc, lớn) và ảnh trích từ video
+STAGE_SKIP_DIRS = {"images"}
+STAGE_SKIP_EXT = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 CHILDREN = []   # worker đang chạy, để dừng khi pipeline bị dừng
 
 
@@ -500,6 +510,65 @@ def link_runs(out, runs_root, seq):
     return f"runs -> {target}"
 
 
+def stage_inputs(a, seq, cfg):
+    """Chép dữ liệu của sequence (data_root: pkl, 2D, GT, COLMAP; bỏ video) sang <runs-dir>/../stage/<tên thư mục>
+    trên ổ local để worker không đọc từng tệp qua network volume. Chỉ chép tệp thiếu / khác cỡ hay giờ sửa; xoá bản
+    chép của sequence khác (ổ container nhỏ). -> ["OLD=NEW", ...] cho --path-map, [] khi tắt / không có ổ local /
+    lỗi (khi đó worker đọc thẳng trên volume như cũ, chỉ chậm hơn)."""
+    if a.no_stage or not a.runs_dir or a.dry_run:
+        return []
+    if cfg in a.staged:
+        return a.staged[cfg]
+    src = data_root(cfg)
+    if src is None or not src.is_dir():
+        log(f"  chép dữ liệu sang ổ local: không thấy thư mục dữ liệu của {seq}, đọc trên volume")
+        a.staged[cfg] = []
+        return []
+    base = Path(a.runs_dir).parent / "stage"
+    dst = base / src.name
+    t0 = time.time()
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        for old in base.iterdir():   # bản chép của sequence trước
+            if old != dst and old.is_dir():
+                shutil.rmtree(old, ignore_errors=True)
+        todo, need = [], 0
+        for d, dirs, files in os.walk(src, followlinks=True):
+            dirs[:] = [x for x in dirs if x not in STAGE_SKIP_DIRS]
+            for f in files:
+                if Path(f).suffix.lower() in STAGE_SKIP_EXT:
+                    continue
+                sp = Path(d) / f
+                dp = dst / sp.relative_to(src)
+                st = sp.stat()
+                if dp.is_file():
+                    ds = dp.stat()
+                    if ds.st_size == st.st_size and int(ds.st_mtime) == int(st.st_mtime):
+                        continue
+                todo.append((sp, dp))
+                need += st.st_size
+        free = shutil.disk_usage(base).free
+        if need > free - 1e9:
+            log(f"  chép dữ liệu sang ổ local: cần {need / 1e9:.1f} GB, {base} chỉ còn {free / 1e9:.1f} GB: đọc trên volume")
+            a.staged[cfg] = []
+            return []
+        for sp, dp in todo:
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sp, dp)
+    except OSError as ex:
+        log(f"  chép dữ liệu sang ổ local lỗi ({type(ex).__name__}: {ex}): đọc trên volume")
+        shutil.rmtree(dst, ignore_errors=True)
+        a.staged[cfg] = []
+        return []
+    maps = [f"{src}={dst}"]
+    if str(src.resolve()) != str(src):   # config ghi đường dẫn đi qua symlink (vd --backup) hay đã resolve
+        maps.append(f"{src.resolve()}={dst}")
+    log(f"  chép dữ liệu sang ổ local: {len(todo)} tệp, {need / 1e6:.0f} MB -> {dst} ({time.time() - t0:.0f} s); "
+        "worker đọc từ đó")
+    a.staged[cfg] = maps
+    return maps
+
+
 # ----------------------------------------------------------------------------- volume backup (--backup)
 def free_gb(path):
     try:
@@ -637,6 +706,11 @@ def worker_cmd(a, cfg, mask, out, k, n):
            "--out", out, "--worker", str(k), "--n-workers", str(n)]
     if getattr(a, "fusion_config", None):   # --disable-depth-flag: bản sao pipeline.yml
         cmd += ["--config", str(a.fusion_config)]
+    for m in getattr(a, "staged", {}).get(cfg, []):   # dữ liệu đã chép sang ổ local (stage_inputs)
+        cmd += ["--path-map", m]
+    runs = Path(out) / "runs"
+    if getattr(a, "staged", {}).get(cfg) and runs.is_symlink():   # thư mục tạm: thẳng ổ local, không qua volume
+        cmd += ["--runs-root", os.readlink(runs)]
     return cmd + (["--muc-pred", str(a.muc_pred_dir)] if uses_muc(a) else [])
 
 
@@ -721,6 +795,10 @@ def drop_videos(a, job):
 
 def worker_env(a):
     env = dict(os.environ, PYTHONIOENCODING="utf-8", **{v: str(a.threads) for v in THREAD_VARS})
+    # tqdm xoá + vẽ lại thanh tiến độ và flush log ở MỖI frame (tqdm.write của fusion): trên network volume chậm mỗi
+    # lần flush là một lượt hỏi qua mạng. Tắt thanh tiến độ, để stdout ghi theo khối (pipeline tự in tiến độ).
+    env["TQDM_DISABLE"] = "1"
+    env.pop("PYTHONUNBUFFERED", None)
     if a.ext:
         env["EXT"] = "1"
     else:
@@ -1150,6 +1228,7 @@ def run_stage(a, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, stage=No
             st = muc_stage(a, seq, cfg, plogs, summary, only=(u["person"], u["A"]["id"], u["B"]["id"]))
             if st != "ok":
                 return st
+        stage_inputs(a, seq, cfg)
         with open(out / f"w{idx}.log", "a", encoding="utf-8") as f:
             p = subprocess.Popen([str(c) for c in worker_cmd(a, cfg, mask, out, idx, total)], cwd=ROOT,
                                  env=worker_env(a), stdout=f, stderr=subprocess.STDOUT)
@@ -1214,6 +1293,7 @@ def run_stage(a, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, stage=No
     json.dump({"n_workers": n, "methods": a.methods, "ext": a.ext, "threads": a.threads, "data_sha": dsha,
                "config": cfg, "fusion_config": rel(a.fusion_config) if a.fusion_config else None,
                "updated": datetime.datetime.now().isoformat(timespec="seconds")}, open(meta, "w"), indent=1)
+    stage_inputs(a, seq, cfg)
     log(f"5. chạy {n} worker: {total} cặp, đã có {len(st)} từ lần trước")
     t0 = time.time()
     err = out / "errors.log"
@@ -1285,6 +1365,8 @@ def main(argv=None):
                     help="worker trên mỗi vCPU (> 1 vì worker hay chờ đọc dữ liệu từ volume mạng)")
     ap.add_argument("--gb-per-worker", type=float, default=2.0, help="RAM ước tính mỗi worker (đo được 1–3 GB)")
     ap.add_argument("--threads", type=int, default=1, help="luồng mỗi worker (OMP/MKL/OPENBLAS)")
+    ap.add_argument("--no-stage", action="store_true",
+                    help="không chép dữ liệu sequence sang ổ local (<runs-dir>/../stage): worker đọc thẳng trên volume")
     ap.add_argument("--runs-dir", default="/root/runs" if os.access("/root", os.W_OK) else "",
                     help="ổ local cho thư mục tạm của từng cặp ('' = giữ trên volume)")
     ap.add_argument("--no-ext", dest="ext", action="store_false", help="chấm bằng EXT=0 (mặc định EXT=1)")
@@ -1373,6 +1455,7 @@ def main(argv=None):
     if len({n.format(seq="x") for n in names}) < len(names):
         ap.error("--out-name, --abl-out-name, --sens-out-name phải khác nhau")
     a.muc_attempts = {}
+    a.staged = {}   # cfg -> ["OLD=NEW"] của stage_inputs (dùng chung cho các giai đoạn: copy.copy nông)
     a.backup_root, a.backup_on, a.relocate, a.relocated = None, False, set(), set()
     if a.backup_always and not a.backup:
         ap.error("--backup-always cần --backup DIR")
