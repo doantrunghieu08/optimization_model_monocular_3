@@ -207,7 +207,16 @@ def _extract_label_tracks(raw):
             fids = track["tracking_results_for_reproj"].get("frame_id")
         if fids is None:
             fids = np.arange(verts_arr.shape[0], dtype=int)
-        tracks[str(tid)] = {"frame_ids": np.asarray(fids).astype(int).reshape(-1), "verts": verts_arr}
+        fids = np.asarray(fids).astype(int).reshape(-1)
+        obs = next((track.get(k) for k in ("observed_mask", "observed", "valid_mask") if track.get(k) is not None), None)
+        if obs is not None:
+            mask = np.asarray(obs, dtype=bool).reshape(-1)
+            if len(mask) == len(fids) == verts_arr.shape[0]:
+                # ponytail: vote only on detector-observed GVHMR frames, not padded/hallucinated frames
+                if not mask.any():
+                    continue
+                fids, verts_arr = fids[mask], verts_arr[mask]
+        tracks[str(tid)] = {"frame_ids": fids, "verts": verts_arr}
     return tracks
 
 
@@ -397,15 +406,20 @@ def describe_source(source):
 
 
 def download_drive_file(file_id, dest_dir, what):
-    """Download a Drive file shared 'Anyone with the link' into dest_dir, keeping its
-    Drive file name; return its path."""
+    """Download a Drive file into dest_dir, keeping its Drive file name; return its path.
+    Uses Drive API v3 OAuth when GDRIVE_TOKEN_FILE/GDRIVE_OAUTH_TOKEN is set (Colab), else gdown."""
+    dest_dir = Path(dest_dir).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[download] {what}: Drive ID {file_id}")
+    from preprocessing_data.gdrive_folder import oauth_download
+    oauth_path = oauth_download(file_id, dest_dir=dest_dir)
+    if oauth_path is not None:
+        print(f"[download] {oauth_path.name}: {oauth_path.stat().st_size / 2**20:.1f} MB (oauth)")
+        return oauth_path
     try:
         import gdown
     except ImportError as exc:
         raise RuntimeError("Google Drive File IDs need gdown: pip install gdown") from exc
-    dest_dir = Path(dest_dir).resolve()
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[download] {what}: Drive ID {file_id}")
     before = set(dest_dir.glob("*.part"))
     try:
         out = gdown.download(id=file_id, output=str(dest_dir) + os.sep, quiet=False)

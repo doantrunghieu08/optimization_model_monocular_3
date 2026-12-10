@@ -50,6 +50,18 @@ class LabelPersonsTests(unittest.TestCase):
         self.assertEqual(_segments([(0, "a"), (1, "a"), (2, "b"), (5, "b"), (6, "a")]),
                          [("a", 0, 1, 2), ("b", 2, 5, 2), ("a", 6, 6, 1)])
 
+    def test_extract_label_tracks_filters_gvhmr_observed_mask(self):
+        raw = {
+            "p0": {"frame_ids": np.arange(5), "verts": np.zeros((5, 2, 3)),
+                   "observed_mask": np.array([False, True, False, True, False])},
+            "p1": {"frame_ids": np.arange(5), "verts": np.zeros((5, 2, 3)),
+                   "observed_mask": np.zeros(5, dtype=bool)},
+        }
+        tracks = lp._extract_label_tracks(raw)
+        self.assertEqual(list(tracks.keys()), ["p0"])
+        self.assertEqual(tracks["p0"]["frame_ids"].tolist(), [1, 3])
+        self.assertEqual(tracks["p0"]["verts"].shape, (2, 2, 3))
+
 
 def write_gt_zip(path, members):
     with zipfile.ZipFile(path, "w") as zf:
