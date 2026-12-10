@@ -1,3 +1,4 @@
+import copy
 from pathlib import Path
 import re
 import numpy as np
@@ -34,6 +35,8 @@ from fusion_pipeline.config import HEIGHT, RIGID_BONES_RATIO
 
 # Methods that run the per-frame AOTR pass (visibility/metadata) and then replace camera1.
 SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc")
+# ponytail: reuse per-pair ray-casting vis1/vis2 + loaded poses across sequence variants in one worker (max 2 pairs)
+_SEQ_VIS_CACHE = {}
 # adaptive_naive must align exactly like AOTR, so these keys always come from fusion.aotr.
 ADAPTIVE_NAIVE_SHARED_AOTR_KEYS = (
     "ransac_threshold_m", "ransac_max_combos", "alignment_median_max_m",
@@ -1097,12 +1100,6 @@ def run_fusion(config: dict) -> None:
             raise RuntimeError("fusion.occlusion.enabled requires a valid SMPL torso mask")
 
     multi_person_enabled = bool(occlusion_cfg.get("multi_person", False))
-    wham_loaded, verts_cam1, verts_cam2, n_frames_1, n_frames_2, extra_1, extra_2, frame_rows_1, frame_rows_2 = _load_verts_if_available(
-        inputs, occlusion_enabled, target_person=inputs.get("target_person"), include_other_person=multi_person_enabled
-    )
-    confidence2d_profiles = _load_2d_profiles(config, inputs)
-    occlusion_intrinsics = _load_occlusion_intrinsics(config) if (occlusion_enabled and wham_loaded) or bool(fusion_cfg.get("aotr", {}).get("enabled", False)) else None
-
     keypoints_dir = input_dir / "keypoints3d"
     metadata_dir = input_dir / "metadata"
     if not keypoints_dir.exists():
@@ -1132,6 +1129,41 @@ def run_fusion(config: dict) -> None:
         print(f"[Fusion] Method: {fusion_method} (per-frame AOTR pass only for visibility/metadata; camera1 replaced)")
     if aotr_enabled:
         print("[Fusion] EXPERIMENTAL AOTR enabled: legacy gating, smoothing and global optimization bypassed")
+
+    seq_cache_key = None
+    seq_cached = None
+    occlusion_intrinsics = None
+    if aotr_enabled and fusion_method in SEQUENCE_FUSION_METHODS:
+        occlusion_intrinsics = _load_occlusion_intrinsics(config)
+        seq_cache_key = (
+            str(input_dir.resolve()),
+            tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in file_paths),
+            str(inputs.get("cam1_pkl", "")),
+            str(inputs.get("cam2_pkl", "")),
+            str(inputs.get("target_person", "")),
+            bool(occlusion_enabled),
+            bool(multi_person_enabled),
+            float(occlusion_cfg["tau"]),
+            float(occlusion_cfg.get("inter_person_radius_m", 0.045)),
+            int(occlusion_cfg.get("inter_person_min_hits", 3)),
+            float(occlusion_cfg.get("inter_person_tau", 0.15)),
+            tuple((k, tuple(np.asarray(v, dtype=float).ravel().tolist())) for k, v in sorted(occlusion_intrinsics.items())) if occlusion_intrinsics is not None else None,
+            str(paths.get("keypoints3d_map", "")),
+            str(paths.get("keypoints2d_map", "")),
+        )
+        seq_cached = _SEQ_VIS_CACHE.get(seq_cache_key)
+
+    if seq_cached is None:
+        wham_loaded, verts_cam1, verts_cam2, n_frames_1, n_frames_2, extra_1, extra_2, frame_rows_1, frame_rows_2 = _load_verts_if_available(
+            inputs, occlusion_enabled, target_person=inputs.get("target_person"), include_other_person=multi_person_enabled
+        )
+        confidence2d_profiles = _load_2d_profiles(config, inputs)
+        if occlusion_intrinsics is None and ((occlusion_enabled and wham_loaded) or aotr_enabled):
+            occlusion_intrinsics = _load_occlusion_intrinsics(config)
+    else:
+        wham_loaded, verts_cam1, verts_cam2, n_frames_1, n_frames_2, extra_1, extra_2, frame_rows_1, frame_rows_2 = False, None, None, 0, 0, None, None, {}, {}
+        confidence2d_profiles = {}
+        print(f"[Fusion] Reusing cached visibility/poses ({len(file_paths)} frames) for {fusion_method}")
     reference_bones = (
         reference_bone_lengths([read_json(p).get("camera1", {}) for p in file_paths])
         if selective_enabled else {}
@@ -1175,107 +1207,111 @@ def run_fusion(config: dict) -> None:
     inter_min_hits = int(occlusion_cfg.get("inter_person_min_hits", 3))
     inter_tau = float(occlusion_cfg.get("inter_person_tau", 0.15))
     last_clean_transform = None
-    for path in tqdm(file_paths, desc="[Fusion] Processing", unit="frame", dynamic_ncols=True):
-        frame_idx = _frame_index(path)
-        out_name = f"fused_data_{frame_idx}.json"
-        data = _load_pose_frame(path, metadata_dir=metadata_dir)
+    if seq_cached is not None:
+        frame_results = copy.deepcopy(seq_cached["frame_results"])
+    else:
+        for path in tqdm(file_paths, desc="[Fusion] Processing", unit="frame", dynamic_ncols=True):
+            frame_idx = _frame_index(path)
+            out_name = f"fused_data_{frame_idx}.json"
+            data = _load_pose_frame(path, metadata_dir=metadata_dir)
 
-        if wham_loaded:
-            source_frames = _source_frame_indices(data, frame_idx)
-            cam1_frame = source_frames["camera1"]
-            cam2_frame = source_frames["camera2"]
-            idx1 = frame_rows_1.get(cam1_frame)
-            idx2 = frame_rows_2.get(cam2_frame)
-            if idx1 is not None and idx2 is not None:
-                verts_input = {"camera1": verts_cam1[idx1], "camera2": verts_cam2[idx2]}
-                ex1 = extra_1.get(cam1_frame) if extra_1 else None
-                ex2 = extra_2.get(cam2_frame) if extra_2 else None
-                extra_input = {"camera1": ex1, "camera2": ex2} if (ex1 or ex2) else None
+            if wham_loaded:
+                source_frames = _source_frame_indices(data, frame_idx)
+                cam1_frame = source_frames["camera1"]
+                cam2_frame = source_frames["camera2"]
+                idx1 = frame_rows_1.get(cam1_frame)
+                idx2 = frame_rows_2.get(cam2_frame)
+                if idx1 is not None and idx2 is not None:
+                    verts_input = {"camera1": verts_cam1[idx1], "camera2": verts_cam2[idx2]}
+                    ex1 = extra_1.get(cam1_frame) if extra_1 else None
+                    ex2 = extra_2.get(cam2_frame) if extra_2 else None
+                    extra_input = {"camera1": ex1, "camera2": ex2} if (ex1 or ex2) else None
+                else:
+                    # Dùng tqdm.write thay cho print trong vòng lặp
+                    tqdm.write(f"[Fusion] Frame {frame_idx}: WHAM frame out of range. Occlusion skipped.")
+                    verts_input = None
+                    extra_input = None
             else:
-                # Dùng tqdm.write thay cho print trong vòng lặp
-                tqdm.write(f"[Fusion] Frame {frame_idx}: WHAM frame out of range. Occlusion skipped.")
                 verts_input = None
                 extra_input = None
-        else:
-            verts_input = None
-            extra_input = None
 
-        try:
-            confidence2d_by_cam = _confidence2d_for_frame(data, frame_idx, confidence2d_profiles)
-            result = run_phase3_pipeline(
-                data,
-                map_path=paths["keypoints3d_map"],
-                verts_by_cam=verts_input,
-                intrinsics_by_cam=occlusion_intrinsics,
-                extra_verts_by_cam=extra_input,
-                occlusion_tau=occlusion_cfg["tau"],
-                ransac_threshold=ransac_cfg["threshold"],
-                ransac_max_combos=ransac_cfg["max_combos"],
-                confidence2d_by_cam=confidence2d_by_cam,
-                belief_alpha=belief_cfg["alpha"],
-                belief_beta=belief_cfg["beta"],
-                blend=fusion_cfg.get("blend", True),
-                conflict_detection=fusion_cfg.get("conflict_detection", True),
-                uncertainty_gating=fusion_cfg.get("uncertainty_gating", {}).get("enabled", True) if isinstance(fusion_cfg.get("uncertainty_gating"), dict) else bool(fusion_cfg.get("uncertainty_gating", True)),
-                max_displacement=fusion_cfg.get("uncertainty_gating", {}).get("max_displacement", 0.35) if isinstance(fusion_cfg.get("uncertainty_gating"), dict) else 0.35,
-                min_confidence=fusion_cfg.get("uncertainty_gating", {}).get("min_confidence", 0.1) if isinstance(fusion_cfg.get("uncertainty_gating"), dict) else 0.1,
-                consensus_threshold=fusion_cfg.get("uncertainty_gating", {}).get("consensus_threshold", 0.18) if isinstance(fusion_cfg.get("uncertainty_gating"), dict) else 0.18,
-                consensus_blend_strength=fusion_cfg.get("uncertainty_gating", {}).get("consensus_blend_strength", 0.25) if isinstance(fusion_cfg.get("uncertainty_gating"), dict) else 0.25,
-                master_margin=effective_master_margin,
-                master_distorted=master_is_distorted,
-                selective_cfg=selective_cfg,
-                reference_bones=reference_bones,
-                prev_raw=previous_raw,
-                prev_prev_raw=previous_previous_raw,
-                aotr_cfg=aotr_cfg,
-                pair_mode=pair_mode,
-                prev_transform=last_clean_transform,
-                inter_person_radius=inter_radius,
-                inter_person_min_hits=inter_min_hits,
-                inter_person_tau=inter_tau,
-                skip_aotr_opt=(fusion_method in SEQUENCE_FUSION_METHODS),
-            )
-            clean_tf = result.pop("_clean_transform", None)
-            if clean_tf is not None:
-                med_err = result.get("aotr", {}).get("alignment_median_m")
-                if med_err is None or med_err <= 0.08:
-                    last_clean_transform = clean_tf
-            # 1. Lấy dữ liệu an toàn
-                
-            occluded_cam1 = sorted(name for name, visible in result.get("vis1", {}).items() if not visible)
-            occluded_cam2 = sorted(name for name, visible in result.get("vis2", {}).items() if not visible)
-            occlusion_parts = []
-            if occluded_cam1:
-                occlusion_parts.append(f"cam1: {', '.join(occluded_cam1)}")
-            if occluded_cam2:
-                occlusion_parts.append(f"cam2: {', '.join(occluded_cam2)}")
-            if occlusion_parts:
+            try:
+                confidence2d_by_cam = _confidence2d_for_frame(data, frame_idx, confidence2d_profiles)
+                result = run_phase3_pipeline(
+                    data,
+                    map_path=paths["keypoints3d_map"],
+                    verts_by_cam=verts_input,
+                    intrinsics_by_cam=occlusion_intrinsics,
+                    extra_verts_by_cam=extra_input,
+                    occlusion_tau=occlusion_cfg["tau"],
+                    ransac_threshold=ransac_cfg["threshold"],
+                    ransac_max_combos=ransac_cfg["max_combos"],
+                    confidence2d_by_cam=confidence2d_by_cam,
+                    belief_alpha=belief_cfg["alpha"],
+                    belief_beta=belief_cfg["beta"],
+                    blend=fusion_cfg.get("blend", True),
+                    conflict_detection=fusion_cfg.get("conflict_detection", True),
+                    uncertainty_gating=fusion_cfg.get("uncertainty_gating", {}).get("enabled", True) if isinstance(fusion_cfg.get("uncertainty_gating"), dict) else bool(fusion_cfg.get("uncertainty_gating", True)),
+                    max_displacement=fusion_cfg.get("uncertainty_gating", {}).get("max_displacement", 0.35) if isinstance(fusion_cfg.get("uncertainty_gating"), dict) else 0.35,
+                    min_confidence=fusion_cfg.get("uncertainty_gating", {}).get("min_confidence", 0.1) if isinstance(fusion_cfg.get("uncertainty_gating"), dict) else 0.1,
+                    consensus_threshold=fusion_cfg.get("uncertainty_gating", {}).get("consensus_threshold", 0.18) if isinstance(fusion_cfg.get("uncertainty_gating"), dict) else 0.18,
+                    consensus_blend_strength=fusion_cfg.get("uncertainty_gating", {}).get("consensus_blend_strength", 0.25) if isinstance(fusion_cfg.get("uncertainty_gating"), dict) else 0.25,
+                    master_margin=effective_master_margin,
+                    master_distorted=master_is_distorted,
+                    selective_cfg=selective_cfg,
+                    reference_bones=reference_bones,
+                    prev_raw=previous_raw,
+                    prev_prev_raw=previous_previous_raw,
+                    aotr_cfg=aotr_cfg,
+                    pair_mode=pair_mode,
+                    prev_transform=last_clean_transform,
+                    inter_person_radius=inter_radius,
+                    inter_person_min_hits=inter_min_hits,
+                    inter_person_tau=inter_tau,
+                    skip_aotr_opt=(fusion_method in SEQUENCE_FUSION_METHODS),
+                )
+                clean_tf = result.pop("_clean_transform", None)
+                if clean_tf is not None:
+                    med_err = result.get("aotr", {}).get("alignment_median_m")
+                    if med_err is None or med_err <= 0.08:
+                        last_clean_transform = clean_tf
+                # 1. Lấy dữ liệu an toàn
+                    
+                occluded_cam1 = sorted(name for name, visible in result.get("vis1", {}).items() if not visible)
+                occluded_cam2 = sorted(name for name, visible in result.get("vis2", {}).items() if not visible)
+                occlusion_parts = []
+                if occluded_cam1:
+                    occlusion_parts.append(f"cam1: {', '.join(occluded_cam1)}")
+                if occluded_cam2:
+                    occlusion_parts.append(f"cam2: {', '.join(occluded_cam2)}")
+                if occlusion_parts:
+                    # Dùng tqdm.write thay cho print
+                    tqdm.write(f"[Fusion] Frame {frame_idx}: Occlusion: {' | '.join(occlusion_parts)}")
+            except Exception as e:
                 # Dùng tqdm.write thay cho print
-                tqdm.write(f"[Fusion] Frame {frame_idx}: Occlusion: {' | '.join(occlusion_parts)}")
-        except Exception as e:
-            # Dùng tqdm.write thay cho print
-            tqdm.write(f"[Fusion] Frame {frame_idx}: FAILED ({e}) -> fallback")
-            result = make_raw_judgement_fallback(data, frame_idx, e)
-            if selective_enabled:
-                result["selective_error"] = f"{type(e).__name__}: {e}"
-            if aotr_enabled:
-                result["aotr_error"] = f"{type(e).__name__}: {e}"
+                tqdm.write(f"[Fusion] Frame {frame_idx}: FAILED ({e}) -> fallback")
+                result = make_raw_judgement_fallback(data, frame_idx, e)
+                if selective_enabled:
+                    result["selective_error"] = f"{type(e).__name__}: {e}"
+                if aotr_enabled:
+                    result["aotr_error"] = f"{type(e).__name__}: {e}"
 
-        fused_keypoints = {
-            "camera1": result.get("optimized", {}).get("camera1", {}),
-            "camera2": result.get("optimized", {}).get("camera2", {}),
-        }
-        # In selective mode KEEP must be byte-for-byte equivalent to Master.
-        # The old per-frame length projection can move even untouched joints.
-        if not selective_enabled and not aotr_enabled:
-            for cam_k in ("camera1", "camera2"):
-                if cam_k in fused_keypoints and cam_k in data:
-                    _enforce_bone_lengths(fused_keypoints[cam_k], data[cam_k])
-        fused_metadata = {k: v for k, v in result.items() if k not in ("camera1", "camera2", "optimized")}
-        write_json(output_dir / "keypoints3d" / out_name, fused_keypoints)
-        write_json(output_dir / "metadata" / out_name, fused_metadata)
-        frame_results.append(result)
-        previous_previous_raw, previous_raw = previous_raw, data
+            fused_keypoints = {
+                "camera1": result.get("optimized", {}).get("camera1", {}),
+                "camera2": result.get("optimized", {}).get("camera2", {}),
+            }
+            # In selective mode KEEP must be byte-for-byte equivalent to Master.
+            # The old per-frame length projection can move even untouched joints.
+            if not selective_enabled and not aotr_enabled:
+                for cam_k in ("camera1", "camera2"):
+                    if cam_k in fused_keypoints and cam_k in data:
+                        _enforce_bone_lengths(fused_keypoints[cam_k], data[cam_k])
+            if seq_cache_key is None:
+                fused_metadata = {k: v for k, v in result.items() if k not in ("camera1", "camera2", "optimized")}
+                write_json(output_dir / "keypoints3d" / out_name, fused_keypoints)
+                write_json(output_dir / "metadata" / out_name, fused_metadata)
+            frame_results.append(result)
+            previous_previous_raw, previous_raw = previous_raw, data
 
     aotr_postprocessing = {"status": "disabled"}
     if (aotr_enabled and fusion_method == "aotr"
@@ -1373,10 +1409,11 @@ def run_fusion(config: dict) -> None:
     else:
         slave_better, pair_gate = detect_pair_fusion_gate(frame_results, master_distorted=master_is_distorted)
     pair_gate["zero_gt_quality"] = pair_quality
-    for metadata_path in (output_dir / "metadata").glob("fused_data_*.json"):
-        metadata = read_json(metadata_path)
-        metadata["pair_quality_gate"] = pair_gate
-        write_json(metadata_path, metadata)
+    if seq_cache_key is None:
+        for metadata_path in (output_dir / "metadata").glob("fused_data_*.json"):
+            metadata = read_json(metadata_path)
+            metadata["pair_quality_gate"] = pair_gate
+            write_json(metadata_path, metadata)
 
     quality_fallback = (slave_is_noisy and not master_is_distorted) and not selective_enabled and not aotr_enabled
     if quality_fallback and pair_mode == "posed_fallback":
@@ -1448,19 +1485,45 @@ def run_fusion(config: dict) -> None:
     if aotr_enabled and fusion_method in SEQUENCE_FUSION_METHODS:
         diag_path = output_dir / f"{fusion_method}_diagnostics.json"
         diag_path.unlink(missing_ok=True)
-        master_sequence, slave_sequence = [], []
-        conf_master, conf_slave, vis_master, vis_slave = [], [], [], []
-        source_frames, fused_faces = [], None   # GVHMR frame ids (muc looks its prediction up by them)
-        for p, result in zip(file_paths, frame_results):
-            pose = _load_pose_frame(p, metadata_dir)
-            source_frames.append(_source_frame_indices(pose, _frame_index(p))["camera1"])
-            master_sequence.append(pose["camera1"])
-            slave_sequence.append(pose["camera2"])
-            conf = _confidence2d_for_frame(pose, _frame_index(p), confidence2d_profiles)
-            conf_master.append(conf["camera1"])
-            conf_slave.append(conf["camera2"])
-            vis_master.append(result.get("vis1"))
-            vis_slave.append(result.get("vis2"))
+        fused_faces = None
+        if seq_cached is not None:
+            master_sequence = copy.deepcopy(seq_cached["master_sequence"])
+            slave_sequence = copy.deepcopy(seq_cached["slave_sequence"])
+            conf_master = copy.deepcopy(seq_cached["conf_master"])
+            conf_slave = copy.deepcopy(seq_cached["conf_slave"])
+            vis_master = copy.deepcopy(seq_cached["vis_master"])
+            vis_slave = copy.deepcopy(seq_cached["vis_slave"])
+            source_frames = list(seq_cached["source_frames"])
+            raw_poses = seq_cached["raw_poses"]
+        else:
+            master_sequence, slave_sequence = [], []
+            conf_master, conf_slave, vis_master, vis_slave = [], [], [], []
+            source_frames, raw_poses = [], []
+            for p, result in zip(file_paths, frame_results):
+                pose = _load_pose_frame(p, metadata_dir)
+                raw_poses.append(pose)
+                source_frames.append(_source_frame_indices(pose, _frame_index(p))["camera1"])
+                master_sequence.append(pose["camera1"])
+                slave_sequence.append(pose["camera2"])
+                conf = _confidence2d_for_frame(pose, _frame_index(p), confidence2d_profiles)
+                conf_master.append(conf["camera1"])
+                conf_slave.append(conf["camera2"])
+                vis_master.append(result.get("vis1"))
+                vis_slave.append(result.get("vis2"))
+            if seq_cache_key is not None:
+                if len(_SEQ_VIS_CACHE) >= 2:
+                    _SEQ_VIS_CACHE.pop(next(iter(_SEQ_VIS_CACHE)))
+                _SEQ_VIS_CACHE[seq_cache_key] = {
+                    "frame_results": copy.deepcopy(frame_results),
+                    "master_sequence": copy.deepcopy(master_sequence),
+                    "slave_sequence": copy.deepcopy(slave_sequence),
+                    "conf_master": copy.deepcopy(conf_master),
+                    "conf_slave": copy.deepcopy(conf_slave),
+                    "vis_master": copy.deepcopy(vis_master),
+                    "vis_slave": copy.deepcopy(vis_slave),
+                    "source_frames": list(source_frames),
+                    "raw_poses": raw_poses,
+                }
         method_cfg = dict(fusion_cfg.get(fusion_method, {}))
         if fusion_method == "partwise":
             from fusion_pipeline.partwise import fuse_partwise
@@ -1500,22 +1563,31 @@ def run_fusion(config: dict) -> None:
             fused_sequence, partwise_diag = fuse_adaptive_naive(
                 master_sequence, slave_sequence, method_cfg, conf_master=conf_master, conf_slave=conf_slave,
                 vis_master=vis_master, vis_slave=vis_slave)
-        for i, (p, fused_cam1) in enumerate(zip(file_paths, fused_sequence)):
+        from fusion_pipeline.face import attach_face
+        for i, (p, fused_cam1, result, pose) in enumerate(zip(file_paths, fused_sequence, frame_results, raw_poses)):
             name = f"fused_data_{_frame_index(p)}.json"
-            record = read_json(output_dir / "keypoints3d" / name)
-            record["camera1"] = fused_cam1
+            record = {
+                "camera1": fused_cam1,
+                "camera2": result.get("optimized", {}).get("camera2", {}),
+            }
             if fused_faces is not None:
                 record["camera1_face"] = fused_faces[i]
+            if "camera1_face" in pose:
+                for cam in ("camera1", "camera2"):
+                    if cam == "camera1" and fusion_method == "muc":
+                        continue
+                    if f"{cam}_face" in pose and cam in record:
+                        record[f"{cam}_face"] = attach_face(pose[cam], record[cam], pose[f"{cam}_face"])
             write_json(output_dir / "keypoints3d" / name, record)
-            meta_path = output_dir / "metadata" / name
-            meta = read_json(meta_path)
+            meta = {k: v for k, v in result.items() if k not in ("camera1", "camera2", "optimized")}
+            meta["pair_quality_gate"] = pair_gate
             meta["fusion_mode"] = fusion_method
             meta["joint_selection"] = {j: fusion_method.upper() for j in fused_cam1}
-            write_json(meta_path, meta)
+            write_json(output_dir / "metadata" / name, meta)
         write_json(diag_path, partwise_diag)
         print(f"[Fusion] {fusion_method} diagnostics: {partwise_diag}")
 
-    if aotr_enabled:
+    if aotr_enabled and seq_cache_key is None:
         # Evaluation-only COCO face points follow the fused neck->head bone.
         from fusion_pipeline.face import attach_face
         for p in file_paths:
