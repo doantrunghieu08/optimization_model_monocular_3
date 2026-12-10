@@ -37,6 +37,10 @@ def download(file_id, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file() and path.stat().st_size:
         return
+    from preprocessing_data.gdrive_folder import oauth_download
+    if oauth_download(file_id, dst_path=path) is not None:
+        print(f"[Drive] {path.name} downloaded ({path.stat().st_size:,} bytes, oauth)", flush=True)
+        return
     params = {"id": file_id, "export": "download", "confirm": "t"}
     for url in ("https://drive.usercontent.google.com/download", "https://drive.google.com/uc"):
         with requests.get(url, params=params, headers={"Accept-Encoding": "identity"},

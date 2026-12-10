@@ -406,15 +406,20 @@ def describe_source(source):
 
 
 def download_drive_file(file_id, dest_dir, what):
-    """Download a Drive file shared 'Anyone with the link' into dest_dir, keeping its
-    Drive file name; return its path."""
+    """Download a Drive file into dest_dir, keeping its Drive file name; return its path.
+    Uses Drive API v3 OAuth when GDRIVE_TOKEN_FILE/GDRIVE_OAUTH_TOKEN is set (Colab), else gdown."""
+    dest_dir = Path(dest_dir).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[download] {what}: Drive ID {file_id}")
+    from preprocessing_data.gdrive_folder import oauth_download
+    oauth_path = oauth_download(file_id, dest_dir=dest_dir)
+    if oauth_path is not None:
+        print(f"[download] {oauth_path.name}: {oauth_path.stat().st_size / 2**20:.1f} MB (oauth)")
+        return oauth_path
     try:
         import gdown
     except ImportError as exc:
         raise RuntimeError("Google Drive File IDs need gdown: pip install gdown") from exc
-    dest_dir = Path(dest_dir).resolve()
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[download] {what}: Drive ID {file_id}")
     before = set(dest_dir.glob("*.part"))
     try:
         out = gdown.download(id=file_id, output=str(dest_dir) + os.sep, quiet=False)
