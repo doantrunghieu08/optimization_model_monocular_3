@@ -87,6 +87,13 @@ class DriveBenchmarkTest(unittest.TestCase):
             with report.open("a", newline="", encoding="utf-8") as file:
                 csv.writer(file).writerow(["test", "current", "cam02", "cam01"])
             self.assertTrue(report_complete(report, segment, "current"))
+            # Partial camera coverage + End sentinel -> complete for matching protocol only
+            seg3 = {**segment, "cameras": [{"id": c, "pkl": file_id} for c in ("cam01", "cam02", "cam03")]}
+            self.assertFalse(report_complete(report, seg3, "current"))
+            with report.open("a", newline="", encoding="utf-8") as file:
+                csv.writer(file).writerow(["End", "End", "End", "End"])
+            self.assertTrue(report_complete(report, seg3, "current"))
+            self.assertFalse(report_complete(report, seg3, "other_proto"))
 
     def test_run_segment_defaults_to_6_workers(self):
         segment = {"name": "001_mma5_aria01", "cameras": []}

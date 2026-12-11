@@ -206,9 +206,16 @@ def _cached_persons(dataset_dir, seq_segments, report_dir=None):
 def report_complete(report, segment, protocol):
     if not report.is_file():
         return False
+    pairs, has_end = set(), False
     with report.open(encoding="utf-8-sig", newline="") as source:
-        pairs = {(row["Cam Master"], row["Cam Slave"]) for row in csv.DictReader(source)
-                 if row.get("Segment") == segment["name"] and row.get("Protocol") == protocol}
+        for row in csv.DictReader(source):
+            if row.get("Protocol") == "End" or row.get("Segment") == "End":
+                has_end = True
+            elif row.get("Segment") == segment["name"] and row.get("Protocol") == protocol:
+                pairs.add((row["Cam Master"], row["Cam Slave"]))
+    if has_end and pairs:
+        # ponytail: End sentinel written by brute_force_runner marks completion even when some cams lacked the person
+        return True
     cameras = [camera["id"] for camera in segment["cameras"]]
     return all((master, slave) in pairs for master in cameras for slave in cameras if master != slave)
 
