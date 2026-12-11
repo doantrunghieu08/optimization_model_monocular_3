@@ -1363,6 +1363,8 @@ def main(argv=None):
                          "tự giữ số worker cũ")
     ap.add_argument("--cpu-factor", type=float, default=1.5,
                     help="worker trên mỗi vCPU (> 1 vì worker hay chờ đọc dữ liệu từ volume mạng)")
+    ap.add_argument("--reserve-cores", type=int, default=0,
+                    help="số vCPU chừa lại cho tiến trình cha / ghi CSV / OS (vd 1 trên RunPod)")
     ap.add_argument("--gb-per-worker", type=float, default=2.0, help="RAM ước tính mỗi worker (đo được 1–3 GB)")
     ap.add_argument("--threads", type=int, default=1, help="luồng mỗi worker (OMP/MKL/OPENBLAS)")
     ap.add_argument("--no-stage", action="store_true",
@@ -1477,7 +1479,9 @@ def main(argv=None):
     signal.signal(signal.SIGINT, stop_children)
 
     cpus, mem = cpu_limit(), mem_limit_gb()
-    n_auto = max(1, min(int(round(a.cpu_factor * cpus)), int(mem * 0.8 / a.gb_per_worker)))
+    # ponytail: reserve N cores for parent/CSV I/O via worker budget instead of hard-pinning cpuset IDs
+    eff_cpus = max(1, cpus - max(0, a.reserve_cores))
+    n_auto = max(1, min(int(round(a.cpu_factor * eff_cpus)), int(mem * 0.8 / a.gb_per_worker)))
     root = (ROOT / a.root).resolve()
     skipped = []
     if a.segments:
@@ -1487,7 +1491,8 @@ def main(argv=None):
         specs, skipped = segment_specs(a, root)
     else:
         specs = expand_specs(a.seq)
-    log(f"pod: {cpus} vCPU, {mem:.0f} GB RAM -> "
+    log(f"pod: {cpus} vCPU" + (f" (chừa {a.reserve_cores} core ghi CSV/OS)" if a.reserve_cores else "")
+        + f", {mem:.0f} GB RAM -> "
         + (f"{a.workers} worker" if a.workers else f"{n_auto} worker (tự chọn)")
         + f", {a.threads} luồng/worker; EXT={int(a.ext)}; phương pháp: {' '.join(a.methods)}")
     if a.fusion_config:

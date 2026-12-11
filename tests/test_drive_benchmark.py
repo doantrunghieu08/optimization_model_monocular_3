@@ -316,3 +316,29 @@ class DriveBenchmarkTest(unittest.TestCase):
             txt = comp.read_text(encoding="utf-8-sig")
             self.assertIn("%dPA_vs_adaptive_naive", txt)
             self.assertIn("AVERAGE", txt)
+
+    def test_auto_workers_reserves_one_core_for_csv_and_caps_by_ram(self):
+        from run_drive_benchmark import _auto_workers
+        with patch("run_gvhmr_pipeline.cpu_limit", return_value=32), patch("run_gvhmr_pipeline.mem_limit_gb", return_value=64.0):
+            self.assertEqual(_auto_workers(), 31)
+        with patch("run_gvhmr_pipeline.cpu_limit", return_value=1), patch("run_gvhmr_pipeline.mem_limit_gb", return_value=16.0):
+            self.assertEqual(_auto_workers(), 1)
+        with patch("run_gvhmr_pipeline.cpu_limit", return_value=32), patch("run_gvhmr_pipeline.mem_limit_gb", return_value=16.0):
+            self.assertEqual(_auto_workers(), 8)
+
+    def test_gvhmr_pipeline_reserve_cores_leaves_one_core_for_csv(self):
+        import io
+        from contextlib import redirect_stdout
+        import run_gvhmr_pipeline as pipe
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "001_x.yml"
+            cfg.write_text("segments:\n- name: 001_x_aria01\n  ground_truth_dir: /tmp/gt\n  cameras:\n  - id: cam01\n  - id: cam02\n", encoding="utf-8")
+            buf = io.StringIO()
+            with patch.object(pipe, "cpu_limit", return_value=32), \
+                    patch.object(pipe, "mem_limit_gb", return_value=64.0), \
+                    redirect_stdout(buf):
+                pipe.main(["--seq", str(cfg), "--cpu-factor", "1", "--reserve-cores", "1", "--gb-per-worker", "1.5", "--dry-run", "--no-report"])
+            out = buf.getvalue()
+            self.assertIn("32 vCPU (chừa 1 core ghi CSV/OS)", out)
+            self.assertIn("31 worker (tự chọn)", out)
