@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -206,9 +207,16 @@ def _cached_persons(dataset_dir, seq_segments, report_dir=None):
 def report_complete(report, segment, protocol):
     if not report.is_file():
         return False
+    pairs, has_end = set(), False
     with report.open(encoding="utf-8-sig", newline="") as source:
-        pairs = {(row["Cam Master"], row["Cam Slave"]) for row in csv.DictReader(source)
-                 if row.get("Segment") == segment["name"] and row.get("Protocol") == protocol}
+        for row in csv.DictReader(source):
+            if row.get("Protocol") == "End" or row.get("Segment") == "End":
+                has_end = True
+            elif row.get("Segment") == segment["name"] and row.get("Protocol") == protocol:
+                pairs.add((row["Cam Master"], row["Cam Slave"]))
+    if has_end and pairs:
+        # ponytail: End sentinel written by brute_force_runner marks completion even when some cams lacked the person
+        return True
     cameras = [camera["id"] for camera in segment["cameras"]]
     return all((master, slave) in pairs for master in cameras for slave in cameras if master != slave)
 
@@ -369,21 +377,31 @@ def _write_compare_csv(report_dir, method_csvs):
     return out
 
 
+def _auto_workers(reserve_cores=1, gb_per_worker=1.5):
+    # ponytail: reuse RunPod cgroup/cpuset-aware limits; leave 1 core for parent CSV writer
+    from run_gvhmr_pipeline import cpu_limit, mem_limit_gb
+    cpus = max(1, cpu_limit() - max(0, reserve_cores))
+    return max(1, min(cpus, int(mem_limit_gb() * 0.8 / gb_per_worker)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("configs", nargs="*", type=Path, help="Default: all Drive brute-force configs in configs/ (or sequence names when --sheet is set)")
     parser.add_argument("--sheet", type=str, default=None, help="Local CSV export or public Google Sheet URL/ID (generates configs/<tab>/*.yml)")
     parser.add_argument("--tab", type=str, default="GVHMR_Test", help="Google Sheet tab name when --sheet is a Sheet URL/ID (default: GVHMR_Test)")
     parser.add_argument("--methods", nargs="+", default=None, help="Fusion methods to run per sequence on the same cached inputs (e.g. --methods convex_l2 naive)")
-    parser.add_argument("--workers", type=int, default=6, help="Parallel pair workers (default: 6)")
+    parser.add_argument("--workers", type=int, default=6, help="Parallel pair workers (default: 6; 0 = max pod/host cores minus 1 for CSV writer)")
     parser.add_argument("--reverse", action="store_true", help="Run configs and cameras from bottom to top")
     parser.add_argument("--cleanup", action="store_true", help="Delete input cache and worker temp dirs after each completed sequence (keeps CSV + person_labels_report.json for resume)")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--download-only", action="store_true", help="Cache inputs without launching the benchmark")
     modes.add_argument("--local-only", action="store_true", help="Evaluate using cached inputs only")
     args = parser.parse_args()
-    if args.workers < 1:
-        parser.error("--workers must be >= 1")
+    if args.workers < 0:
+        parser.error("--workers must be >= 0")
+    if args.workers == 0:
+        args.workers = _auto_workers()
+        print(f"[Drive] Auto workers={args.workers} (reserved 1 core for CSV writer)", flush=True)
     cfg_paths = load_configs_from_sheet(args.sheet, tab=args.tab, only=args.configs) if args.sheet else (args.configs or sorted((ROOT / "configs").glob("*.yml")))
     segments = [segment for path in cfg_paths
                 for segment in (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("segments", [])
@@ -468,6 +486,8 @@ def main():
             ):
                 # ponytail: free disk only after ALL requested methods complete; CSV + person_labels_report.json stay for resume
                 shutil.rmtree(report_dir / "brute_force_workers", ignore_errors=True)
+                if scratch := os.environ.get("BRUTE_WORKERS_DIR"):
+                    shutil.rmtree(Path(scratch) / report_dir.name, ignore_errors=True)
                 shutil.rmtree(dataset_dir, ignore_errors=True)
                 print(f"[Drive] {seq_name}: cleaned input cache & worker temp", flush=True)
         except Exception as exc:

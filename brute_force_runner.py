@@ -1276,7 +1276,9 @@ def _run_pairs_parallel(segments, existing, base_cfg, ws_dir, sh_name, ws_title,
         return ranked
 
     cached = sum(len(rows) for rows in results.values())
-    root = _report_dir() / WORKERS_DIR_NAME
+    # ponytail: allow local NVMe/tmpfs scratch on RunPod so worker temp JSONs skip slow network volumes
+    scratch = os.environ.get("BRUTE_WORKERS_DIR")
+    root = (Path(scratch) / _report_dir().name) if scratch else (_report_dir() / WORKERS_DIR_NAME)
     if not tasks:
         print(f"\n=== Không còn cặp nào cần chạy: {cached} cặp lấy từ cache ===")
         return write_report()
@@ -1407,11 +1409,14 @@ if __name__ == "__main__":
     parser.add_argument("--brute-config", type=str, default=None, help="Brute force segments config (default: configs/brute_force.yml)")
     parser.add_argument("--workers", type=int, default=1,
                         help="Number of camera pairs run at once, one process and one thread each "
-                             "(default 1 = sequential). Pair logs: output/brute_force_workers/logs/. "
-                             "About one worker per CPU core, minus one or two for the system.")
+                             "(default 1 = sequential; 0 = max pod/host cores minus 1 for CSV writer). "
+                             "Pair logs: output/brute_force_workers/logs/.")
     args = parser.parse_args()
-    if args.workers < 1:
-        parser.error("--workers must be >= 1")
+    if args.workers < 0:
+        parser.error("--workers must be >= 0")
+    if args.workers == 0:
+        from run_gvhmr_pipeline import cpu_limit, mem_limit_gb
+        args.workers = max(1, min(max(1, cpu_limit() - 1), int(mem_limit_gb() * 0.8 / 1.5)))
 
     WS_DIR = Path(__file__).parent.resolve()
     base_cfg = load_config(WS_DIR / args.config) if args.config else None

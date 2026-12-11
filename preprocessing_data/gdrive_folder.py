@@ -121,10 +121,15 @@ def list_folder(folder_id):
             if not page_token:
                 return out
 
-    response = requests.get(LIST_URL, params={"id": folder_id}, timeout=(15, 60))
-    if response.status_code != 200:
-        return []
-    return [(fid, html.unescape(name), "/folders/" in href) for fid, href, name in ENTRY.findall(response.text)]
+    for attempt in range(4):
+        response = requests.get(LIST_URL, params={"id": folder_id}, timeout=(15, 60))
+        if response.status_code == 200:
+            entries = [(fid, html.unescape(name), "/folders/" in href) for fid, href, name in ENTRY.findall(response.text)]
+            if entries or attempt == 3:
+                return entries
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return []
 
 
 def _download_all(jobs, workers=8):

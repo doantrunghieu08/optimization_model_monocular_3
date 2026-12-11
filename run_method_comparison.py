@@ -273,7 +273,10 @@ def check_gvhmr_inputs(units, ext, allow_gvhmr_k=False):
             continue
         pkl = Path(str(pkl))
         mapping = parse_person_mapping(pkl)
-        if not mapping:
+        has_mapping_file = (pkl.parent / f"{pkl.stem}_person_mapping.txt").is_file() or any(
+            pkl.parent.glob("*person_mapping.txt")
+        )
+        if not mapping and not has_mapping_file:
             problems.append(f"{where}: no person mapping next to {pkl.name}")
         for pid in (entry.get("keypoints_2d") or {}):
             if pid in mapping and not (pkl.parent / f"keypoints_2d_{pid}.npz").is_file():
