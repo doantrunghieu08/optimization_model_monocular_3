@@ -5,7 +5,8 @@ Mono (WHAM camera1, the `posed_*` columns) comes for free; every listed fusion m
 scored twice with the official evaluator:
   * masked   (primary): evaluation.identity_mask applied INSIDE the evaluator, so the
                         sequence-aligned MPJPE rotation is fitted without swapped frames;
-  * unmasked (secondary).
+  * unmasked (secondary); skipped with --masked-only (fusion runs once per pair either way, so this
+               saves only the second scoring).
 Only `inputs` and output paths change per pair; everything else comes from --config.
 
 Run (split into workers, resumable). Resuming skips pairs already 'ok' in results_w*.csv, and is
@@ -180,6 +181,22 @@ def save_rows(rows, out_csv):
     tmp = out_csv.with_name(out_csv.name + ".tmp")
     pd.DataFrame(rows).to_csv(tmp, index=False)
     os.replace(tmp, out_csv)
+
+
+def score_masks(mask, masked_only=False):
+    """[(tag, identity mask)] of the scorings of one pair: masked when a mask is given (primary), then unmasked
+    unless --masked-only. Fusion runs once per pair; each entry is one evaluator run and one row per method."""
+    return ([("masked", mask)] if mask is not None else []) + ([] if masked_only else [("unmasked", None)])
+
+
+def check_mask_mode(prev_meta, masked_only, out_dir):
+    """Refuse to resume a folder scored with the other --masked-only choice: unmasked rows would exist for only
+    some pairs. Folders from before the option scored both (masked_only absent = False)."""
+    prev_mo = bool(prev_meta.get("masked_only", False))
+    if prev_mo != bool(masked_only):
+        raise SystemExit(f"{out_dir} holds results {'scored masked only' if prev_mo else 'with unmasked rows'}, "
+                         f"this run {'has --masked-only' if masked_only else 'scores unmasked too'}: resuming would "
+                         "give unmasked rows for only some pairs. Use the same choice, --fresh, or another --out.")
 
 
 def build_units(brute_cfg, splits=None, persons=None, segments=None):
@@ -381,6 +398,9 @@ def _git_commit():
 
 
 def cmd_run(a):
+    a.masked_only = bool(getattr(a, "masked_only", False))
+    if a.masked_only and not a.mask:
+        raise SystemExit("--masked-only needs --mask: without a mask there is no masked scoring")
     import sys
     sys.path.insert(0, str(ROOT))
     from config_loader import load_config, absolutize_config_paths
@@ -447,10 +467,11 @@ def cmd_run(a):
             raise SystemExit(f"{out_dir} was run with a different {a.config} (config_sha {prev_sha} != {config_sha}). "
                              "Resuming would mix two parameter sets in one table: pass --fresh to rerun all "
                              "pairs (old CSVs are moved to <out>/old/), or use another --out.")
+        check_mask_mode(prev, a.masked_only, out_dir)
     muc_job = check_muc_predictions(a, methods, mine) if any(m[1] == "muc" for m in methods) else None
     meta = {"commit": commit, "ext": ext, "input_model": input_model, "config": a.config, "config_sha": config_sha,
             "brute": a.brute, "mask": a.mask,
-            "mask_margin_mm": a.mask_margin, "splits": a.split, "methods": a.methods,
+            "mask_margin_mm": a.mask_margin, "masked_only": a.masked_only, "splits": a.split, "methods": a.methods,
             "use_pair_modes": a.use_pair_modes, "units_total": len(units)}
     if path_maps or a.runs_root:   # where inputs / scratch were read from: never changes the numbers
         meta["path_map"], meta["runs_root"] = [f"{o}={n}" for o, n in path_maps], a.runs_root
@@ -512,9 +533,7 @@ def cmd_run(a):
                 vc["paths"]["fused_output_dir"] = str(method_dir / "fused")
                 run_fusion(vc)
                 verify_aotr_execution(vc)
-                for tag, m in (("masked", mask), ("unmasked", None)):
-                    if tag == "masked" and m is None:
-                        continue
+                for tag, m in score_masks(mask, a.masked_only):
                     ec = copy.deepcopy(vc)
                     ec["evaluation"]["identity_mask"] = copy.deepcopy(m)
                     ec["paths"]["evaluation_output_dir"] = str(method_dir / f"eval_{tag}")
@@ -870,6 +889,8 @@ def main():
     r.add_argument("--methods", nargs="+", default=["aotr", "partwise", "naive"])
     r.add_argument("--mask", nargs="+", help="identity-mask JSON(s); omit for unmasked only")
     r.add_argument("--mask-margin", type=float, default=10.0)
+    r.add_argument("--masked-only", action="store_true",
+                   help="score only with the identity mask (no unmasked rows); needs --mask")
     r.add_argument("--use-pair-modes", action="store_true",
                    help="apply fusion.master_protection.pair_modes (hand-picked on Hugging); default off")
     r.add_argument("--keep-per-frame", action="store_true", help="keep per-frame evaluator CSVs")

@@ -1,0 +1,7 @@
+metric,method,pairs,HR1_masked,HR1_unmasked
+pa,convex_l2,5236,3.71,5.58
+pa,naive,5236,12.13,20.19
+pa,adaptive_naive,5236,1.74,2.86
+mpjpe,convex_l2,5218,13.63,15.91
+mpjpe,naive,5218,17.36,28.44
+mpjpe,adaptive_naive,5218,12.76,13.68

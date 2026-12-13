@@ -1,0 +1,20 @@
+% MPJPE theo khớp: biến thể − Convex-L2 (masked, gộp mọi sequence)
+\begin{tabular}{lrrrrrrrrrrrrrr}
+\toprule
+khớp & cặp & Convex-L2 (mm) & w/o 2D-confidence weights & w/o depth-outlier weights & w/o FK bone lengths & w/o temporal term & w/o occlusion weights & w/o root smoothing & w/o SO(3) & w/o reliability priors & λ\_accel=0.25 & λ\_accel=4 & λ\_ori=1 & λ\_ori=16 \\
+\midrule
+cổ (giữa 2 vai) & 5218 & 73.19 & \textbf{+0.58} & \textbf{-0.90} & \textbf{-0.14} & \textbf{+0.10} & \textbf{+1.36} & 0.00 & \textbf{+6.98} & \textbf{+7.25} & -0.02 & \textbf{+0.16} & 0.00 & \textbf{+0.11} \\
+vai trái & 5218 & 79.80 & \textbf{+0.69} & \textbf{-1.23} & \textbf{-0.32} & \textbf{+0.16} & \textbf{+1.23} & 0.00 & \textbf{+7.89} & \textbf{+7.96} & -0.01 & \textbf{+0.15} & +0.01 & \textbf{+0.13} \\
+vai phải & 5218 & 81.91 & \textbf{+0.72} & \textbf{-1.41} & \textbf{-0.18} & \textbf{+0.29} & \textbf{+1.43} & 0.00 & \textbf{+9.34} & \textbf{+9.57} & \textbf{+0.05} & \textbf{+0.10} & -0.03 & \textbf{+0.19} \\
+khuỷu trái & 5218 & 119.96 & \textbf{+1.35} & \textbf{-1.91} & \textbf{+0.83} & \textbf{+0.66} & \textbf{+0.54} & 0.00 & \textbf{+9.54} & \textbf{+11.34} & \textbf{+0.14} & \textbf{+0.08} & +0.01 & \textbf{+0.14} \\
+khuỷu phải & 5218 & 127.58 & \textbf{+1.52} & \textbf{-1.77} & \textbf{+0.55} & \textbf{+0.69} & \textbf{+0.95} & 0.00 & \textbf{+9.84} & \textbf{+11.71} & \textbf{+0.19} & -0.02 & -0.03 & \textbf{+0.17} \\
+cổ tay trái & 5218 & 141.33 & \textbf{+2.50} & \textbf{-2.18} & \textbf{+1.32} & \textbf{+0.78} & \textbf{+0.92} & 0.00 & \textbf{+11.11} & \textbf{+15.80} & \textbf{+0.18} & +0.07 & +0.03 & \textbf{+0.15} \\
+cổ tay phải & 5218 & 148.21 & \textbf{+2.22} & \textbf{-2.19} & \textbf{+1.31} & \textbf{+1.04} & \textbf{+1.92} & 0.00 & \textbf{+12.05} & \textbf{+16.51} & \textbf{+0.32} & \textbf{-0.17} & -0.01 & \textbf{+0.17} \\
+hông trái & 5218 & 49.79 & \textbf{+0.12} & \textbf{-0.33} & \textbf{+0.08} & +0.02 & \textbf{+0.11} & 0.00 & \textbf{+1.82} & \textbf{+1.71} & 0.00 & \textbf{+0.03} & 0.00 & \textbf{+0.03} \\
+hông phải & 5218 & 49.79 & \textbf{+0.12} & \textbf{-0.33} & \textbf{+0.08} & +0.02 & \textbf{+0.11} & 0.00 & \textbf{+1.82} & \textbf{+1.71} & 0.00 & \textbf{+0.03} & 0.00 & \textbf{+0.03} \\
+gối trái & 5218 & 78.75 & \textbf{+0.81} & \textbf{-1.17} & \textbf{+0.41} & \textbf{+0.23} & \textbf{+0.98} & 0.00 & \textbf{+7.25} & \textbf{+8.11} & -0.01 & \textbf{+0.28} & \textbf{-0.04} & \textbf{+0.17} \\
+gối phải & 5218 & 78.95 & \textbf{+1.03} & \textbf{-1.36} & \textbf{+0.42} & \textbf{+0.43} & \textbf{+1.12} & 0.00 & \textbf{+7.24} & \textbf{+9.26} & \textbf{+0.10} & \textbf{+0.09} & -0.01 & \textbf{+0.14} \\
+cổ chân trái & 5218 & 104.94 & \textbf{+1.04} & \textbf{-1.85} & \textbf{+0.97} & \textbf{+0.47} & \textbf{+1.27} & 0.00 & \textbf{+9.98} & \textbf{+10.52} & +0.04 & \textbf{+0.36} & \textbf{-0.07} & \textbf{+0.25} \\
+cổ chân phải & 5218 & 101.40 & \textbf{+1.55} & \textbf{-2.05} & \textbf{+1.05} & \textbf{+0.77} & \textbf{+1.57} & 0.00 & \textbf{+10.85} & \textbf{+12.30} & \textbf{+0.20} & \textbf{+0.14} & \textbf{-0.04} & \textbf{+0.24} \\
+\bottomrule
+\end{tabular}

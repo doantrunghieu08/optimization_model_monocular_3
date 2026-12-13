@@ -1,0 +1,25 @@
+metric,rule,method,masters,delta,ci_lo,ci_hi
+pa,-jitter slave,convex_l2,296,1.021,0.718,1.295
+pa,-jitter slave,naive,296,1.824,1.600,2.033
+pa,-jitter slave,adaptive_naive,296,0.728,0.520,0.917
+pa,ít bất đồng mono,convex_l2,296,-2.392,-2.867,-1.952
+pa,ít bất đồng mono,naive,296,-0.854,-1.189,-0.514
+pa,ít bất đồng mono,adaptive_naive,296,-1.718,-1.939,-1.493
+pa,bất đồng mono,convex_l2,296,-0.512,-1.460,0.331
+pa,bất đồng mono,naive,296,-6.074,-6.946,-5.248
+pa,bất đồng mono,adaptive_naive,296,-0.939,-1.271,-0.653
+pa,conf 2D slave,convex_l2,296,1.629,1.273,2.005
+pa,conf 2D slave,naive,296,2.178,1.946,2.428
+pa,conf 2D slave,adaptive_naive,296,0.836,0.584,1.100
+mpjpe,-jitter slave,convex_l2,296,3.886,2.509,5.471
+mpjpe,-jitter slave,naive,296,1.620,1.429,1.801
+mpjpe,-jitter slave,adaptive_naive,296,0.455,0.283,0.624
+mpjpe,ít bất đồng mono,convex_l2,296,-1.550,-2.957,0.046
+mpjpe,ít bất đồng mono,naive,296,0.048,-0.192,0.299
+mpjpe,ít bất đồng mono,adaptive_naive,296,-0.396,-0.596,-0.186
+mpjpe,bất đồng mono,convex_l2,296,-3.499,-7.052,-0.231
+mpjpe,bất đồng mono,naive,296,-5.318,-5.998,-4.669
+mpjpe,bất đồng mono,adaptive_naive,296,-0.357,-0.601,-0.127
+mpjpe,conf 2D slave,convex_l2,296,4.505,3.016,6.214
+mpjpe,conf 2D slave,naive,296,1.896,1.708,2.100
+mpjpe,conf 2D slave,adaptive_naive,296,0.398,0.204,0.597

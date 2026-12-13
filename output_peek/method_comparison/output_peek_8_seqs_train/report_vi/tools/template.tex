@@ -1,0 +1,128 @@
+% ============================================================
+% BÁO CÁO THỰC NGHIỆM (tiếng Việt, tối đa 2 trang), bản một cột — 2026-12-08
+% Nguồn: output_peek/method_comparison/output_peek_8_seqs_train/analysis/
+%   all_methods_convex_l2/tables/*.md  (Bảng 1, 2: sinh tự động bởi tools/gen_bao_cao.py, đừng sửa số bằng tay)
+%   report_convex_l2.html              (Hình 1 = c1_gain_quantiles, Hình 2 = c2_jitter_ratio; đã cắt chú thích chân hình)
+%   report_convex_l2_0*_grappling2.txt (nhóm tỉ số rung: gộp 8 sequence theo số cặp; khớp n = 1735/1643/1858 của Hình 2)
+% Định dạng: chữ một cột; bảng co theo chiều ngang trang (\resizebox), Δ và KTC xếp hai dòng.
+% Biên dịch: pdflatex (T5 + babel vietnamese, gói vntex của TeX Live). Với XeLaTeX: bỏ inputenc/fontenc, dùng fontspec.
+% Muốn chèn vào bài khác: chép phần giữa \begin{document} và \end{document}, bỏ khối tiêu đề;
+% cần booktabs, graphicx, caption (\captionof) và hai lệnh \method, \ci ở dưới.
+% ============================================================
+\documentclass[10pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T5]{fontenc}
+\usepackage[vietnamese]{babel}
+\usepackage[a4paper,margin=1.7cm]{geometry}
+\usepackage{booktabs,graphicx,amsmath}
+\usepackage{caption}
+\usepackage{titlesec}
+\titlespacing*{\paragraph}{0pt}{4pt plus 1pt minus 1pt}{0.6em}
+\captionsetup{font=small,labelfont=bf,skip=3pt}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\renewcommand{\topfraction}{0.85}
+\renewcommand{\bottomfraction}{0.6}
+\renewcommand{\textfraction}{0.1}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{4}
+\graphicspath{{figures/}}
+\providecommand{\method}{Convex-L2}
+\providecommand{\ci}[1]{{\scriptsize[#1]}}
+\pagestyle{plain}
+
+\begin{document}
+
+\begin{center}
+{\large\bfseries Báo cáo thực nghiệm: \method{} trên 8 sequence held-out của Harmony4D}\\[3pt]
+{\small 001, 004, 005, 008, 010, 012, 014, 016 (grappling2) \,·\, 5.236 cặp camera \,·\, chấm trên frame có danh tính đúng (masked)}
+\end{center}
+
+% Bảng 1 đặt ngay dưới tiêu đề (không trôi), rồi chặn hình nổi lên trên tiêu đề ở trang 1.
+{\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\captionof{table}{Kết quả gộp 8 sequence (masked) trên 5.236 cặp (MPJPE: 5.218, bỏ một camera chính ngoại lai). Sai số tính bằng mm (Accel: mm/frame$^2$), thấp hơn là tốt hơn. $\Delta$ = sai số của baseline $-$ sai số của \method{} trên cùng cặp, dương nghĩa là \method{} tốt hơn; dòng dưới $\Delta$ là KTC 95\% bootstrap theo cụm (sequence, người, camera chính), mọi KTC đều không chứa 0. WG10 (mm, cao hơn là tốt hơn), HR@1 (\%) và HBR tính so với mono. In đậm: tốt nhất trong cột.}
+\label{tab:main}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l ccccc ccccc c}
+\toprule
+& \multicolumn{5}{c}{PA-MPJPE} & \multicolumn{5}{c}{MPJPE} & Accel \\
+\cmidrule(lr){2-6}\cmidrule(lr){7-11}\cmidrule(lr){12-12}
+Phương pháp & Sai số & $\Delta$ & WG10 & HR@1 & HBR & Sai số & $\Delta$ & WG10 & HR@1 & HBR & Sai số \\
+\midrule
+%%T1%%
+\bottomrule
+\end{tabular}%
+}
+\par}
+\suppressfloats[t]
+
+\paragraph{Thiết lập.}
+Chúng tôi đánh giá trên tám sequence vật (grappling2) của Harmony4D. Các sequence này thuộc tập train của Harmony4D nhưng là held-out với \method{}: phương pháp không học tham số nào, và mọi tham số được chọn trên hai sequence dev 003 và 013. Mỗi mẫu là một cặp camera chính--phụ có thứ tự của một người, với đầu vào là hai ước lượng đơn camera (GVHMR). Mọi phương pháp và biến thể có kết quả trên cùng 5.236 cặp (420--760 cặp mỗi sequence). Kết quả chính chỉ chấm trên các frame mà bộ theo vết gán đúng danh tính; identity mask loại 18\% số frame có ground truth.
+
+Ba baseline là phép lấy trung bình (Trung bình), trung bình thích nghi (TB thích nghi) và MUC (AAAI 2025), một phương pháp đa camera không hiệu chỉnh có học, chạy với trọng số đã công bố (huấn luyện trên RICH) và bộ mã hoá SMPLer-X riêng trên ảnh RGB; so sánh với MUC vì vậy là so sánh hai hệ thống. MPJPE trừ pelvis nhưng không căn phép xoay; Accel tính trong hệ camera, gồm cả chuyển động của pelvis. Với mỗi cặp, lợi ích $g$ = sai số mono $-$ sai số sau hợp nhất. Ngoài trung bình MG, chúng tôi báo WG10 (trung bình 10\% cặp có $g$ thấp nhất), HR@1 (tỉ lệ cặp có $g < -1$\,mm) và HBR (tổng hại / tổng lợi), với KTC 95\% bootstrap theo cụm (sequence, người, camera chính), $B = 2000$.
+
+\paragraph{Kết quả chính.}
+Theo Bảng~\ref{tab:main}, \method{} giảm PA-MPJPE từ 58,87 xuống 50,50\,mm (14,2\%) và MPJPE từ 112,47 xuống 98,83\,mm (12,1\%), và có sai số trung bình thấp nhất ở cả ba chỉ số. Mức chênh về PA-MPJPE so với Trung bình, TB thích nghi và MUC là 3,24, 4,16 và 3,58\,mm; về MPJPE là 11,35, 11,98 và 28,09\,mm. \method{} tốt hơn có ý nghĩa cả ba baseline về PA-MPJPE ở 8/8 sequence, và tốt hơn hai baseline trung bình về MPJPE ở 7/8 sequence (ở 005, KTC chứa 0). Theo cặp, nó tốt hơn Trung bình quá 1\,mm ở 61,1\% số cặp và kém hơn ở 10,2\%. MUC có PA-MPJPE thấp hơn mono (54,08\,mm) nhưng làm MPJPE tệ đi quá 1\,mm ở 79,7\% số cặp và có Accel 162,72, vì nó chạy từng frame, không có mô hình thời gian. Chúng tôi chưa đo sai số đơn camera của SMPLer-X, nên chưa tách được phần chênh lệch do đầu vào.
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.6\textwidth]{gain_quantiles.png}
+\caption{Lợi ích theo cặp (mono $-$ hợp nhất, dương là tốt), cặp sắp theo lợi ích; trái: PA-MPJPE, phải: MPJPE. Vùng xám: 10\% cặp kém nhất (WG10). Trục tung cắt ở phân vị 97. convex\_l2 = \method{}, naive = Trung bình, adaptive naive = TB thích nghi.}
+\label{fig:gain}
+\end{figure}
+
+\paragraph{Lợi ích trung bình che mất điều gì.}
+Hình~\ref{fig:gain} sắp các cặp theo lợi ích. Với PA-MPJPE, \method{} làm tệ đi quá 1\,mm ở 3,7\% số cặp, so với 12,1\% của Trung bình và 25,0\% của MUC; TB thích nghi an toàn nhất (1,7\%) nhưng MG chỉ 4,20\,mm, khoảng một nửa của \method{} (8,37\,mm). Với MPJPE, \method{} có MG lớn nhất (13,65 so với 2,29 và 1,66\,mm của hai phép trung bình) nhưng WG10 tệ nhất trong ba phương pháp dùng cùng đầu vào: 10\% cặp kém nhất mất trung bình 19,22\,mm, và đuôi trái xuống dưới $-$300\,mm. Thứ hạng theo MG khác thứ hạng theo WG10 và HR@1 ở cả hai chỉ số, và đảo ngược hoàn toàn theo WG10 của MPJPE: chỉ báo sai số trung bình sẽ che mất phần đuôi này.
+
+\begin{table}[!t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\caption{Ablation (trái: bỏ một thành phần) và độ nhạy (phải: đổi một $\lambda$; mặc định $\lambda_{\mathrm{acc}} = 1$, $\lambda_{\mathrm{ori}} = 4$) trên 5.236 cặp, masked. $\Delta$ = sai số của biến thể $-$ sai số của bản đầy đủ, dương nghĩa là thành phần bị bỏ có ích; in đậm: KTC 95\% bootstrap theo cụm không chứa 0. Hai cột cuối mỗi bảng: WG10 (mm) và HR@1 (\%) của MPJPE so với mono.}
+\label{tab:abl}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}[t]{l ccc cc}
+\toprule
+& \multicolumn{3}{c}{$\Delta$ so với bản đầy đủ ($+$ = có ích)} & \multicolumn{2}{c}{MPJPE} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}
+Biến thể & PA-MPJPE & MPJPE & Accel & WG10 & HR@1 \\
+\midrule
+%%T2A%%
+\bottomrule
+\end{tabular}\hspace{12pt}%
+\begin{tabular}[t]{l ccc cc}
+\toprule
+& \multicolumn{3}{c}{$\Delta$ so với mặc định ($+$ = mặc định tốt hơn)} & \multicolumn{2}{c}{MPJPE} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}
+Độ nhạy & PA-MPJPE & MPJPE & Accel & WG10 & HR@1 \\
+\midrule
+%%T2S%%
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Ablation và độ nhạy.}
+Trong Bảng~\ref{tab:abl}, $\Delta$ dương nghĩa là bỏ thành phần đó làm sai số tăng, tức thành phần đó có ích. Các prior tin cậy, xét chung, có tác dụng lớn nhất: bỏ cả ba làm PA-MPJPE tăng 2,62\,mm (KTC $[2{,}32;\ 2{,}92]$), MPJPE tăng 10,29\,mm, HR@1 của PA-MPJPE lên 12,2\% (ngang Trung bình) và WG10 của MPJPE xuống $-$51,19\,mm. Riêng lẻ, độ tin cậy 2D có ích ở cả hai chỉ số, trọng số che khuất chỉ có ích ở MPJPE, và tác dụng không cộng dồn: tổng ba mức chênh riêng lẻ của PA-MPJPE chỉ là 0,22\,mm.
+
+Ngoại lệ là cờ độ sâu bất thường, có hại dù nhỏ: bỏ nó làm PA-MPJPE giảm 0,22\,mm và MPJPE giảm 1,55\,mm (KTC $[0{,}97;\ 2{,}29]$), WG10 cải thiện từ $-$19,22 lên $-$11,25\,mm và HBR giảm từ 0,128 xuống 0,071. Bỏ bước ước lượng hướng tĩnh không đổi PA-MPJPE nhưng làm MPJPE tăng 9,11\,mm (KTC $[6{,}50;\ 11{,}73]$) và HR@1 tăng từ 13,6 lên 18,6\%, đổi lại WG10 tốt hơn ($-$9,06\,mm). Hai kết quả gợi ý cùng một cơ chế, dù chưa được kiểm tra theo từng cặp: cờ độ sâu, tính từ độ sâu gốc (một đại lượng tịnh tiến), nhân mọi khớp của camera bị đánh dấu với 0,05; khi đó là camera chính, bước hướng tĩnh lấy hướng toàn thân gần như hoàn toàn từ camera phụ. Cấu hình mặc định được cố định trên dev và không đổi theo kết quả này.
+
+Chiếu FK giữ độ dài xương của camera chính (bỏ nó: MBLE tăng 2,17\,mm). Bỏ FK hay bỏ số hạng gia tốc làm PA-MPJPE và MPJPE tăng có ý nghĩa nhưng dưới 0,5\,mm. 97\% mức giảm Accel so với mono đến từ bước làm mượt quỹ đạo gốc (bỏ riêng bước này, Accel về 45,31 so với 46,05 của mono), nên chúng tôi không coi đó là tác dụng của camera phụ. Phương pháp ít nhạy với trọng số: đổi $\lambda_{\mathrm{acc}}$ 16 lần (0,25--4) làm PA-MPJPE và MPJPE đổi không quá 0,23\,mm, chỉ Accel đổi đáng kể (27,10 đến 16,99); $\lambda_{\mathrm{ori}}$ trong khoảng 1--16 đổi MPJPE không quá 0,17\,mm.
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.6\textwidth]{jitter_ratio.png}
+\caption{Tỉ số rung $r$ (độ rung ước lượng phụ / ước lượng chính, không cần ground truth). Trái: tỉ lệ cặp có PA-MPJPE tệ đi; phải: lợi ích PA-MPJPE trung bình (mm). Thanh: KTC 95\% bootstrap theo cụm (người, camera chính).}
+\label{fig:jitter}
+\end{figure}
+
+\paragraph{Tín hiệu trước hợp nhất.}
+Tỉ số rung $r$ tính được trước khi hợp nhất, không cần ground truth (Hình~\ref{fig:jitter}). Ở 1.858 cặp có $r \ge 1{,}2$ (35\% số cặp), Trung bình làm PA-MPJPE tệ đi ở 33,6\% số cặp và lợi ích chỉ còn 1,36\,mm, so với 9,5\% và 4,74\,mm của \method{}. Ở 1.735 cặp có $r < 0{,}8$, cả ba phương pháp chỉ làm tệ đi 2,7--3,4\% số cặp và \method{} đạt lợi ích 14,62\,mm. Khi chọn camera phụ cho mỗi camera chính, chọn camera rung ít nhất tốt hơn chọn ngẫu nhiên 1,02\,mm PA-MPJPE (KTC theo camera chính $[0{,}72;\ 1{,}29]$) và 3,89\,mm MPJPE với \method{}; chọn camera có độ tin cậy 2D cao nhất tốt hơn 1,63 và 4,50\,mm. Chọn theo mức bất đồng giữa hai ước lượng mono, theo cả hai chiều, không tốt hơn chọn ngẫu nhiên ở trường hợp nào.
+
+\paragraph{Độ bền trước lỗi danh tính.}
+Khi chấm trên mọi frame, kể cả frame bị tráo danh tính, HR@1 của PA-MPJPE tăng từ 12,1 lên 20,2\% với Trung bình và từ 25,0 lên 27,7\% với MUC, nhưng chỉ từ 3,7 lên 5,6\% với \method{}. Lợi ích MPJPE trung bình của \method{} là 28,10\,mm, so với 0,89 và 1,42\,mm của hai phép trung bình và $-$10,41\,mm của MUC.
+
+\end{document}

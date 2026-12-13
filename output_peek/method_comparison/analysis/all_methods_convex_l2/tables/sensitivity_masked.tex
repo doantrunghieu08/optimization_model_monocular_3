@@ -1,0 +1,14 @@
+% Độ nhạy theo λ của Convex-L2 (masked, gộp mọi sequence)
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+tham số & giá trị & × mặc định & PA-MPJPE & Δ PA-MPJPE [CI95] & MPJPE & Δ MPJPE [CI95] & Accel & Δ Accel [CI95] & cặp \\
+\midrule
+λ\_accel (gia tốc D2 của khớp và gốc) & 0 & ×0 & 50.58 & \textbf{+0.08 [+0.04, +0.11]} & 99.27 & \textbf{+0.45 [+0.35, +0.55]} & 47.90 & \textbf{+27.01 [+24.05, +30.40]} & 5236 \\
+λ\_accel (gia tốc D2 của khớp và gốc) & 0.25 & ×0.25 & 50.48 & \textbf{-0.02 [-0.03, -0.00]} & 98.91 & \textbf{+0.09 [+0.06, +0.12]} & 27.10 & \textbf{+6.21 [+5.44, +7.10]} & 5236 \\
+λ\_accel (gia tốc D2 của khớp và gốc) & 1 (mặc định) & ×1 & 50.50 & 0 & 98.83 & 0 & 20.89 & 0 & 5236 \\
+λ\_accel (gia tốc D2 của khớp và gốc) & 4 & ×4 & 50.73 & \textbf{+0.23 [+0.20, +0.26]} & 98.94 & \textbf{+0.12 [+0.08, +0.16]} & 16.99 & \textbf{-3.90 [-4.56, -3.34]} & 5236 \\
+λ\_ori (gia tốc hướng SO(3)) & 1 & ×0.25 & 50.50 & +0.00 [+0.00, +0.00] & 98.81 & -0.01 [-0.04, +0.01] & 20.94 & \textbf{+0.05 [+0.04, +0.07]} & 5236 \\
+λ\_ori (gia tốc hướng SO(3)) & 4 (mặc định) & ×1 & 50.50 & 0 & 98.83 & 0 & 20.89 & 0 & 5236 \\
+λ\_ori (gia tốc hướng SO(3)) & 16 & ×4 & 50.50 & +0.00 [+0.00, +0.00] & 99.00 & \textbf{+0.17 [+0.12, +0.22]} & 20.89 & -0.00 [-0.02, +0.01] & 5236 \\
+\bottomrule
+\end{tabular}

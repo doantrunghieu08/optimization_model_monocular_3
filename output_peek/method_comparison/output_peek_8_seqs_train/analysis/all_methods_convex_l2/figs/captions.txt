@@ -1,0 +1,9 @@
+abs_pooled: Mean error of every method on the 5236 pairs all methods share; dashed: monocular input.
+per_sequence_pa: PA-MPJPE per sequence (pairs with every method present in that sequence); bar: monocular input.
+ecdf_gain_pa: Distribution of the PA-MPJPE gain over the monocular input on 5236 common pairs; legend: share of pairs made worse by more than 1 mm.
+h2h_forest: Head-to-head difference with 95% cluster-bootstrap CI, on the pairs both methods share.
+ablation_forest: Ablation of Convex-L2 on the pairs each variant shares with the full method, 95% cluster-bootstrap CI; filled: the CI excludes 0. MBLE and Accel show the parts that act only on bone lengths (FK projection) or on the root trajectory.
+sensitivity_lambda: Each weight of Convex-L2 varied alone around its default (orange), others fixed; pairs that have every value of that weight; 95% cluster-bootstrap CI, filled: the CI excludes 0. A value of 0 switches the term off (the ablation).
+joints_abs: Per-joint error, pooled over sequences on the pairs every compared method shares (about 5236 pairs); bar: monocular input. Neck is the mid-shoulder point, reported only.
+joints_variants: Per-joint change when one component of Convex-L2 is removed (ablation) or one weight is changed (λ columns), on the pairs that have the full method and every variant; * = 95% cluster-bootstrap CI excludes 0; |Δ| < 0.05 mm is shown as 0.
+scatter_muc: Per-pair PA-MPJPE, Convex-L2 vs MUC; below the diagonal = Convex-L2 better (margin 1 mm).

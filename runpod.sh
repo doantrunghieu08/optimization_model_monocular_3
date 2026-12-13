@@ -36,8 +36,19 @@ fi
 
 if ! "$PY" -c "import torch, smplx, gdown, yaml, pandas, scipy, cv2, trimesh" 2>/dev/null; then
   echo "[RunPod] Installing Python dependencies into $PY ..."
-  "$PY" -m pip install -q --no-build-isolation chumpy || true
-  "$PY" -m pip install -q -r requirements.txt PyYAML gdown pandas openpyxl "numpy<2.3"
+  # pip cache would double the use of the 5 GB container disk; set PIP_CACHE_DIR (e.g. on the volume) to keep one
+  PIP=("$PY" -m pip install -q)
+  [ -z "${PIP_CACHE_DIR:-}" ] && PIP+=(--no-cache-dir)
+  # no GPU and no torch yet: CPU wheels (~0.2 GB). PyPI's default Linux torch is the CUDA build with nvidia-* libs
+  # (~3-4 GB download, more installed), which does not fit a 5 GB container disk. torchvision too, or ultralytics
+  # would pull the CUDA torch back in through it.
+  if ! "$PY" -c "import torch" 2>/dev/null && ! command -v nvidia-smi >/dev/null 2>&1; then
+    echo "[RunPod] no GPU: installing CPU-only torch + torchvision"
+    "${PIP[@]}" torch torchvision --index-url "${TORCH_CPU_INDEX:-https://download.pytorch.org/whl/cpu}"
+  fi
+  "${PIP[@]}" --no-build-isolation chumpy || true
+  "${PIP[@]}" -r requirements.txt PyYAML gdown pandas openpyxl "numpy<2.3"
+  df -h "$(dirname "$TARGET_VENV")" | tail -1 | awk '{print "[RunPod] container disk after install: " $3 " used, " $4 " free"}'
 fi
 
 SMPL="$REPO/models/SMPL_NEUTRAL.pkl"

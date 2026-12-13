@@ -1,0 +1,187 @@
+[đầu vào] GVHMR
+
+================ 004_grappling2  (/workspace-2/optimization_model_monocular_3/output_peek/method_comparison/004_grappling2_all_ext): 760 cặp đủ 3 phương pháp
+
+### C1 — 004_grappling2
+  PA     n=760 cặp, mono 61.25
+    method               MG    WG10    HR@0    HR@1     HBR
+    convex_l2         +9.51   +0.32    3.0%    1.7%   0.004
+    naive             +5.12   -7.07   19.2%   14.1%   0.135
+    adaptive_naive    +4.04   -0.25    4.7%    1.8%   0.010
+    convex_l2 − naive           ΔMG +4.38 [+3.32,+5.77]*   ΔWG10 +7.38 [+6.33,+8.49]*   ΔHR@1 -12.4 [-15.1,-9.6]*
+    convex_l2 − adaptive_naive  ΔMG +5.47 [+2.70,+8.94]*   ΔWG10 +0.57 [+0.20,+1.10]*   ΔHR@1 -0.1 [-0.7,+0.4]
+    cặp PA hỏng: chỉ convex_l2 2, chỉ naive 125
+    cặp PA hỏng: chỉ convex_l2 5, chỉ adaptive_naive 18
+  MPJPE  n=760 cặp, mono 115.00
+    method               MG    WG10    HR@0    HR@1     HBR
+    convex_l2        +18.85   -1.53    8.3%    5.7%   0.008
+    naive             +2.16   -6.96   27.0%   21.3%   0.305
+    adaptive_naive    +1.45   -2.43   31.8%   16.1%   0.217
+    convex_l2 − naive           ΔMG +16.69 [+8.92,+27.20]*   ΔWG10 +5.44 [+3.88,+7.30]*   ΔHR@1 -15.7 [-20.4,-11.6]*
+    convex_l2 − adaptive_naive  ΔMG +17.39 [+9.28,+28.10]*   ΔWG10 +0.90 [-0.48,+2.57]    ΔHR@1 -10.4 [-17.1,-3.9]*
+  MBLE   n=760 cặp, mono 33.86
+    method               MG    WG10    HR@0    HR@1     HBR
+    convex_l2         +0.00   +0.00    0.0%    0.0%     N/A
+    naive             +0.00   +0.00    0.0%    0.0%     N/A
+    adaptive_naive    +0.00   +0.00    0.0%    0.0%     N/A
+  ACCEL  n=760 cặp, mono 40.56
+    method               MG    WG10    HR@0    HR@1     HBR
+    convex_l2        +22.20  +10.35    0.1%    0.1%   0.000
+    naive            +19.47   +7.25    0.4%    0.4%   0.003
+    adaptive_naive    +9.82   +3.98    0.3%    0.0%   0.000
+    (* = có ý nghĩa, CI95 bootstrap theo cụm (person, master) không chứa 0, cùng chiều có lợi cho convex_l2; (-)/(+) = có ý nghĩa nhưng ngược chiều)
+
+### C2 — 004_grappling2: 760 cặp có đặc trưng, 40 master
+  PA: chọn 1 slave cho mỗi master (gain trung bình trên các master)
+    method          ngẫu nhiên  oracle             -jitter slave          ít bất đồng mono             bất đồng mono             conf 2D slave
+    convex_l2            +9.51  +15.91  +10.53 (+16%, hỏng 0/40)   +6.07 (-54%, hỏng 3/40)  +10.42 (+14%, hỏng 0/40)  +10.94 (+22%, hỏng 0/40)
+    naive                +5.12  +10.59   +7.09 (+36%, hỏng 1/40)   +4.04 (-20%, hỏng 5/40)  -0.92 (-111%, hỏng 17/40)   +7.71 (+47%, hỏng 0/40)
+    adaptive_naive       +4.04   +7.59   +4.70 (+18%, hỏng 0/40)   +2.28 (-50%, hỏng 3/40)   +2.77 (-36%, hỏng 0/40)   +5.10 (+30%, hỏng 1/40)
+    Δ = gain luật − gain chọn ngẫu nhiên (mm), CI95 bootstrap theo master; * = luật tốt hơn ngẫu nhiên, (-) = kém hơn:
+    convex_l2                             +1.02 [+0.55,+1.48]*      -3.43 [-4.77,-2.21](-)    +0.91 [-1.07,+3.21]       +1.44 [+0.79,+2.05]*  
+    naive                                 +1.96 [+1.59,+2.30]*      -1.08 [-2.12,-0.12](-)    -6.04 [-8.49,-3.69](-)    +2.58 [+2.15,+3.01]*  
+    adaptive_naive                        +0.65 [+0.20,+1.07]*      -1.76 [-2.65,-1.01](-)    -1.27 [-2.04,-0.56](-)    +1.06 [+0.46,+1.66]*  
+    Spearman trong cùng master (-jitter slave, gain convex_l2) = +0.00
+  MPJPE: chọn 1 slave cho mỗi master (gain trung bình trên các master)
+    method          ngẫu nhiên  oracle             -jitter slave          ít bất đồng mono             bất đồng mono             conf 2D slave
+    convex_l2           +18.85  +30.97  +23.89 (+42%, hỏng 0/40)  +14.18 (-38%, hỏng 5/40)  +21.49 (+22%, hỏng 4/40)  +22.85 (+33%, hỏng 1/40)
+    naive                +2.16   +6.23   +4.36 (+54%, hỏng 1/40)    +2.07 (-2%, hỏng 8/40)  -3.30 (-134%, hỏng 21/40)   +4.84 (+66%, hỏng 0/40)
+    adaptive_naive       +1.45   +4.34  +1.98 (+18%, hỏng 10/40)  +1.09 (-12%, hỏng 10/40)  +0.83 (-22%, hỏng 11/40)   +2.36 (+32%, hỏng 8/40)
+    Δ = gain luật − gain chọn ngẫu nhiên (mm), CI95 bootstrap theo master; * = luật tốt hơn ngẫu nhiên, (-) = kém hơn:
+    convex_l2                             +5.05 [+3.93,+6.16]*      -4.67 [-7.24,-2.38](-)    +2.64 [-2.36,+8.64]       +4.00 [+2.79,+5.19]*  
+    naive                                 +2.20 [+1.90,+2.48]*      -0.08 [-0.80,+0.56]       -5.46 [-7.50,-3.52](-)    +2.68 [+2.34,+3.02]*  
+    adaptive_naive                        +0.52 [+0.15,+0.90]*      -0.36 [-0.95,+0.17]       -0.62 [-1.11,-0.13](-)    +0.91 [+0.47,+1.35]*  
+    Spearman trong cùng master (-jitter slave, gain convex_l2) = +0.19
+  Luật tỉ lệ jitter r = jitter_slave / jitter_master  (tỉ lệ cặp PA hỏng [CI95 theo cụm (person, master)])
+    r < 0.8        n= 282  convex_l2 hỏng   0.4% [ 0.0, 1.1] gain +15.27  naive hỏng   6.0% [ 1.7,11.6] gain +9.39  adaptive_naive hỏng   3.9% [ 1.2, 7.3] gain +3.33
+    0.8 ≤ r < 1.2  n= 186  convex_l2 hỏng   4.3% [ 1.0, 8.2] gain +6.11  naive hỏng  14.5% [ 8.9,21.0] gain +4.22  adaptive_naive hỏng   5.9% [ 2.1,10.3] gain +4.23
+    r ≥ 1.2        n= 292  convex_l2 hỏng   4.8% [ 2.0, 8.2] gain +6.10  naive hỏng  34.9% [28.9,41.4] gain +1.58  adaptive_naive hỏng   4.8% [ 2.2, 7.6] gain +4.60
+
+### C3a — 004_grappling2: thứ hạng theo từng chỉ số (1 = tốt nhất)
+  PA     MG: convex_l2 > naive > adaptive_naive | WG10: convex_l2 > adaptive_naive > naive | HR1: convex_l2 > adaptive_naive > naive | HBR: convex_l2 > adaptive_naive > naive   <== MG và WG10 xếp hạng KHÁC nhau
+  MPJPE  MG: convex_l2 > naive > adaptive_naive | WG10: convex_l2 > adaptive_naive > naive | HR1: convex_l2 > adaptive_naive > naive | HBR: convex_l2 > adaptive_naive > naive   <== MG và WG10 xếp hạng KHÁC nhau
+
+### C1-J — 004_grappling2: theo khớp (mono = sai số GVHMR mm; gain = mono − fused, > 0 là tốt hơn; neck = trung điểm 2 vai, không tính vào trung bình chính)
+  PA
+    joint              n    mono  convex   naive   adapt     HR1 a/n/ad %       Δ vs naive      Δ vs adapt
+    neck             760    28.8   +4.00   +2.41   +1.81   5.5/14.7/ 5.9    +1.58*          +2.18*      
+    left_shoulder    760    44.7   +3.95   +2.47   +2.06  13.2/20.8/14.1    +1.48*          +1.90*      
+    right_shoulder   760    49.5   +2.87   +2.21   +1.39  17.9/16.8/16.4    +0.66*          +1.48*      
+    left_elbow       760    84.8  +11.08   +5.86   +4.60  17.0/26.4/19.5    +5.23*          +6.48*      
+    right_elbow      760    75.1  +10.87   +4.91   +4.25  20.0/31.2/22.0    +5.95*          +6.62*      
+    left_wrist       760   103.1  +23.91  +12.65  +12.49   7.5/22.6/12.5   +11.27*         +11.43*      
+    right_wrist      760   106.7  +24.71  +11.16  +10.34   6.2/24.3/12.6   +13.56*         +14.38*      
+    left_hip         760    78.5   +6.24   +2.76   +1.72  20.9/22.8/23.7    +3.48*          +4.52*      
+    right_hip        760    74.9   +6.50   +2.49   +1.65  14.9/21.8/20.4    +4.00*          +4.85*      
+    left_knee        760    52.2   +9.43   +4.16   +3.22  17.6/29.5/20.3    +5.27*          +6.21*      
+    right_knee       760    43.5  +10.53   +4.68   +3.15   7.9/21.8/11.8    +5.86*          +7.38*      
+    left_ankle       760    63.7  +11.86   +6.89   +3.96   8.6/20.7/12.4    +4.97*          +7.90*      
+    right_ankle      760    67.8  +13.71   +7.37   +4.88   9.3/20.9/15.3    +6.34*          +8.83*      
+  MPJPE
+    joint              n    mono  convex   naive   adapt     HR1 a/n/ad %       Δ vs naive      Δ vs adapt
+    neck             760    84.7  +13.83   -0.35   -0.24  13.2/32.0/24.7   +14.18*         +14.07*      
+    left_shoulder    760    92.4  +12.38   -0.54   -0.28  16.1/37.9/30.7   +12.91*         +12.66*      
+    right_shoulder   760    99.3  +17.96   +0.39   -0.09   9.7/34.3/19.5   +17.56*         +18.04*      
+    left_elbow       760   153.2  +22.07   +4.31   +4.28  14.2/30.8/27.1   +17.76*         +17.80*      
+    right_elbow      760   150.0  +22.37   +3.17   +3.60  13.7/35.8/27.4   +19.20*         +18.77*      
+    left_wrist       760   179.7  +35.44   +9.35  +10.84   9.5/29.9/22.2   +26.09*         +24.60*      
+    right_wrist      760   181.7  +36.64   +7.92   +8.82   7.0/29.3/19.2   +28.71*         +27.82*      
+    left_hip         760    50.9   +2.25   +0.00   -0.08   5.0/15.3/ 5.8    +2.24*          +2.33*      
+    right_hip        760    50.9   +2.25   +0.00   -0.08   5.0/15.3/ 5.8    +2.24*          +2.33*      
+    left_knee        760    91.3  +13.89   +1.10   +0.17  14.1/30.7/38.9   +12.80*         +13.72*      
+    right_knee       760    85.6  +12.99   +1.21   -1.79  14.6/34.6/51.4   +11.78*         +14.78*      
+    left_ankle       760   118.2  +18.68   +0.95   -1.77  12.9/35.9/53.0   +17.74*         +20.46*      
+    right_ankle      760   110.5  +16.54   -0.05   -4.54  21.2/43.6/63.8   +16.58*         +21.08*      
+    (Δ = gain convex_l2 − gain baseline, mm; * = CI95 bootstrap theo cụm (person, master) > 0, (-) = < 0)
+
+### ABLATION — 004_grappling2: biến thể so với convex_l2 đầy đủ (Δ = biến thể − convex_l2; Δ MG < 0 = thành phần bị bỏ có ích)
+  PA
+    biến thể                                        n      MG    WG10   HR@1                 ΔMG [CI95]    ΔWG10   ΔHR@1
+    convex_l2@conf_2d_power=0                     760   +8.97   -0.75   2.9%     -0.54 [ -0.80, -0.35]*      -1.07   +1.2%
+    convex_l2@depth_outlier_weight=1.0            760   +9.56   +0.27   2.0%     +0.05 [ +0.00, +0.11](+)    -0.05   +0.3%
+    convex_l2@fk_project=false                    760   +9.32   +0.16   1.7%     -0.18 [ -0.25, -0.11]*      -0.15   +0.0%
+    convex_l2@lambda_accel=0                      760   +9.43   +0.20   1.8%     -0.07 [ -0.11, -0.03]*      -0.12   +0.1%
+    convex_l2@occluded_joint_weight=1.0           760   +9.24   -0.32   2.8%     -0.26 [ -0.41, -0.12]*      -0.64   +1.1%
+    convex_l2@smooth_root=false                   760   +9.51   +0.32   1.7%     +0.00 [ +0.00, +0.00]       +0.00   +0.0%
+    convex_l2@static_orientation=false            760   +9.51   +0.32   1.7%     +0.00 [ +0.00, +0.00]       +0.00   +0.0%
+    convex_l2@use_prior=false                     760   +5.80   -7.25  14.2%     -3.70 [ -4.71, -2.92]*      -7.57  +12.5%
+  MPJPE
+    biến thể                                        n      MG    WG10   HR@1                 ΔMG [CI95]    ΔWG10   ΔHR@1
+    convex_l2@conf_2d_power=0                     760  +17.34   -6.15   8.2%     -1.51 [ -2.37, -0.79]*      -4.63   +2.5%
+    convex_l2@depth_outlier_weight=1.0            760  +19.09   -1.35   4.9%     +0.25 [ +0.14, +0.37](+)    +0.18   -0.8%
+    convex_l2@fk_project=false                    760  +18.51   -1.96   7.1%     -0.34 [ -0.41, -0.26]*      -0.43   +1.4%
+    convex_l2@lambda_accel=0                      760  +18.36   -1.71   6.1%     -0.48 [ -0.83, -0.27]*      -0.19   +0.4%
+    convex_l2@occluded_joint_weight=1.0           760  +17.41   -2.90   8.7%     -1.44 [ -1.89, -1.02]*      -1.37   +3.0%
+    convex_l2@smooth_root=false                   760  +18.85   -1.53   5.7%     +0.00 [ +0.00, +0.00]       +0.00   +0.0%
+    convex_l2@static_orientation=false            760   +6.84   -3.24  10.4%    -12.00 [-22.63, -4.54]*      -1.71   +4.7%
+    convex_l2@use_prior=false                     760   +4.26  -51.90  26.8%    -14.59 [-20.18,-10.36]*     -50.37  +21.2%
+  MBLE
+    biến thể                                        n      MG    WG10   HR@1                 ΔMG [CI95]    ΔWG10   ΔHR@1
+    convex_l2@conf_2d_power=0                     760   +0.00   +0.00   0.0%     +0.00 [ +0.00, +0.00]       +0.00   +0.0%
+    convex_l2@depth_outlier_weight=1.0            760   +0.00   +0.00   0.0%     +0.00 [ +0.00, +0.00]       +0.00   +0.0%
+    convex_l2@fk_project=false                    760   -1.72   -4.08  74.2%     -1.72 [ -1.94, -1.53]*      -4.08  +74.2%
+    convex_l2@lambda_accel=0                      760   +0.00   +0.00   0.0%     +0.00 [ +0.00, +0.00]       +0.00   +0.0%
+    convex_l2@occluded_joint_weight=1.0           760   +0.00   +0.00   0.0%     +0.00 [ +0.00, +0.00]       +0.00   +0.0%
+    convex_l2@smooth_root=false                   760   +0.00   +0.00   0.0%     +0.00 [ +0.00, +0.00]       +0.00   +0.0%
+    convex_l2@static_orientation=false            760   +0.00   +0.00   0.0%     +0.00 [ +0.00, +0.00]       +0.00   +0.0%
+    convex_l2@use_prior=false                     760   +0.00   +0.00   0.0%     +0.00 [ +0.00, +0.00]       +0.00   +0.0%
+  ACCEL
+    biến thể                                        n      MG    WG10   HR@1                 ΔMG [CI95]    ΔWG10   ΔHR@1
+    convex_l2@conf_2d_power=0                     760  +22.12  +10.07   0.1%     -0.08 [ -0.13, -0.04]*      -0.27   +0.0%
+    convex_l2@depth_outlier_weight=1.0            760  +22.21  +10.35   0.1%     +0.01 [ +0.00, +0.01](+)    +0.01   +0.0%
+    convex_l2@fk_project=false                    760  +22.21  +10.39   0.1%     +0.02 [ +0.01, +0.03](+)    +0.05   +0.0%
+    convex_l2@lambda_accel=0                      760   -1.57   -4.49  61.2%    -23.76 [-31.57,-18.09]*     -14.83  +61.1%
+    convex_l2@occluded_joint_weight=1.0           760  +22.25  +10.41   0.1%     +0.05 [ +0.04, +0.07](+)    +0.07   +0.0%
+    convex_l2@smooth_root=false                   760   +0.75   -0.02   0.0%    -21.45 [-28.78,-16.06]*     -10.37   -0.1%
+    convex_l2@static_orientation=false            760  +22.08  +10.29   0.1%     -0.11 [ -0.19, -0.06]*      -0.05   +0.0%
+    convex_l2@use_prior=false                     760  +21.17   +5.68   0.9%     -1.03 [ -1.59, -0.58]*      -4.67   +0.8%
+    (* = CI95 bootstrap cụm (person, master) < 0: bỏ thành phần làm kém đi có ý nghĩa; (+) = > 0: bỏ đi lại tốt hơn)
+      convex_l2@conf_2d_power=0: − trọng số confidence 2D
+      convex_l2@depth_outlier_weight=1.0: − hạ trọng số frame nổ depth
+      convex_l2@fk_project=false: − chiếu FK theo chiều dài xương Master (đổi MBLE)
+      convex_l2@lambda_accel=0: − làm mượt gia tốc D2 (kéo theo tắt làm mượt gốc)
+      convex_l2@occluded_joint_weight=1.0: − hạ trọng số khớp bị che (mesh)
+      convex_l2@smooth_root=false: − làm mượt quỹ đạo gốc (chỉ đổi Accel)
+      convex_l2@static_orientation=false: − hướng toàn cục SO(3) tách rời (R_cam tĩnh)
+      convex_l2@use_prior=false: − mọi prior tin cậy (aM = aS = 1)
+
+### MASKED vs UNMASKED — 004_grappling2
+  PA n=760 cặp có cả 2 bản; mono masked 61.25 | unmasked 69.76 mm
+    method             MG m    MG u  WG10 m  WG10 u  HR@1 m  HR@1 u
+    convex_l2         +9.51  +15.80   +0.32   -0.77    1.7%    2.9%
+    naive             +5.12   +5.72   -7.07  -19.81   14.1%   24.6%
+    adaptive_naive    +4.04   +3.54   -0.25   -0.30    1.8%    1.8%
+    unmasked convex_l2 − naive           ΔMG +10.07 [+8.04,+12.31]*   ΔWG10 +19.05 [+16.61,+21.55]*   ΔHR@1 -21.7 [-25.7,-17.8]*   (masked ΔMG +4.38)
+    unmasked convex_l2 − adaptive_naive  ΔMG +12.26 [+6.70,+18.19]*   ΔWG10 -0.47 [-1.29,+0.38]    ΔHR@1 +1.1 [+0.3,+2.0](+) (masked ΔMG +5.47)
+  MPJPE n=760 cặp có cả 2 bản; mono masked 115.00 | unmasked 144.77 mm
+    method             MG m    MG u  WG10 m  WG10 u  HR@1 m  HR@1 u
+    convex_l2        +18.85  +42.88   -1.53   -2.34    5.7%    5.0%
+    naive             +2.16   +0.33   -6.96  -17.91   21.3%   31.3%
+    adaptive_naive    +1.45   +1.29   -2.43   -2.29   16.1%   14.5%
+    unmasked convex_l2 − naive           ΔMG +42.55 [+25.81,+61.24]*   ΔWG10 +15.57 [+13.32,+17.80]*   ΔHR@1 -26.3 [-31.7,-21.4]*   (masked ΔMG +16.69)
+    unmasked convex_l2 − adaptive_naive  ΔMG +41.58 [+24.21,+61.36]*   ΔWG10 -0.06 [-2.28,+2.29]    ΔHR@1 -9.5 [-15.4,-3.6]*   (masked ΔMG +17.39)
+    (m = masked, u = unmasked; gain > 0 = fusion tốt hơn mono; CI95 bootstrap theo cụm (person, master); * = convex_l2 tốt hơn có ý nghĩa; kết luận vững nếu dấu Δ giữ nguyên khi bỏ mask)
+
+### ĐỘ PHỦ FRAME — 004_grappling2
+                        cặp  GT/cặp |  sót@M% sót@cặp%   mask%   chấm% chấm min% | mask/cặp2track% frame chấm/cặp
+  aria01                380   181.0 |     0.0      0.0    11.6    88.4      54.1 |            11.6          160.0
+  aria02                380   181.0 |     0.0      0.0    17.9    82.1      23.8 |            17.9          148.7
+  tất cả                760   181.0 |     0.0      0.0    14.7    85.3      23.8 |            14.7          154.3
+  (% của frame GT; sót@M = track master không có người, sót@cặp = master HOẶC slave không có,
+   mask = bị identity mask loại, chấm = được tính MPJPE/PA = 100 - sót@cặp - mask.
+   N/A = kết quả từ runner bản cũ, chưa có cột coverage: chỉ biết mask/cặp2track và số frame chấm.)
+
+================ ĐỘ PHỦ (cặp thiếu chỉ bị bỏ, không làm hỏng sequence)
+  004_grappling2      760/ 760 cặp (100%)
+
+### ĐỘ PHỦ FRAME — theo sequence, GỘP và MACRO
+                        cặp  GT/cặp |  sót@M% sót@cặp%   mask%   chấm% chấm min% | mask/cặp2track% frame chấm/cặp
+  004_grappling2        760   181.0 |     0.0      0.0    14.7    85.3      23.8 |            14.7          154.3
+  (% của frame GT; sót@M = track master không có người, sót@cặp = master HOẶC slave không có,
+   mask = bị identity mask loại, chấm = được tính MPJPE/PA = 100 - sót@cặp - mask.
+   N/A = kết quả từ runner bản cũ, chưa có cột coverage: chỉ biết mask/cặp2track và số frame chấm.)
+
+### Theo sequence: sai số tuyệt đối (mm), thấp hơn = tốt hơn
+  sequence              n |                 PA                 |               MPJPE                |                MBLE                |               ACCEL                
+                          |     mono   convex    naive    adapt|     mono   convex    naive    adapt|     mono   convex    naive    adapt|     mono   convex    naive    adapt
+  004_grappling2      760 |    61.25    51.75    56.13    57.21|   115.00    96.15   112.84   113.55|    33.86    33.86    33.86    33.86|    40.56    18.36    21.09    30.74

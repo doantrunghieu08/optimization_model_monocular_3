@@ -60,6 +60,9 @@ thư mục riêng output_gvhmr/method_comparison_nodepth/<seq>_convex_nodepth_ex
 biến thể ablation convex_l2@depth_outlier_weight=1.0 trùng với convex_l2 nên bị bỏ. naive / adaptive_naive không dùng
 cờ này (chạy lại cho đủ bộ so sánh trong cùng thư mục). Gộp với MUC: run_c123.py --disable-depth-flag.
   nohup venv311/bin/python run_gvhmr_pipeline.py --seq '0*_grappling2' --disable-depth-flag --stop-pod > logs.out 2>&1 &
+--masked-only: mỗi cặp chỉ chấm masked (kết quả chính), bỏ lần chấm unmasked. Fusion vẫn chạy một lần mỗi cặp nên chỉ
+bớt phần chấm. pipeline.json / run_meta.json ghi lựa chọn này; thư mục đã chạy với lựa chọn khác thì không resume
+(hàng unmasked sẽ chỉ có ở một phần cặp). Báo cáo không có bảng/hình unmasked.
 
 Network volume chậm (MooseFS qua FUSE: worker đứng ở request_wait_answer, pod dùng ~1/16 CPU): khi có --runs-dir local
 (mặc định /root/runs trên pod), trước khi chạy worker dữ liệu của sequence (pkl, 2D, GT, COLMAP; bỏ video, ~100 MB) được
@@ -706,6 +709,8 @@ def worker_cmd(a, cfg, mask, out, k, n):
            "--out", out, "--worker", str(k), "--n-workers", str(n)]
     if getattr(a, "fusion_config", None):   # --disable-depth-flag: bản sao pipeline.yml
         cmd += ["--config", str(a.fusion_config)]
+    if getattr(a, "masked_only", False):    # chỉ chấm masked: mỗi cặp 1 hàng / phương pháp thay vì 2
+        cmd.append("--masked-only")
     for m in getattr(a, "staged", {}).get(cfg, []):   # dữ liệu đã chép sang ổ local (stage_inputs)
         cmd += ["--path-map", m]
     runs = Path(out) / "runs"
@@ -920,6 +925,18 @@ def config_data_sha(cfg):
         return data_sha((yaml.safe_load((ROOT / cfg).read_text(encoding="utf-8")) or {}).get("segments") or [])
     except (OSError, ValueError, yaml.YAMLError):
         return None
+
+
+def masked_only_conflict(prev_meta, masked_only, where):
+    """Lý do (chuỗi) khi <where> đã chạy với lựa chọn --masked-only khác (pipeline.json; thiếu khoá = chấm cả hai),
+    ngược lại None: resume sẽ để hàng unmasked chỉ có ở một phần cặp."""
+    prev = bool((prev_meta or {}).get("masked_only", False))
+    if prev == bool(masked_only):
+        return None
+    had = "chỉ chấm masked" if prev else "chấm cả masked lẫn unmasked"
+    return (f"{where} đã chạy {had}; lần này {'có' if masked_only else 'không có'} --masked-only. Resume sẽ để hàng "
+            "unmasked chỉ có ở một phần cặp: giữ lựa chọn cũ, hoặc dùng --out-name / --abl-out-name / "
+            "--sens-out-name khác.")
 
 
 def data_changed(out, cfg):
@@ -1237,12 +1254,13 @@ def run_stage(a, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, stage=No
         res = out / f"results_w{idx}.csv"
         rows = list(csv.DictReader(open(res))) if res.is_file() else []
         oks = [r for r in rows if r.get("status") == "ok"]
-        log(f"   {len(oks)}/{len(rows)} dòng ok (cần {2 * len(a.methods)} = {len(a.methods)} phương pháp × "
-            f"masked/unmasked)" + (f", {oks[0].get('seconds')} giây/cặp" if oks else ""))
+        need, masks = (1, "masked") if getattr(a, "masked_only", False) else (2, "masked/unmasked")
+        log(f"   {len(oks)}/{len(rows)} dòng ok (cần {need * len(a.methods)} = {len(a.methods)} phương pháp × "
+            f"{masks})" + (f", {oks[0].get('seconds')} giây/cặp" if oks else ""))
         for r in rows:
             if r.get("status") != "ok":
                 log(f"   {r.get('method', '')}: {str(r.get('status'))[:200]}")
-        summary.append((tag, f"smoke {len(oks)}/{2 * len(a.methods)} ok"))
+        summary.append((tag, f"smoke {len(oks)}/{need * len(a.methods)} ok"))
         return "smoke"
     if a.no_run:
         summary.append((tag, "đã chuẩn bị"))
@@ -1281,6 +1299,11 @@ def run_stage(a, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, stage=No
                 "phương pháp mới sẽ không chạy cho cặp đã xong. Dùng --out-name khác.")
             summary.append((tag, "khác bộ phương pháp"))
             return "fail"
+        why = masked_only_conflict(pm, getattr(a, "masked_only", False), rel(out))
+        if why:
+            log(f"5. DỪNG: {why}")
+            summary.append((tag, "khác --masked-only"))
+            return "fail"
     if uses_muc(a):
         mst = muc_stage(a, seq, cfg, plogs, summary)
         if mst != "ok":
@@ -1291,6 +1314,7 @@ def run_stage(a, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, stage=No
             ran.append((seq, out))
         return "dry"
     json.dump({"n_workers": n, "methods": a.methods, "ext": a.ext, "threads": a.threads, "data_sha": dsha,
+               "masked_only": getattr(a, "masked_only", False),
                "config": cfg, "fusion_config": rel(a.fusion_config) if a.fusion_config else None,
                "updated": datetime.datetime.now().isoformat(timespec="seconds")}, open(meta, "w"), indent=1)
     stage_inputs(a, seq, cfg)
@@ -1352,6 +1376,9 @@ def main(argv=None):
                     help="tắt cờ nổ depth của convex_l2 (depth_outlier_weight = 1.0) cho mọi biến thể convex_l2 (chính, "
                          "ablation, độ nhạy) qua bản sao <root>/" + NODEPTH_CONFIG + "; kết quả vào các thư mục "
                          "*_nodepth_ext; bỏ biến thể ablation depth_outlier_weight=1.0 (trùng convex_l2)")
+    ap.add_argument("--masked-only", action="store_true",
+                    help="chỉ chấm masked (bỏ lần chấm unmasked; fusion vẫn chạy một lần mỗi cặp): bảng/hình "
+                         "unmasked của báo cáo trống. Thư mục đã chạy với lựa chọn khác thì không resume")
     ap.add_argument("--main", default="convex_l2", help="phương pháp chính của báo cáo")
     ap.add_argument("--persons", nargs="+", default=["aria01", "aria02"])
     ap.add_argument("--data-dir", help="thư mục dữ liệu cho label_persons (mặc định inputs/drive)")
@@ -1495,6 +1522,7 @@ def main(argv=None):
         + f", {mem:.0f} GB RAM -> "
         + (f"{a.workers} worker" if a.workers else f"{n_auto} worker (tự chọn)")
         + f", {a.threads} luồng/worker; EXT={int(a.ext)}; phương pháp: {' '.join(a.methods)}")
+    log("chấm: " + ("chỉ masked (--masked-only)" if a.masked_only else "masked (chính) + unmasked"))
     if a.fusion_config:
         log(f"--disable-depth-flag: fusion.convex_l2.{DEPTH_FLAG_KEY} {a.depth_old} -> 1.0 cho mọi biến thể convex_l2, "
             f"config {rel(a.fusion_config)}" + (" (--dry-run: chưa ghi)" if a.dry_run else "")

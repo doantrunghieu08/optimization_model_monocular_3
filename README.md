@@ -180,6 +180,15 @@ It must differ from `output_gvhmr/method_comparison`, because `c123_all.py` take
 in `--root`, so a shared root would mix the two runs. MUC is unchanged (it has no such flag), so
 `run_c123.py --disable-depth-flag` merges these folders with the existing `output_muc/.../<seq>_muc_ext` into
 `output_all/method_comparison_nodepth`. CPU only; no GPU pod is needed.
+
+**Masked scoring only (`--masked-only`).** By default every pair is scored twice, masked (primary) and unmasked, so
+each method writes two rows per pair. With `--masked-only` (in `run_gvhmr_pipeline.py`, `runpod.sh gvhmr` and
+`run_method_comparison.py run`, where it needs `--mask`) only the masked scoring runs. Fusion still runs once per pair,
+so this saves only the second evaluator run. The choice is stored in `pipeline.json` and `run_meta.json`; a folder
+already run with the other choice is not resumed (unmasked rows would exist for only some pairs): keep the old
+choice or use another `--out-name` / `--abl-out-name` / `--sens-out-name`. `c123_all.py` and `report_all_methods.py`
+still run; their unmasked tables and the masked-vs-unmasked figures are empty, and `run_c123.py` drops MUC's unmasked
+rows (listed in `merge.md`) because the GVHMR folder has none to match.
 ```bash
 # CPU workspace (e.g. workspace-2): main methods, ablations, sensitivity, for every sequence of the file
 venv311/bin/python run_gvhmr_pipeline.py --segments configs/harmony4d_segments.yml --stop-pod
@@ -313,8 +322,8 @@ run_drive_benchmark.py             Drive staging + multi-worker pair benchmark
 run_gvhmr_pipeline.py              One command per GVHMR sequence: data -> mask -> main methods, ablations, sensitivity -> report
                                    (--backup DIR: spill large dirs to DIR/OPT via symlinks when the disk is full;
                                    --disable-depth-flag: every convex_l2 variant with depth_outlier_weight=1.0
-                                   -> output_gvhmr/method_comparison_nodepth; inputs staged to the local disk,
-                                   --no-stage reads the volume)
+                                   -> output_gvhmr/method_comparison_nodepth; --masked-only: no unmasked scoring;
+                                   inputs staged to the local disk, --no-stage reads the volume)
 run_muc_compare.py                 Same, for the MUC baseline (MUC stage on GPU, then the same evaluator) -> output_muc/
 muc_baseline/                      MUC stage: jobs.py (venv311: crops, K, videos), infer.py (MUC env, GPU),
                                    shared.py (crop boxes, camera placement, video table), report.py,

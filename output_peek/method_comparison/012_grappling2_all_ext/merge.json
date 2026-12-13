@@ -1,0 +1,86 @@
+{
+ "files": [
+  "results_w0.csv",
+  "results_w1.csv",
+  "results_w10.csv",
+  "results_w11.csv",
+  "results_w12.csv",
+  "results_w13.csv",
+  "results_w14.csv",
+  "results_w15.csv",
+  "results_w16.csv",
+  "results_w17.csv",
+  "results_w18.csv",
+  "results_w19.csv",
+  "results_w2.csv",
+  "results_w20.csv",
+  "results_w21.csv",
+  "results_w22.csv",
+  "results_w23.csv",
+  "results_w3.csv",
+  "results_w4.csv",
+  "results_w5.csv",
+  "results_w6.csv",
+  "results_w7.csv",
+  "results_w8.csv",
+  "results_w9.csv",
+  "results_w_src1.csv",
+  "results_w_src2.csv",
+  "results_w_src3.csv",
+  "run_meta.json",
+  "merge.md",
+  "summary.md"
+ ],
+ "sources": [
+  {
+   "dir": "output_gvhmr/method_comparison/012_grappling2_convex_ext",
+   "rows": 5282,
+   "base": true
+  },
+  {
+   "dir": "output_gvhmr/method_comparison_vs_MUC/012_grappling2_abl_ext",
+   "rows": 9044,
+   "dropped": {
+    "c\u1eb7p kh\u00f4ng c\u00f3 (ok) \u1edf ngu\u1ed3n g\u1ed1c": 84
+   },
+   "methods": [
+    "convex_l2@use_prior=false",
+    "convex_l2@conf_2d_power=0",
+    "convex_l2@occluded_joint_weight=1.0",
+    "convex_l2@depth_outlier_weight=1.0",
+    "convex_l2@lambda_accel=0",
+    "convex_l2@smooth_root=false",
+    "convex_l2@fk_project=false"
+   ],
+   "config_sha": "de66364be4f7",
+   "commit": "64b1753"
+  },
+  {
+   "dir": "output_gvhmr/method_comparison_vs_MUC/012_grappling2_sens_ext",
+   "rows": 5168,
+   "dropped": {
+    "c\u1eb7p kh\u00f4ng c\u00f3 (ok) \u1edf ngu\u1ed3n g\u1ed1c": 48
+   },
+   "methods": [
+    "convex_l2@lambda_accel=0.25",
+    "convex_l2@lambda_accel=4",
+    "convex_l2@lambda_ori_accel=1",
+    "convex_l2@lambda_ori_accel=16"
+   ],
+   "config_sha": "de66364be4f7",
+   "commit": "64b1753"
+  },
+  {
+   "dir": "output_muc/method_comparison/012_grappling2_muc_ext",
+   "rows": 1292,
+   "dropped": {
+    "c\u1eb7p kh\u00f4ng c\u00f3 (ok) \u1edf ngu\u1ed3n g\u1ed1c": 12
+   },
+   "methods": [
+    "muc"
+   ],
+   "config_sha": "de66364be4f7",
+   "commit": "64b1753"
+  }
+ ]
+}
