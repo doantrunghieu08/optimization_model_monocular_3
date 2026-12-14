@@ -290,7 +290,7 @@ def check_configs(seq_dir, rep, cams):
 
 # ----------------------------------------------------------------------------- alignment (reads GT)
 def check_alignment(seq_dir, rep, cams, persons, max_lag=10, n_samples=40):
-    from compat import resolve_person_payload
+    from compat import resolve_person_payload, smpl_verts_from_params
     from evaluation_pipeline.executor import _compute_pa_mpjpe, _load_ground_truth, _parse_new_gt
     from keypoints_map import load_keypoints3d_map
 
@@ -317,8 +317,16 @@ def check_alignment(seq_dir, rep, cams, persons, max_lag=10, n_samples=40):
             if len(rows) < 5:
                 continue
             rows = [rows[i] for i in np.linspace(0, len(rows) - 1, min(n_samples, len(rows))).astype(int)]
-            preds = {r: (lambda jt: {n: jt[i] for n, i in reg_idx.items()})(J @ np.asarray(track["verts"][r]))
-                     for r in rows}
+            verts = track.get("verts_cam") if track.get("verts_cam") is not None else track.get("verts")
+            if verts is None and all(track.get(k) is not None for k in ("pose", "trans", "betas")):
+                betas = np.asarray(track["betas"])
+                b_sub = betas[rows] if betas.ndim >= 2 and len(betas) == len(fids) else betas
+                sub_verts = smpl_verts_from_params(np.asarray(track["pose"])[rows], np.asarray(track["trans"])[rows], b_sub)
+                preds = {r: (lambda jt: {n: jt[i] for n, i in reg_idx.items()})(J @ sub_verts[idx])
+                         for idx, r in enumerate(rows)}
+            else:
+                preds = {r: (lambda jt: {n: jt[i] for n, i in reg_idx.items()})(J @ np.asarray(verts[r]))
+                         for r in rows}
             med = {}
             for lag in range(-max_lag, max_lag + 1):
                 v = [_compute_pa_mpjpe(preds[r], gt[p][fids[r] + lag], keys)[0]

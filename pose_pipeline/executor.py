@@ -36,26 +36,30 @@ def load_pkl_data(file_path, target_person=None):
     return person_data
 
 
-def slice_person_frames(person_data, start, frame_count):
-    start = int(start)
-    frame_count = int(frame_count)
+_POSE_EXPORT_KEYS = ("pose", "trans", "betas", "pose_world", "trans_world")
+
+
+def _select_pose_keys(person_data, selector):
+    # ponytail: slice only SMPL input keys; never deepcopy/duplicate giant (T, 6890, 3) verts arrays
     total_frames = int(np.asarray(person_data["pose"]).shape[0])
-    end = min(total_frames, start + frame_count)
-    out = copy.deepcopy(dict(person_data))
-    for key, value in list(out.items()):
-        if isinstance(value, np.ndarray) and value.ndim > 0 and value.shape[0] == total_frames:
-            out[key] = value[start:end].copy()
+    out = {}
+    for key in _POSE_EXPORT_KEYS:
+        value = person_data.get(key)
+        if value is None:
+            continue
+        arr = np.asarray(value)
+        out[key] = arr[selector].copy() if (arr.ndim >= 2 and arr.shape[0] == total_frames) else arr.copy()
     return out
+
+
+def slice_person_frames(person_data, start, frame_count):
+    total_frames = int(np.asarray(person_data["pose"]).shape[0])
+    start = int(start)
+    return _select_pose_keys(person_data, slice(start, min(total_frames, start + int(frame_count))))
 
 
 def select_person_frames(person_data, indices):
-    indices = np.asarray(indices, dtype=int)
-    total_frames = int(np.asarray(person_data["pose"]).shape[0])
-    out = copy.deepcopy(dict(person_data))
-    for key, value in list(out.items()):
-        if isinstance(value, np.ndarray) and value.ndim > 0 and value.shape[0] == total_frames:
-            out[key] = value[indices].copy()
-    return out
+    return _select_pose_keys(person_data, np.asarray(indices, dtype=int))
 
 
 def _shared_betas(*person_data: dict) -> np.ndarray:

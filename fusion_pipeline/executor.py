@@ -1,4 +1,6 @@
+from collections import OrderedDict
 import copy
+import os
 from pathlib import Path
 import re
 import numpy as np
@@ -35,8 +37,10 @@ from fusion_pipeline.config import HEIGHT, RIGID_BONES_RATIO
 
 # Methods that run the per-frame AOTR pass (visibility/metadata) and then replace camera1.
 SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc")
-# ponytail: reuse per-pair ray-casting vis1/vis2 + loaded poses across sequence variants in one worker (max 2 pairs)
+# ponytail: reuse per-pair ray-casting vis1/vis2 + loaded poses across sequence variants in one worker (current pair only)
 _SEQ_VIS_CACHE = {}
+# ponytail: bounded LRU for synthesized GVHMR SMPL verts (default 4 tracks = 2 cams x 2 persons; avoids pinning 64x170MB in PKL cache)
+_SYNTH_VERTS_CACHE = OrderedDict()
 # adaptive_naive must align exactly like AOTR, so these keys always come from fusion.aotr.
 ADAPTIVE_NAIVE_SHARED_AOTR_KEYS = (
     "ransac_threshold_m", "ransac_max_combos", "alignment_median_max_m",
@@ -83,10 +87,40 @@ def _extract_person_payload(wham_data):
     return resolve_person_payload(wham_data)
 
 
-def _append_track_verts(by_frame, v):
-    verts = v.get("verts_cam", v.get("verts"))
-    if verts is None and all(v.get(k) is not None for k in ("pose", "trans", "betas")):
-        verts = smpl_verts_from_params(v["pose"], v["trans"], v["betas"])
+def _get_or_synth_verts(v, cache_key=None):
+    verts = v.get("verts_cam")
+    if verts is None:
+        verts = v.get("verts")
+    if verts is not None:
+        return verts
+    if not all(v.get(k) is not None for k in ("pose", "trans", "betas")):
+        return None
+    if cache_key is not None and cache_key in _SYNTH_VERTS_CACHE:
+        _SYNTH_VERTS_CACHE.move_to_end(cache_key)
+        return _SYNTH_VERTS_CACHE[cache_key]
+    verts = smpl_verts_from_params(v["pose"], v["trans"], v["betas"])
+    if verts is not None and cache_key is not None:
+        limit = max(2, int(os.environ.get("VERTS_CACHE_SIZE", "4")))
+        while len(_SYNTH_VERTS_CACHE) >= limit:
+            _SYNTH_VERTS_CACHE.popitem(last=False)
+        verts.flags.writeable = False
+        _SYNTH_VERTS_CACHE[cache_key] = verts
+    return verts
+
+
+def _verts_cache_key(pkl_path, tag):
+    if pkl_path is None:
+        return None
+    try:
+        abs_p = os.path.abspath(str(pkl_path))
+        st = os.stat(abs_p)
+        return (abs_p, st.st_mtime_ns, st.st_size, tag)
+    except OSError:
+        return None
+
+
+def _append_track_verts(by_frame, v, cache_key=None):
+    verts = _get_or_synth_verts(v, cache_key=cache_key)
     if verts is None:
         return
     verts = np.asarray(verts)
@@ -127,7 +161,7 @@ def _extract_other_persons_by_frame(wham_raw, target_person=None, pkl_path=None)
                 other_raw = load_joblib_compat(cand)
                 if is_gvhmr_payload(other_raw):
                     other_pl = _gvhmr_to_payload(other_raw, pkl_path=cand)
-                    _append_track_verts(by_frame, other_pl)
+                    _append_track_verts(by_frame, other_pl, cache_key=_verts_cache_key(cand, "other"))
             except Exception:
                 continue
         return by_frame
@@ -139,7 +173,7 @@ def _extract_other_persons_by_frame(wham_raw, target_person=None, pkl_path=None)
         if k in target_ids or str(k) in target_ids or not isinstance(v, dict):
             continue
         track = _gvhmr_to_payload(v, pkl_path=pkl_path) if is_gvhmr_payload(v) else v
-        _append_track_verts(by_frame, track)
+        _append_track_verts(by_frame, track, cache_key=_verts_cache_key(pkl_path, f"track:{k}"))
     return by_frame
 
 
@@ -172,12 +206,8 @@ def _load_verts_if_available(paths: dict, occlusion_enabled: bool, target_person
     person_1 = resolve_person_payload(raw_1, pkl_path=wham_path_1, target_person=target_person)
     person_2 = resolve_person_payload(raw_2, pkl_path=wham_path_2, target_person=target_person)
 
-    verts_cam1 = person_1.get("verts_cam", person_1.get("verts")) if person_1 else None
-    if verts_cam1 is None and person_1 and all(person_1.get(k) is not None for k in ("pose", "trans", "betas")):
-        verts_cam1 = smpl_verts_from_params(person_1["pose"], person_1["trans"], person_1["betas"])
-    verts_cam2 = person_2.get("verts_cam", person_2.get("verts")) if person_2 else None
-    if verts_cam2 is None and person_2 and all(person_2.get(k) is not None for k in ("pose", "trans", "betas")):
-        verts_cam2 = smpl_verts_from_params(person_2["pose"], person_2["trans"], person_2["betas"])
+    verts_cam1 = _get_or_synth_verts(person_1, _verts_cache_key(wham_path_1, f"target:{target_person}")) if person_1 else None
+    verts_cam2 = _get_or_synth_verts(person_2, _verts_cache_key(wham_path_2, f"target:{target_person}")) if person_2 else None
     if person_1 is None or person_2 is None or verts_cam1 is None or verts_cam2 is None:
         raise ValueError("Neither 'verts_cam' nor 'verts' found in WHAM PKL inputs; fusion.occlusion.enabled requires mesh vertices")
 
@@ -486,16 +516,13 @@ def run_phase3_pipeline(
     # selective gating and downstream global postprocessors must never overwrite it.
     if bool((aotr_cfg or {}).get("enabled", False)):
         if skip_aotr_opt:
-            # ponytail: partwise/naive replace camera1 after the loop; only vis1/vis2 are needed here
+            # ponytail: sequence methods replace camera1 and read camera2 from raw_poses; skip duplicating pose dicts
             return {
                 "M": [], "M_after": [], "M_resolved": False,
                 "K1": [], "K2": [], "A_new": [], "F": [],
                 "before_stats": (0., 0., 0., 0., 0.),
                 "after_stats": (0., 0., 0., 0., 0.),
-                "optimized": {
-                    "camera1": {j: v.tolist() for j, v in cam1.items()},
-                    "camera2": {j: v.tolist() for j, v in cam2.items()},
-                },
+                "optimized": {},
                 "joint_confidence": {"camera1": {}, "camera2": {}},
                 "vis1": {j: bool(v) for j, v in vis1.items()},
                 "vis2": {j: bool(v) for j, v in vis2.items()},
@@ -1208,7 +1235,7 @@ def run_fusion(config: dict) -> None:
     inter_tau = float(occlusion_cfg.get("inter_person_tau", 0.15))
     last_clean_transform = None
     if seq_cached is not None:
-        frame_results = copy.deepcopy(seq_cached["frame_results"])
+        frame_results = seq_cached["frame_results"]
     else:
         for path in tqdm(file_paths, desc="[Fusion] Processing", unit="frame", dynamic_ncols=True):
             frame_idx = _frame_index(path)
@@ -1312,6 +1339,8 @@ def run_fusion(config: dict) -> None:
                 write_json(output_dir / "metadata" / out_name, fused_metadata)
             frame_results.append(result)
             previous_previous_raw, previous_raw = previous_raw, data
+        # ponytail: release local refs to mesh vertices before sequence fusion
+        verts_cam1 = verts_cam2 = extra_1 = extra_2 = None
 
     aotr_postprocessing = {"status": "disabled"}
     if (aotr_enabled and fusion_method == "aotr"
@@ -1487,14 +1516,15 @@ def run_fusion(config: dict) -> None:
         diag_path.unlink(missing_ok=True)
         fused_faces = None
         if seq_cached is not None:
-            master_sequence = copy.deepcopy(seq_cached["master_sequence"])
-            slave_sequence = copy.deepcopy(seq_cached["slave_sequence"])
-            conf_master = copy.deepcopy(seq_cached["conf_master"])
-            conf_slave = copy.deepcopy(seq_cached["conf_slave"])
-            vis_master = copy.deepcopy(seq_cached["vis_master"])
-            vis_slave = copy.deepcopy(seq_cached["vis_slave"])
-            source_frames = list(seq_cached["source_frames"])
+            # ponytail: sequence fusers are read-only on inputs; avoid 7x deepcopy & 3x dict duplication
             raw_poses = seq_cached["raw_poses"]
+            master_sequence = [p["camera1"] for p in raw_poses]
+            slave_sequence = [p["camera2"] for p in raw_poses]
+            conf_master = seq_cached["conf_master"]
+            conf_slave = seq_cached["conf_slave"]
+            vis_master = [r.get("vis1") for r in frame_results]
+            vis_slave = [r.get("vis2") for r in frame_results]
+            source_frames = seq_cached["source_frames"]
         else:
             master_sequence, slave_sequence = [], []
             conf_master, conf_slave, vis_master, vis_slave = [], [], [], []
@@ -1511,17 +1541,12 @@ def run_fusion(config: dict) -> None:
                 vis_master.append(result.get("vis1"))
                 vis_slave.append(result.get("vis2"))
             if seq_cache_key is not None:
-                if len(_SEQ_VIS_CACHE) >= 2:
-                    _SEQ_VIS_CACHE.pop(next(iter(_SEQ_VIS_CACHE)))
+                _SEQ_VIS_CACHE.clear()
                 _SEQ_VIS_CACHE[seq_cache_key] = {
-                    "frame_results": copy.deepcopy(frame_results),
-                    "master_sequence": copy.deepcopy(master_sequence),
-                    "slave_sequence": copy.deepcopy(slave_sequence),
-                    "conf_master": copy.deepcopy(conf_master),
-                    "conf_slave": copy.deepcopy(conf_slave),
-                    "vis_master": copy.deepcopy(vis_master),
-                    "vis_slave": copy.deepcopy(vis_slave),
-                    "source_frames": list(source_frames),
+                    "frame_results": frame_results,
+                    "conf_master": conf_master,
+                    "conf_slave": conf_slave,
+                    "source_frames": source_frames,
                     "raw_poses": raw_poses,
                 }
         method_cfg = dict(fusion_cfg.get(fusion_method, {}))
@@ -1568,7 +1593,7 @@ def run_fusion(config: dict) -> None:
             name = f"fused_data_{_frame_index(p)}.json"
             record = {
                 "camera1": fused_cam1,
-                "camera2": result.get("optimized", {}).get("camera2", {}),
+                "camera2": result.get("optimized", {}).get("camera2") or pose["camera2"],
             }
             if fused_faces is not None:
                 record["camera1_face"] = fused_faces[i]

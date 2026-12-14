@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from compat import load_joblib_compat, resolve_person_payload
+from compat import load_joblib_compat, resolve_person_payload, smpl_verts_from_params
 from evaluation_pipeline.executor import _compute_pa_mpjpe, _load_ground_truth, _parse_new_gt
 from keypoints_map import load_keypoints3d_map
 
@@ -68,18 +68,22 @@ def build(brute_cfg_path, persons=None):
             track = resolve_person_payload(raw, pkl_path=pkl, target_person=person)
             margins = {}
             if track is not None and others:
-                for row, fid in enumerate(np.asarray(track["frame_ids"]).astype(int)):
-                    if fid not in gt[person]:
-                        continue
-                    other_gts = [gt[o][fid] for o in others if fid in gt[o]]
-                    if not other_gts:
-                        continue
-                    jt = J @ np.asarray(track["verts"][row])
-                    pred = {n: jt[i] for n, i in reg_idx.items()}
-                    own = _compute_pa_mpjpe(pred, gt[person][fid], keys)[0]
-                    # ponytail: N-person margin = PA(own) - min_{other != own} PA(other)
-                    oth = min(_compute_pa_mpjpe(pred, og, keys)[0] for og in other_gts)
-                    margins[str(int(fid))] = round(own - oth, 2)
+                verts = track.get("verts_cam") if track.get("verts_cam") is not None else track.get("verts")
+                if verts is None and all(track.get(k) is not None for k in ("pose", "trans", "betas")):
+                    verts = smpl_verts_from_params(track["pose"], track["trans"], track["betas"])
+                if verts is not None:
+                    for row, fid in enumerate(np.asarray(track["frame_ids"]).astype(int)):
+                        if fid not in gt[person]:
+                            continue
+                        other_gts = [gt[o][fid] for o in others if fid in gt[o]]
+                        if not other_gts:
+                            continue
+                        jt = J @ np.asarray(verts[row])
+                        pred = {n: jt[i] for n, i in reg_idx.items()}
+                        own = _compute_pa_mpjpe(pred, gt[person][fid], keys)[0]
+                        # ponytail: N-person margin = PA(own) - min_{other != own} PA(other)
+                        oth = min(_compute_pa_mpjpe(pred, og, keys)[0] for og in other_gts)
+                        margins[str(int(fid))] = round(own - oth, 2)
             out[stem][person] = margins
             bad = sum(m > 10 for m in margins.values())
             print(f"{cam['id']} {person}: {bad}/{len(margins)} frames margin>10mm")

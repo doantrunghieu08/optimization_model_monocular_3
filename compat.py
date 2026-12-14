@@ -216,11 +216,21 @@ def _merge_person_tracks(candidates):
     ordered_ids = sorted(chosen)
     rows = [chosen[frame_id] for frame_id in ordered_ids]
     lengths = [len(ids) for ids in frame_ids]
-    merged = copy.deepcopy(candidates[0])
-    for key in set.intersection(*(set(value) for value in candidates)):
+    # ponytail: shallow copy (frame arrays overwritten below); avoid splitting aliased verts/verts_cam
+    merged = dict(candidates[0])
+    shared_keys = set.intersection(*(set(value) for value in candidates))
+    aliased_verts = (
+        "verts" in shared_keys and "verts_cam" in shared_keys
+        and all(c.get("verts") is c.get("verts_cam") for c in candidates)
+    )
+    for key in shared_keys:
+        if aliased_verts and key == "verts_cam":
+            continue
         value = _merge_frame_value([candidate[key] for candidate in candidates], lengths, rows)
         if value is not None:
             merged[key] = value
+    if aliased_verts and "verts" in merged:
+        merged["verts_cam"] = merged["verts"]
     merged["frame_ids"] = np.asarray(ordered_ids)
     return merged
 
@@ -393,16 +403,8 @@ def _gvhmr_to_payload(data, pkl_path=None, target_str=None):
     fids = _to_np(data.get("frame_ids", src.get("frame_ids")))
     frame_ids = np.asarray(fids, dtype=int).reshape(-1) if (fids is not None and len(fids) == n_frames) else np.arange(n_frames, dtype=int)
 
+    # ponytail: never synthesize/pin (T, 6890, 3) SMPL verts here; only fusion/mask/label build them on demand
     verts = _to_np(data.get("verts_cam", data.get("verts", src.get("verts_cam", src.get("verts")))))
-    if verts is None and pose is not None and trans is not None and betas is not None and n_frames > 0:
-        try:
-            verts = smpl_verts_from_params(pose, trans, betas)
-            if verts is not None and isinstance(data, dict):
-                # ponytail: memoize synthesized SMPL verts on cached PKL dict (1x/cam instead of ~150x)
-                verts.flags.writeable = False
-                data["verts_cam"] = verts
-        except Exception:
-            verts = None
 
     payload = {
         "pose": pose,
