@@ -189,6 +189,12 @@ already run with the other choice is not resumed (unmasked rows would exist for 
 choice or use another `--out-name` / `--abl-out-name` / `--sens-out-name`. `c123_all.py` and `report_all_methods.py`
 still run; their unmasked tables and the masked-vs-unmasked figures are empty, and `run_c123.py` drops MUC's unmasked
 rows (listed in `merge.md`) because the GVHMR folder has none to match.
+
+**Unmasked scoring only (`--unmasked-only`).** The reverse: only the unmasked scoring runs (every frame both tracks
+cover, wrong-person frames included), no masked rows. Same places, same resume rule (`unmasked_only` in
+`pipeline.json` / `run_meta.json`); the two flags exclude each other. `c123_all.py` builds C1–C3 from masked rows
+only, so the pipeline's report step writes `summary.md` per folder (`run_method_comparison.py summarize`, tables per
+split × mask) instead; progress: `peek_progress.py <seq> --mask unmasked`.
 ```bash
 # CPU workspace (e.g. workspace-2): main methods, ablations, sensitivity, for every sequence of the file
 venv311/bin/python run_gvhmr_pipeline.py --segments configs/harmony4d_segments.yml --stop-pod
@@ -323,6 +329,7 @@ run_gvhmr_pipeline.py              One command per GVHMR sequence: data -> mask 
                                    (--backup DIR: spill large dirs to DIR/OPT via symlinks when the disk is full;
                                    --disable-depth-flag: every convex_l2 variant with depth_outlier_weight=1.0
                                    -> output_gvhmr/method_comparison_nodepth; --masked-only: no unmasked scoring;
+                                   --unmasked-only: no masked scoring, report = summary.md;
                                    inputs staged to the local disk, --no-stage reads the volume)
 run_muc_compare.py                 Same, for the MUC baseline (MUC stage on GPU, then the same evaluator) -> output_muc/
 muc_baseline/                      MUC stage: jobs.py (venv311: crops, K, videos), infer.py (MUC env, GPU),
