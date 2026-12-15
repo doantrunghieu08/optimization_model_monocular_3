@@ -54,6 +54,7 @@ import argparse
 import copy
 import itertools
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -407,7 +408,7 @@ def cmd_run(a):
     from pipeline import check_cameras_synchronized
     from preprocess_pipeline.executor import run_preprocess
     from pose_pipeline.executor import run_pose_export
-    from fusion_pipeline.executor import run_fusion
+    from fusion_pipeline.executor import SEQUENCE_FUSION_METHODS, run_fusion
     from fusion_pipeline.aotr_benchmark import evaluation_protocol, verify_aotr_execution
     from evaluation_pipeline.executor import run_evaluation
 
@@ -522,6 +523,8 @@ def cmd_run(a):
                 continue
             run_preprocess(cfg, extract_frames=False)
             run_pose_export(cfg)
+            # ponytail: reuse loaded pose/fused JSONs across methods & masks within this pair (zero cross-pair state)
+            pair_json_cache = {}
             for method, base_method, overrides in methods:
                 vc = copy.deepcopy(cfg)
                 vc["fusion"]["method"] = base_method
@@ -531,13 +534,14 @@ def cmd_run(a):
                     vc["fusion"]["muc"] = muc_method_cfg(vc["fusion"].get("muc", {}), a.muc_pred, u)
                 method_dir = work / re.sub(r"[^A-Za-z0-9_.-]+", "_", method)
                 vc["paths"]["fused_output_dir"] = str(method_dir / "fused")
-                run_fusion(vc)
+                run_fusion(vc, in_memory_fused=pair_json_cache if base_method in SEQUENCE_FUSION_METHODS else None)
                 verify_aotr_execution(vc)
                 for tag, m in score_masks(mask, a.masked_only):
                     ec = copy.deepcopy(vc)
                     ec["evaluation"]["identity_mask"] = copy.deepcopy(m)
+                    ec["evaluation"]["cameras"] = ["camera1"]
                     ec["paths"]["evaluation_output_dir"] = str(method_dir / f"eval_{tag}")
-                    run_evaluation(ec)
+                    run_evaluation(ec, json_cache=pair_json_cache)
                     s = score_eval_dir(ec["paths"]["evaluation_output_dir"])
                     rec = {**rec_base, "method": method, "mask": tag, "frames": s["frames"],
                            "protocol": evaluation_protocol(vc)}
@@ -557,6 +561,9 @@ def cmd_run(a):
                         for f in Path(ec["paths"]["evaluation_output_dir"]).glob("*_cam1.csv"):
                             shutil.copy(f, keep / f.name)
                 shutil.rmtree(method_dir, ignore_errors=True)
+                md_prefix = str(method_dir) + os.sep
+                for ck in [k for k in pair_json_cache if k.startswith(md_prefix)]:
+                    del pair_json_cache[ck]
             secs = round(time.time() - t0, 1)
             for r in new_rows:
                 r.update({"status": "ok", "seconds": secs})
