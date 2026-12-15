@@ -14,24 +14,6 @@ from evaluation_pipeline.extrinsics import (camera_name_from_path, ext_enabled, 
                                            find_colmap_workplace, load_world_to_camera,
                                            transform_truth_map)
 
-# #region agent log
-_DEBUG_LOG_PATH = Path(__file__).resolve().parents[1] / "debug-0e35fc.log"
-
-def _agent_dbg(hypothesis_id: str, location: str, message: str, data: dict) -> None:
-    payload = {
-        "sessionId": "0e35fc",
-        "runId": "gt-switch",
-        "hypothesisId": hypothesis_id,
-        "location": location,
-        "message": message,
-        "data": data,
-        "timestamp": int(time.time() * 1000),
-    }
-    with _DEBUG_LOG_PATH.open("a", encoding="utf-8") as _df:
-        _df.write(json.dumps(payload, default=str) + "\n")
-# #endregion
-
-MODULES = ["posed", "fused", "learnable"]
 MODULES = ["posed", "fused", "learnable"]
 
 EVALUATION_OUTPUT_MODULE_NAMES = {
@@ -418,9 +400,15 @@ def _write_coverage(out_dir: Path, pose_dir: Path, gt_cam1: dict, gt_cam2: dict,
         json.dump(cov, f, indent=2)
 
 
-def _load_frame_map(frame_dir: Path, frame_offset: int = 0) -> dict[int, Path]:
+def _load_frame_map(frame_dir: Path, frame_offset: int = 0, json_cache: Optional[dict] = None) -> dict[int, Path]:
     frame_map = {}
-    for path in frame_dir.glob("*.json"):
+    if json_cache is not None:
+        prefix = str(frame_dir) + os.sep
+        cached_paths = [Path(k) for k in json_cache if k.startswith(prefix) and k.endswith(".json")]
+    else:
+        cached_paths = []
+    paths_iter = cached_paths if cached_paths else frame_dir.glob("*.json")
+    for path in paths_iter:
         frame_idx = _frame_index_from_path(path)
         if frame_idx < 0:
             raise ValueError(f"Cannot extract frame index from {path}")
@@ -614,13 +602,24 @@ def _resolve_truth_frame_payload(truth_data: dict, testcase_name: Optional[str],
         raise ValueError(f"Invalid top-level testcase payload in {truth_path}")
     return tc_data
 
-def run_evaluation(config: dict) -> None:
+def run_evaluation(config: dict, json_cache: Optional[dict] = None) -> None:
     from config_loader import resolve_inputs
 
     eval_cfg = config.get("evaluation", {})
     if not eval_cfg["enabled"]:
         print("[Evaluation] Disabled by config: evaluation.enabled=false")
         return
+    eval_cameras = list(eval_cfg.get("cameras") or CAMERAS)
+
+    def _read_cached_json(path: Path):
+        if json_cache is None:
+            return _load_json(path)
+        key = str(path)
+        val = json_cache.get(key)
+        if val is None:
+            val = _load_json(path)
+            json_cache[key] = val
+        return val
 
     paths = config["paths"]
     inputs = resolve_inputs(config)
@@ -748,13 +747,6 @@ def run_evaluation(config: dict) -> None:
                                else mpjpe_alignment_requested(eval_cfg),
             "colmap_cameras": ext_info,
         }, f, indent=2)
-    # #region agent log
-    _agent_dbg("H4", "evaluation_pipeline/executor.py:run_evaluation", "evaluation GT config", {
-        "truth_dir": str(truth_dir), "target_person": target_person,
-        "n_gt_cam1": len(gt_cam1_data), "n_gt_cam2": len(gt_cam2_data),
-        "priority1": list(priority1_names),
-    })
-    # #endregion
 
     gt_camera_keys = {
         "camera1": _camera_key_from_video_path(inputs.get("camera1_video") or inputs.get("cam1_pkl")),
@@ -764,7 +756,7 @@ def run_evaluation(config: dict) -> None:
     module_frame_maps = {}
     module_frame_sets = {}
     for name, mdir in module_dirs.items():
-        module_frame_maps[name] = _load_frame_map(mdir)
+        module_frame_maps[name] = _load_frame_map(mdir, json_cache=json_cache if name == "fused" else None)
         module_frame_sets[name] = set(module_frame_maps[name])
 
     common_frames = None
@@ -780,16 +772,16 @@ def run_evaluation(config: dict) -> None:
     frames = sorted(common_frames)
 
     # metrics: metric -> cam -> frame -> module -> priority -> value
-    results = {metric: {"camera1": {}, "camera2": {}} for metric in enabled_metrics}
-    mble_results = {cam: {} for cam in CAMERAS}
-    sequences = {cam: {} for cam in CAMERAS}
-    source_frame_ids = {cam: {} for cam in CAMERAS}
+    results = {metric: {cam: {} for cam in eval_cameras} for metric in enabled_metrics}
+    mble_results = {cam: {} for cam in eval_cameras}
+    sequences = {cam: {} for cam in eval_cameras}
+    source_frame_ids = {cam: {} for cam in eval_cameras}
     evaluated_frames = []
 
     mpjpe_alignment = mpjpe_alignment_requested(eval_cfg)
     if use_ext:
         mpjpe_alignment = "extrinsics"
-    mpjpe_cache = {cam: {} for cam in CAMERAS}
+    mpjpe_cache = {cam: {} for cam in eval_cameras}
 
     id_mask_cfg = eval_cfg.get("identity_mask")
     identity_excluded = {
@@ -802,9 +794,12 @@ def run_evaluation(config: dict) -> None:
     for frame in frames:
         # Resolve actual frame_id from metadata
         metadata_path = Path(paths["pose_output_dir"]) / "metadata" / f"pose_data_{frame}.json"
-        if not metadata_path.exists():
-            continue
-        metadata = _load_json(metadata_path)
+        if json_cache is not None and str(metadata_path) in json_cache:
+            metadata = json_cache[str(metadata_path)]
+        else:
+            if not metadata_path.exists():
+                continue
+            metadata = _read_cached_json(metadata_path)
         src_indices = metadata.get("metadata", {}).get("source_frame_indices", {})
         
         cam1_frame_id = src_indices.get("camera1")
@@ -820,13 +815,16 @@ def run_evaluation(config: dict) -> None:
         evaluated_frames.append(frame)
 
         fused_metadata_path = Path(paths.get("fused_output_dir", "")) / "metadata" / f"fused_data_{frame}.json"
-        fused_meta = _load_json(fused_metadata_path) if fused_metadata_path.exists() else {}
+        if json_cache is not None and str(fused_metadata_path) in json_cache:
+            fused_meta = json_cache[str(fused_metadata_path)]
+        else:
+            fused_meta = _read_cached_json(fused_metadata_path) if fused_metadata_path.exists() else {}
         vis_by_cam = {
             "camera1": fused_meta.get("vis1", {}),
             "camera2": fused_meta.get("vis2", {}),
         }
 
-        for cam in CAMERAS:
+        for cam in eval_cameras:
             gt_frame_id = cam1_frame_id if cam == "camera1" else cam2_frame_id
             truth_item = gt_cam_data[cam][gt_frame_id]
             truth_joints = _parse_new_gt(truth_item, canonical_names, map_data)
@@ -843,7 +841,7 @@ def run_evaluation(config: dict) -> None:
             preds_by_mod = {}
             for mod in module_names:
                 mod_path = module_frame_maps[mod][frame]
-                mod_data = _load_json(mod_path)
+                mod_data = _read_cached_json(mod_path)
                 if cam not in mod_data:
                     raise ValueError(f"Missing {cam} in {mod_path}")
                 pj = {k: np.array(v, dtype=float) for k, v in mod_data[cam].items()}
@@ -881,21 +879,26 @@ def run_evaluation(config: dict) -> None:
                 # MPJPE
                 if metric_enabled["MPJPE"]:
                     results["MPJPE"][cam][frame].setdefault(mod, {})
-                    mean_p1, dict_p1 = _compute_mpjpe(pred_joints, truth_joints, valid_priority1, rotate=not use_ext) if valid_priority1 else (0.0, {})
-                    results["MPJPE"][cam][frame][mod]["priority1_mm"] = mean_p1
-                    results["MPJPE"][cam][frame][mod]["priority1_details"] = dict_p1
-                    
-                    mean_p2, dict_p2 = _compute_mpjpe(pred_joints, truth_joints, valid_priority2, rotate=not use_ext) if valid_priority2 else (0.0, {})
-                    results["MPJPE"][cam][frame][mod]["priority2_mm"] = mean_p2
-                    results["MPJPE"][cam][frame][mod]["priority2_details"] = dict_p2
-
-                    occ_errs = [dict_p1[k] for k in occ_keys if k in dict_p1]
-                    vis_errs = [dict_p1[k] for k in vis_keys if k in dict_p1]
-                    results["MPJPE"][cam][frame][mod]["occ_mm"] = float(np.mean(occ_errs)) if occ_errs else float("nan")
-                    results["MPJPE"][cam][frame][mod]["vis_mm"] = float(np.mean(vis_errs)) if vis_errs else float("nan")
                     if mpjpe_alignment == "sequence" and valid_priority1:
+                        # ponytail: sequence alignment overwrites priority1/priority2/occ/vis below; skip wasted per-frame SVDs
+                        if not valid_priority2:
+                            results["MPJPE"][cam][frame][mod]["priority2_mm"] = 0.0
+                            results["MPJPE"][cam][frame][mod]["priority2_details"] = {}
                         mpjpe_cache[cam].setdefault(mod, {})[frame] = (
                             pred_joints, truth_joints, valid_priority1, valid_priority2, occ_keys, vis_keys)
+                    else:
+                        mean_p1, dict_p1 = _compute_mpjpe(pred_joints, truth_joints, valid_priority1, rotate=not use_ext) if valid_priority1 else (0.0, {})
+                        results["MPJPE"][cam][frame][mod]["priority1_mm"] = mean_p1
+                        results["MPJPE"][cam][frame][mod]["priority1_details"] = dict_p1
+                        
+                        mean_p2, dict_p2 = _compute_mpjpe(pred_joints, truth_joints, valid_priority2, rotate=not use_ext) if valid_priority2 else (0.0, {})
+                        results["MPJPE"][cam][frame][mod]["priority2_mm"] = mean_p2
+                        results["MPJPE"][cam][frame][mod]["priority2_details"] = dict_p2
+
+                        occ_errs = [dict_p1[k] for k in occ_keys if k in dict_p1]
+                        vis_errs = [dict_p1[k] for k in vis_keys if k in dict_p1]
+                        results["MPJPE"][cam][frame][mod]["occ_mm"] = float(np.mean(occ_errs)) if occ_errs else float("nan")
+                        results["MPJPE"][cam][frame][mod]["vis_mm"] = float(np.mean(vis_errs)) if vis_errs else float("nan")
 
                 if metric_enabled["PA-MPJPE"]:
                     results["PA-MPJPE"][cam][frame].setdefault(mod, {})
@@ -942,7 +945,7 @@ def run_evaluation(config: dict) -> None:
         if bundled_seq:
             extrinsics_source = f"configs/harmony4d_extrinsics.json:{bundled_seq}"
     cam_rotations = {}
-    for cam in CAMERAS:
+    for cam in eval_cameras:
         pkl_key, vid_key = ("cam1_pkl", "camera1_video") if cam == "camera1" else ("cam2_pkl", "camera2_video")
         cid = _cam_num_from_text(inputs.get(pkl_key))
         if cid is None:
@@ -955,7 +958,7 @@ def run_evaluation(config: dict) -> None:
     if metric_enabled["MPJPE"] and mpjpe_alignment == "sequence":
         # Prefer true COLMAP camera extrinsics (0% GT). Only if images.txt is missing for a camera,
         # fall back to one shared rotation estimated on baseline `posed` (never re-fit per module).
-        for cam in CAMERAS:
+        for cam in eval_cameras:
             R = cam_rotations.get(cam)
             if R is None:
                 ref_mod = "posed" if "posed" in mpjpe_cache[cam] else next(iter(mpjpe_cache[cam]), None)
@@ -980,24 +983,10 @@ def run_evaluation(config: dict) -> None:
         mod: EVALUATION_OUTPUT_MODULE_NAMES.get(mod, mod)
         for mod in module_names
     }
-    # #region agent log
-    if metric_enabled.get("PA-MPJPE") and "posed" in module_names and "fused" in module_names:
-        for cam in CAMERAS:
-            posed_vals = [results["PA-MPJPE"][cam][fr]["posed"]["priority1_mm"] for fr in evaluated_frames if fr in results["PA-MPJPE"][cam]]
-            fused_vals = [results["PA-MPJPE"][cam][fr]["fused"]["priority1_mm"] for fr in evaluated_frames if fr in results["PA-MPJPE"][cam]]
-            if not posed_vals or not fused_vals:
-                continue
-            b = float(np.mean(posed_vals)); m = float(np.mean(fused_vals))
-            _agent_dbg("H2", "evaluation_pipeline/executor.py:run_evaluation", "PA-MPJPE posed vs fused", {
-                "cam": cam, "n_frames": len(posed_vals), "posed_mean_mm": b, "fused_mean_mm": m,
-                "abs_gain_mm": b - m, "pct_gain": ((b - m) * 100.0 / b) if b else None,
-                "truth_dir": str(truth_dir), "target_person": target_person,
-            })
-    # #endregion
 
-    accel_results = {cam: {} for cam in CAMERAS}
+    accel_results = {cam: {} for cam in eval_cameras}
     if accel_enabled:
-        for cam in CAMERAS:
+        for cam in eval_cameras:
             # EXT=1: truth was moved into the camera frame with the real extrinsics, like the
             # prediction, so the accelerations are compared as they are (no camera->world rotation).
             R_cam = None if use_ext else cam_rotations.get(cam)
@@ -1049,7 +1038,7 @@ def run_evaluation(config: dict) -> None:
             for joint in detail_names:
                 header.append(f"{out_name}_{joint}_{unit}")
 
-        for cam in CAMERAS:
+        for cam in eval_cameras:
             filename = f"{metric}_{CAMERA_FILE_NAMES[cam]}.csv"
             out_file = out_dir / filename
             with out_file.open("w", newline="", encoding="utf-8") as f:
@@ -1115,7 +1104,7 @@ def run_evaluation(config: dict) -> None:
             "Frame", "Evaluated_Camera", "Ground_Truth_Camera", "Module", "Bone",
             "Pred_Length_mm", "GT_Length_mm", "Bone_Error_mm", "Frame_MBLE_mm",
         ]
-        for cam in CAMERAS:
+        for cam in eval_cameras:
             out_file = out_dir / f"MBLE_{CAMERA_FILE_NAMES[cam]}.csv"
             with out_file.open("w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
@@ -1137,7 +1126,7 @@ def run_evaluation(config: dict) -> None:
             "Frame", "Evaluated_Camera", "Ground_Truth_Camera", "Module", "Joint",
             "Pred_Accel_mm_frame2", "GT_Accel_mm_frame2", "Accel_Error_mm_frame2", "Frame_Accel_Error_mm_frame2",
         ]
-        for cam in CAMERAS:
+        for cam in eval_cameras:
             out_file = out_dir / f"Accel_{CAMERA_FILE_NAMES[cam]}.csv"
             with out_file.open("w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
@@ -1160,7 +1149,7 @@ def run_evaluation(config: dict) -> None:
         learnable_extra_summary = {}
         target_metrics = ["MPJPE", "PA-MPJPE"]
         
-        for cam in CAMERAS:
+        for cam in eval_cameras:
             cam_dict = {}
             for metric in target_metrics:
                 if metric_enabled.get(metric):

@@ -52,7 +52,7 @@ def oauth_download(file_id, *, dst_path=None, dest_dir=None):
             if r.status_code == 200:
                 meta = r.json()
                 break
-            if r.status_code not in (401, 429, 500, 502, 503, 504) or i == 3:
+            if r.status_code not in (401, 403, 429, 500, 502, 503, 504) or i == 3:
                 raise RuntimeError(f"Drive API metadata failed for {file_id}: HTTP {r.status_code}")
             time.sleep(2 ** (i + 1))
         name = Path(meta.get("name") or f"{file_id}.bin").name
@@ -74,7 +74,7 @@ def oauth_download(file_id, *, dst_path=None, dest_dir=None):
                 headers={"Authorization": f"Bearer {oauth_token()}"},
                 stream=True, timeout=(15, 60),
             ) as r:
-                if r.status_code in (401, 429, 500, 502, 503, 504) and i < 3:
+                if r.status_code in (401, 403, 429, 500, 502, 503, 504) and i < 3:
                     time.sleep(2 ** (i + 1))
                     continue
                 if r.status_code != 200:
