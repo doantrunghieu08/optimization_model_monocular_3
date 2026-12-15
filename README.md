@@ -169,6 +169,17 @@ Both later stages are added only when `--methods` is the default (so `run_muc_co
 `--no-ablations` / `--no-sensitivity` turn them off. `run_c123.py` merges `<seq>_abl_ext` and `<seq>_sens_ext` with
 `<seq>_convex_ext` (same mono check as for MUC).
 
+**Sensitivity table on its own (`sens_table.py`).** For a run that only has the two weights
+(`--methods convex_l2 'convex_l2@lambda_accel=0.25' ... --out-name '{seq}_sens_ext'`): on the pod,
+`venv311/bin/python sens_table.py` reads `output_gvhmr/method_comparison/<seq>_sens_ext` (read-only, safe while workers run)
+and writes one file to download, `sens_out.zip`: the LaTeX table (with and without CI95 under each Δ), the numbers as CSV, the
+per-pair errors and `check.txt` (which sequences are complete, which are left out and why). `sens_table.py --from sens_out.zip`
+rebuilds the table anywhere. Runs split over machines: each side runs the script (`--seq '*' --out sens_may2`), then
+`sens_table.py --from sens_out.zip sens_may2.zip --out sens_all` makes one table over all sequences. It refuses to mix configs
+or depth-flag settings, and `--ref output_all/method_comparison_test_masked_ext0` compares PA per pair with the earlier masked
+run to catch different data or person labels. Unfinished sequences are left out; a folder from an older run without `convex_l2` takes it from
+`<seq>_convex_ext` when config and EXT match. Same definitions as `report_all_methods.py` and `hr_tau.py`.
+
 **Without the depth flag (`--disable-depth-flag`).** Reruns every stage with `fusion.convex_l2.depth_outlier_weight = 1.0`
 (no frame is down-weighted for a depth explosion) for every convex_l2 variant: the main method, the other ablations and
 the sensitivity points. It goes through a copy of `configs/pipeline.yml` that differs in that one key only
@@ -338,6 +349,7 @@ muc_baseline/                      MUC stage: jobs.py (venv311: crops, K, videos
 preprocessing_data/segments.py     Combined segments file (many sequences) -> configs/<seq>.yml, keeps a differing config unless --segments-replace
 run_c123.py                        Fetch + merge results of all workspaces into output_all/, then every report
                                    (--disable-depth-flag: the *_nodepth_ext folders + MUC -> output_all/method_comparison_nodepth)
+sens_table.py                      <seq>_sens_ext folders -> LaTeX sensitivity table + one zip to download (numpy only)
 peek_progress.py                   Read-only look at running sequence(s): each variant vs convex_l2, overall and per joint
 output/method_comparison/analysis/scripts/
   c123_all.py, report_c123.py      C1–C3 report (proposed vs naive, adaptive_naive; ablations)
