@@ -458,10 +458,14 @@ def cmd_run(a):
             if str(r.get("status", "")).startswith(("ok", "skip"))}
     rows = [r for r in rows if (r["segment"], r["split"], r["person"], r["master"], r["slave"]) in done]
     base_cfg = load_config(Path(a.config))
+    from track_association import association_cfg
+    assoc = association_cfg(base_cfg)
     # Fingerprint of the whole pipeline config: resuming with different parameters would silently mix
     # two parameter sets in one table (this happened once), so it is refused unless --fresh / new --out.
+    # association.method=oracle (the default) is left out, so results made before the key existed resume.
     import hashlib
-    config_sha = hashlib.sha1(json.dumps(base_cfg, sort_keys=True, default=str).encode()).hexdigest()[:12]
+    sha_cfg = base_cfg if assoc["method"] != "oracle" else {k: v for k, v in base_cfg.items() if k != "association"}
+    config_sha = hashlib.sha1(json.dumps(sha_cfg, sort_keys=True, default=str).encode()).hexdigest()[:12]
     missing = [p for p in (a.mask or []) if not Path(p).is_file()]
     if missing:  # fail before hours of fusion: --mask takes several values and swallows stray words
         raise SystemExit(f"--mask file(s) not found: {missing}. Note --mask takes several values, so a "
@@ -484,19 +488,29 @@ def cmd_run(a):
                              "Resuming would mix two parameter sets in one table: pass --fresh to rerun all "
                              "pairs (old CSVs are moved to <out>/old/), or use another --out.")
         check_mask_mode(prev, a.masked_only, out_dir, a.unmasked_only)
+    if assoc["method"] != "oracle" and any(m[1] == "muc" for m in methods):
+        from muc_baseline.jobs import MUC_TRACK_ASSOC_TODO
+        raise SystemExit(MUC_TRACK_ASSOC_TODO)
     muc_job = check_muc_predictions(a, methods, mine) if any(m[1] == "muc" for m in methods) else None
     meta = {"commit": commit, "ext": ext, "input_model": input_model, "config": a.config, "config_sha": config_sha,
             "brute": a.brute, "mask": a.mask,
             "mask_margin_mm": a.mask_margin, "masked_only": a.masked_only, "unmasked_only": a.unmasked_only,
             "splits": a.split, "methods": a.methods,
             "use_pair_modes": a.use_pair_modes, "units_total": len(units)}
+    if assoc["method"] != "oracle":
+        meta["association"] = assoc
     if path_maps or a.runs_root:   # where inputs / scratch were read from: never changes the numbers
         meta["path_map"], meta["runs_root"] = [f"{o}={n}" for o, n in path_maps], a.runs_root
     if muc_job is not None:
         meta["muc_pred"] = str(a.muc_pred)
     write_run_meta(meta_path, meta, a.worker)
-    print(f"[compare w{a.worker}] {len(mine)} of {len(units)} units, methods={a.methods}, commit={commit}")
+    print(f"[compare w{a.worker}] {len(mine)} of {len(units)} units, methods={a.methods}, commit={commit}"
+          + (f", association={assoc['method']}" if assoc["method"] != "oracle" else ""))
 
+    import contextlib
+    from compat import person_mapping_override
+    from track_association import assign_slave, unit_fields
+    assoc_cache, assoc_counts = {}, {"units": 0, "unmatched_tracks": 0, "no_slave_track": 0}
     for u in mine:
         if unit_key(u) in done:
             continue
@@ -530,7 +544,21 @@ def cmd_run(a):
         cfg = absolutize_config_paths(cfg, ROOT)
         rec_base = {"segment": u["segment"], "sequence": u["sequence"], "split": u["split"], "person": u["person"],
                     "master": A["id"], "slave": B["id"], "commit": commit, "config_sha": config_sha, "ext": ext}
+        # association.method=track_assoc: the Slave's tracks of the person are track-assoc's matches of the
+        # Master's tracks (its mapping file is not read). Outside the try: a stale association file
+        # (StaleAssociationError, GVHMR run again) stops the run instead of becoming an error row.
+        sa = None
+        if assoc["method"] == "track_assoc":
+            sa = assign_slave(cfg["inputs"]["cam1_pkl"], A["id"], cfg["inputs"]["cam2_pkl"], B["id"], u["person"],
+                              assoc["store_dir"], cache=assoc_cache)
+            rec_base.update(unit_fields(sa))
+            assoc_counts["units"] += 1
+            assoc_counts["unmatched_tracks"] += len(sa.unmatched)
+            assoc_counts["no_slave_track"] += bool(sa.master_tracks) and not sa.slave_tracks
         new_rows = []
+        unit_ctx = contextlib.ExitStack()
+        if sa is not None:
+            unit_ctx.enter_context(person_mapping_override({cfg["inputs"]["cam2_pkl"]: sa.mapping}))
         try:
             synced, reason = check_cameras_synchronized(cfg)
             if not synced:
@@ -555,6 +583,8 @@ def cmd_run(a):
                 for tag, m in score_masks(mask, a.masked_only, a.unmasked_only):
                     ec = copy.deepcopy(vc)
                     ec["evaluation"]["identity_mask"] = copy.deepcopy(m)
+                    if sa is not None and m:   # Slave side masked on the matched track, not on its mapping
+                        ec["evaluation"]["identity_mask"]["camera2_tracks"] = list(sa.slave_tracks)
                     ec["evaluation"]["cameras"] = ["camera1"]
                     ec["paths"]["evaluation_output_dir"] = str(method_dir / f"eval_{tag}")
                     run_evaluation(ec, json_cache=pair_json_cache)
@@ -589,6 +619,7 @@ def cmd_run(a):
             with (out_dir / "errors.log").open("a", encoding="utf-8") as f:
                 f.write(f"{rec_base}\n{traceback.format_exc()}\n")
         finally:
+            unit_ctx.close()
             shutil.rmtree(work, ignore_errors=True)
         save_rows(rows, out_csv)
         brief = " ".join(f"{r['method']} {r['pa']:.1f}" for r in new_rows if r["mask"] == new_rows[0]["mask"]) \
@@ -596,6 +627,11 @@ def cmd_run(a):
         mono = f"mono {new_rows[0]['pa_mono']:.1f} " if new_rows else ""
         print(f"[compare w{a.worker}] {u['split']} {u['person']} {A['id']}->{B['id']}: PA {mono}{brief} "
               f"({round(time.time() - t0, 1)}s)", flush=True)
+    if assoc["method"] == "track_assoc":
+        print(f"[compare w{a.worker}] track_assoc: {assoc_counts['units']} unit(s) run here, "
+              f"{assoc_counts['unmatched_tracks']} Master track(s) of the person with no Slave match, "
+              f"{assoc_counts['no_slave_track']} unit(s) whose Master has the person but the Slave got no track "
+              "(handled as a person absent from the Slave)", flush=True)
 
 
 # ----------------------------------------------------------------------------- summarize

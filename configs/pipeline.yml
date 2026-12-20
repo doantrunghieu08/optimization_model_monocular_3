@@ -239,6 +239,14 @@ fusion:
     regularization_lambda: 1.0
     temporal_lambda: 2.0
     max_iter: 35
+# Ghép track camera Master <-> Slave (track_association.py, docs/danh_gia_frame_va_bodyid.md):
+# - oracle     : mỗi camera lấy track của người P theo *_person_mapping.txt của chính nó (nhãn GT) - như cũ.
+# - track_assoc: không dùng GT. Track Slave = track mà package track-assoc (Hungarian trên xoay GVHMR)
+#                ghép với track của P ở Master; *_person_mapping.txt của Slave không được đọc.
+#                Nhãn GT của Master chỉ dùng để chấm điểm. Cần: pip install -r requirements.txt.
+association:
+  method: oracle        # oracle | track_assoc
+  store_dir: null       # null = vị trí mặc định của track-assoc (<sequence>/exo/track_assoc)
 learnable:
   enabled: false
   checkpoint: models/best_ckpt.pth.tar

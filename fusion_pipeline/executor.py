@@ -1,5 +1,6 @@
 from collections import OrderedDict
 import copy
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -39,7 +40,10 @@ from fusion_pipeline.config import HEIGHT, RIGID_BONES_RATIO
 SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc")
 # ponytail: reuse per-pair ray-casting vis1/vis2 + loaded poses across sequence variants in one worker (current pair only)
 _SEQ_VIS_CACHE = {}
-# ponytail: per-camera mesh visibility cache across pairs in one worker (tiny bool dicts, <1 MB for 48 tracks)
+# ponytail: per-camera mesh visibility cache across pairs in one worker (tiny bool dicts, <1 MB for 48 tracks).
+# Entries are keyed by (source frame, digest of the exported joints): the joints depend on the pair
+# (shared betas = median over the Master's frames common with the Slave), so another pair hits only
+# when its joints are byte-identical. Keying by frame alone made results depend on unit order.
 _CAM_VIS_CACHE = OrderedDict()
 _CAM_VIS_MAX = 48
 # ponytail: bounded LRU for synthesized GVHMR SMPL verts (default 4 tracks = 2 cams x 2 persons; avoids pinning 64x170MB in PKL cache)
@@ -80,6 +84,7 @@ from compat import (
     is_gvhmr_payload,
     load_joblib_compat,
     normalize_person_name,
+    person_mapping_signature,
     resolve_person_payload,
     resolve_target_track_ids,
     smpl_verts_from_params,
@@ -209,8 +214,10 @@ def _load_verts_if_available(paths: dict, occlusion_enabled: bool, target_person
     person_1 = resolve_person_payload(raw_1, pkl_path=wham_path_1, target_person=target_person)
     person_2 = resolve_person_payload(raw_2, pkl_path=wham_path_2, target_person=target_person)
 
-    verts_cam1 = _get_or_synth_verts(person_1, _verts_cache_key(wham_path_1, f"target:{target_person}")) if person_1 else None
-    verts_cam2 = _get_or_synth_verts(person_2, _verts_cache_key(wham_path_2, f"target:{target_person}")) if person_2 else None
+    # The tracks of a person can differ between units for one pkl (association.method=track_assoc):
+    # the mapping signature keeps the cache keys apart ("" under oracle: keys unchanged).
+    verts_cam1 = _get_or_synth_verts(person_1, _verts_cache_key(wham_path_1, f"target:{target_person}{person_mapping_signature(wham_path_1)}")) if person_1 else None
+    verts_cam2 = _get_or_synth_verts(person_2, _verts_cache_key(wham_path_2, f"target:{target_person}{person_mapping_signature(wham_path_2)}")) if person_2 else None
     if person_1 is None or person_2 is None or verts_cam1 is None or verts_cam2 is None:
         raise ValueError("Neither 'verts_cam' nor 'verts' found in WHAM PKL inputs; fusion.occlusion.enabled requires mesh vertices")
 
@@ -310,6 +317,16 @@ def _confidence2d_for_frame(data: dict, frame_idx: int, profiles: dict) -> dict:
         "camera1": _frame_confidence_from_profile(profiles.get("camera1"), source_indices.get("camera1"), frame_idx),
         "camera2": _frame_confidence_from_profile(profiles.get("camera2"), source_indices.get("camera2"), frame_idx),
     }
+
+
+def _cam_vis_entry_key(data: dict, cam_k: str, source_frame: int) -> tuple:
+    """Key of one frame in a _CAM_VIS_CACHE bucket: source frame + digest of that camera's exported joints."""
+    h = hashlib.blake2b(digest_size=16)
+    joints = data.get(cam_k) or {}
+    for name in sorted(joints):
+        h.update(str(name).encode("utf-8"))
+        h.update(np.asarray(joints[name], dtype=np.float64).tobytes())
+    return int(source_frame), h.hexdigest()
 
 
 def _source_frame_indices(data: dict, frame_idx: int) -> dict[str, int]:
@@ -1197,6 +1214,7 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
             return None
         key = (
             str(p.resolve()), p.stat().st_mtime_ns, str(inputs.get("target_person", "")),
+            person_mapping_signature(p),
             bool(config.get("pose_export", {}).get("use_world_coords", False)),
             bool(multi_person_enabled), float(occlusion_cfg["tau"]),
             inter_radius, inter_min_hits, inter_tau,
@@ -1226,8 +1244,8 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
         if cam1_vis_cache is not None and cam2_vis_cache is not None and file_paths:
             loaded_raw_poses = [_load_pose_frame(p, metadata_dir=metadata_dir) for p in file_paths]
             need_verts = any(
-                (_source_frame_indices(d, _frame_index(p))["camera1"] not in cam1_vis_cache)
-                or (_source_frame_indices(d, _frame_index(p))["camera2"] not in cam2_vis_cache)
+                (_cam_vis_entry_key(d, "camera1", _source_frame_indices(d, _frame_index(p))["camera1"]) not in cam1_vis_cache)
+                or (_cam_vis_entry_key(d, "camera2", _source_frame_indices(d, _frame_index(p))["camera2"]) not in cam2_vis_cache)
                 for p, d in zip(file_paths, loaded_raw_poses)
             )
         if need_verts:
@@ -1294,10 +1312,12 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
             cam1_frame = source_frames["camera1"]
             cam2_frame = source_frames["camera2"]
             pre_vis = {}
-            if cam1_vis_cache is not None and cam1_frame in cam1_vis_cache:
-                pre_vis["camera1"] = cam1_vis_cache[cam1_frame]
-            if cam2_vis_cache is not None and cam2_frame in cam2_vis_cache:
-                pre_vis["camera2"] = cam2_vis_cache[cam2_frame]
+            vis_key1 = _cam_vis_entry_key(data, "camera1", cam1_frame) if cam1_vis_cache is not None else None
+            vis_key2 = _cam_vis_entry_key(data, "camera2", cam2_frame) if cam2_vis_cache is not None else None
+            if cam1_vis_cache is not None and vis_key1 in cam1_vis_cache:
+                pre_vis["camera1"] = cam1_vis_cache[vis_key1]
+            if cam2_vis_cache is not None and vis_key2 in cam2_vis_cache:
+                pre_vis["camera2"] = cam2_vis_cache[vis_key2]
 
             if wham_loaded and (len(pre_vis) < 2):
                 idx1 = frame_rows_1.get(cam1_frame)
@@ -1315,7 +1335,7 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
                             extra_verts=ex1, inter_person_radius=inter_radius,
                             inter_person_min_hits=inter_min_hits, inter_person_tau=inter_tau,
                         )
-                        cam1_vis_cache[cam1_frame] = v1_mesh
+                        cam1_vis_cache[vis_key1] = v1_mesh
                         pre_vis["camera1"] = v1_mesh
                     if cam2_vis_cache is not None and "camera2" not in pre_vis:
                         c2_j = {k: np.asarray(v, dtype=float) for k, v in data["camera2"].items()}
@@ -1324,7 +1344,7 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
                             extra_verts=ex2, inter_person_radius=inter_radius,
                             inter_person_min_hits=inter_min_hits, inter_person_tau=inter_tau,
                         )
-                        cam2_vis_cache[cam2_frame] = v2_mesh
+                        cam2_vis_cache[vis_key2] = v2_mesh
                         pre_vis["camera2"] = v2_mesh
                 else:
                     # Dùng tqdm.write thay cho print trong vòng lặp

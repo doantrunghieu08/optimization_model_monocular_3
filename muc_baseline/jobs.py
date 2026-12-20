@@ -162,6 +162,22 @@ def download_video(file_id, dest_dir, what):
     return path
 
 
+MUC_TRACK_ASSOC_TODO = (
+    "MUC does not support association.method=track_assoc yet: its views are computed once per (person, camera) "
+    "from the *_person_mapping.txt files and pairs look them up by (person, camera), so under track_assoc the "
+    "Slave view would be the GT-labelled track instead of the matched one. Set association.method: oracle "
+    "in configs/pipeline.yml for MUC.")
+
+
+def check_association_oracle(pipeline_config=None):
+    """Stop the MUC stage under association.method=track_assoc (MUC_TRACK_ASSOC_TODO)."""
+    import yaml
+    from track_association import association_cfg
+    cfg = yaml.safe_load((ROOT / (pipeline_config or PIPELINE_CONFIG)).read_text(encoding="utf-8"))
+    if association_cfg(cfg)["method"] != "oracle":
+        raise JobError(MUC_TRACK_ASSOC_TODO)
+
+
 def build_job(config, pred_dir, data_dir="inputs/drive_gvhmr", videos=None, video_dirs=(), ckpt="rich",
               only=None, download=True, log=print):
     """Write job.json for one YAML. Returns (status, message, job_path):
@@ -170,6 +186,7 @@ def build_job(config, pred_dir, data_dir="inputs/drive_gvhmr", videos=None, vide
     raises JobError (missing video / bad input) or DownloadError (retry later)."""
     import yaml
     from run_method_comparison import build_units
+    check_association_oracle()
     brute = yaml.safe_load(Path(config).read_text(encoding="utf-8"))
     units = build_units(brute)
     if only:   # (person, master, slave), e.g. the smoke pair

@@ -10,6 +10,11 @@ A large positive margin means the track follows the other person. The evaluator
 excludes frames with margin > evaluation.identity_mask.margin_mm. Uses GT, so it is
 an evaluation-set filter only; it never feeds the fusion.
 
+track_margins[<pkl stem>][<track>][<person>] holds the same margin for every single track (every frame
+of the track; null where it cannot be computed). Under association.method=track_assoc the Slave's
+track is the one matched to the Master's track, not the one its mapping gives the person, so the
+evaluator reads the Slave side from here (track_association.py).
+
 pkl / ground_truth_dir may be Google Drive File IDs: preprocessing_data.label_persons
 then downloads them and writes pkl_local / ground_truth_dir_local (absolute paths) into
 the same YAML, which are read here.
@@ -23,7 +28,8 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from compat import load_joblib_compat, resolve_person_payload, smpl_verts_from_params
+from compat import (_gvhmr_to_payload, is_gvhmr_payload, load_joblib_compat, resolve_person_payload,
+                    smpl_verts_from_params)
 from evaluation_pipeline.executor import _compute_pa_mpjpe, _load_ground_truth, _parse_new_gt
 from keypoints_map import load_keypoints3d_map
 
@@ -57,7 +63,7 @@ def build(brute_cfg_path, persons=None):
     gt = {p: {f: _parse_new_gt(it, names, kmap)
               for f, it in _load_ground_truth(truth_dir / "_.json", truth_dir=truth_dir, target_person=p).items()}
           for p in persons}
-    out = {}
+    out, per_track = {}, {}
     for cam in seg["cameras"]:
         pkl = input_path(cam, "pkl", brute_cfg_path)
         raw = load_joblib_compat(pkl)
@@ -68,27 +74,56 @@ def build(brute_cfg_path, persons=None):
             track = resolve_person_payload(raw, pkl_path=pkl, target_person=person)
             margins = {}
             if track is not None and others:
-                verts = track.get("verts_cam") if track.get("verts_cam") is not None else track.get("verts")
-                if verts is None and all(track.get(k) is not None for k in ("pose", "trans", "betas")):
-                    verts = smpl_verts_from_params(track["pose"], track["trans"], track["betas"])
-                if verts is not None:
-                    for row, fid in enumerate(np.asarray(track["frame_ids"]).astype(int)):
-                        if fid not in gt[person]:
-                            continue
-                        other_gts = [gt[o][fid] for o in others if fid in gt[o]]
-                        if not other_gts:
-                            continue
-                        jt = J @ np.asarray(verts[row])
-                        pred = {n: jt[i] for n, i in reg_idx.items()}
-                        own = _compute_pa_mpjpe(pred, gt[person][fid], keys)[0]
-                        # ponytail: N-person margin = PA(own) - min_{other != own} PA(other)
-                        oth = min(_compute_pa_mpjpe(pred, og, keys)[0] for og in other_gts)
-                        margins[str(int(fid))] = round(own - oth, 2)
+                for fid, pa in _frame_pa(track, gt, J, reg_idx, keys).items():
+                    m = _margin(pa, person, others)
+                    if m is not None:
+                        margins[str(fid)] = m
             out[stem][person] = margins
             bad = sum(m > 10 for m in margins.values())
             print(f"{cam['id']} {person}: {bad}/{len(margins)} frames margin>10mm")
+        per_track[stem] = {}
+        if isinstance(raw, dict):
+            for tid, entry in raw.items():
+                if not isinstance(entry, dict):
+                    continue
+                one = _gvhmr_to_payload(entry, pkl_path=pkl) if is_gvhmr_payload(entry) else entry
+                pa_by_frame = _frame_pa(one, gt, J, reg_idx, keys, every_frame=True)
+                per_track[stem][str(tid)] = {
+                    person: {str(fid): _margin(pa, person, [p for p in persons if p != person])
+                             for fid, pa in pa_by_frame.items()}
+                    for person in persons}
     return {"description": "margin_mm = PA(own) - min_other PA(other); exclude frames with margin > margin_mm",
-            "source": str(brute_cfg_path), "margins": out}
+            "source": str(brute_cfg_path), "margins": out, "track_margins": per_track}
+
+
+def _frame_pa(track, gt, J, reg_idx, keys, every_frame=False):
+    """{GT frame id: {person: PA-MPJPE of the track against that person's GT}} over the track's frames.
+    every_frame: also frames without any GT (empty dict), so every frame of the track is listed."""
+    verts = track.get("verts_cam") if track.get("verts_cam") is not None else track.get("verts")
+    if verts is None and all(track.get(k) is not None for k in ("pose", "trans", "betas")):
+        verts = smpl_verts_from_params(track["pose"], track["trans"], track["betas"])
+    if verts is None or track.get("frame_ids") is None:
+        return {}
+    out = {}
+    for row, fid in enumerate(np.asarray(track["frame_ids"]).astype(int)):
+        fid = int(fid)
+        have = [p for p in gt if fid in gt[p]]
+        if not have:
+            if every_frame:
+                out[fid] = {}
+            continue
+        jt = J @ np.asarray(verts[row])
+        pred = {n: jt[i] for n, i in reg_idx.items()}
+        out[fid] = {p: _compute_pa_mpjpe(pred, gt[p][fid], keys)[0] for p in have}
+    return out
+
+
+def _margin(pa, person, others):
+    """PA(own) - min over the other persons with GT at this frame (N persons); None when not computable."""
+    other = [pa[o] for o in others if o in pa]
+    if person not in pa or not other:
+        return None
+    return round(pa[person] - min(other), 2)
 
 
 if __name__ == "__main__":

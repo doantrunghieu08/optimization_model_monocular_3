@@ -345,10 +345,13 @@ def _load_json(p: Path) -> dict:
         return json.load(f)
 
 
-def _identity_excluded_ids(mask_cfg, pkl_stem: str, person: str) -> set[int]:
+def _identity_excluded_ids(mask_cfg, pkl_stem: str, person: str, tracks=None) -> set[int]:
     """GT frame ids whose input track follows the wrong person (see build_identity_mask.py).
 
     mask_cfg: {"path": <json>, "margin_mm": float} or None. Evaluation-set filter only.
+    tracks: None = the person's tracks from the pkl's mapping (margins[stem][person]); a list = these
+    tracks of the pkl (association.method=track_assoc, Slave side): their per-track margins against
+    `person`, joined per frame like compat._merge_person_tracks (the longest track wins a frame).
     """
     if not mask_cfg or not mask_cfg.get("path"):
         return set()
@@ -356,16 +359,33 @@ def _identity_excluded_ids(mask_cfg, pkl_stem: str, person: str) -> set[int]:
     if data is None:
         # path may be one file or a list (one mask per dataset); margins are merged by pkl stem.
         raw_paths = mask_cfg["path"] if isinstance(mask_cfg["path"], (list, tuple)) else [mask_cfg["path"]]
-        data = {"margins": {}}
+        data = {"margins": {}, "track_margins": {}}
         for raw in raw_paths:
             path = Path(raw)
             if not path.is_absolute():
                 path = Path(__file__).resolve().parents[1] / path
-            data["margins"].update(_load_json(path).get("margins", {}))
+            loaded = _load_json(path)
+            data["margins"].update(loaded.get("margins", {}))
+            data["track_margins"].update(loaded.get("track_margins", {}))
         mask_cfg["_data"] = data
     margin = float(mask_cfg.get("margin_mm", 10.0))
-    per_frame = data.get("margins", {}).get(pkl_stem, {}).get(str(person).lower(), {})
-    return {int(fid) for fid, value in per_frame.items() if float(value) > margin}
+    person = str(person).lower()
+    if tracks is None:
+        per_frame = data.get("margins", {}).get(pkl_stem, {}).get(person, {})
+    else:
+        by_track = data.get("track_margins", {}).get(pkl_stem)
+        if by_track is None:
+            raise ValueError(f"identity mask {mask_cfg['path']} has no per-track margins for {pkl_stem}: "
+                             "association.method=track_assoc needs them; rebuild it with build_identity_mask.py")
+        missing = [t for t in tracks if str(t) not in by_track]
+        if missing:
+            raise ValueError(f"identity mask: tracks {missing} of {pkl_stem} are not in its per-track margins")
+        chosen = [by_track[str(t)].get(person, {}) for t in tracks]
+        per_frame = {}
+        for m in sorted(chosen, key=len, reverse=True):   # stable: ties keep the order of `tracks`
+            for fid, value in m.items():
+                per_frame.setdefault(fid, value)
+    return {int(fid) for fid, value in per_frame.items() if value is not None and float(value) > margin}
 
 
 def _write_coverage(out_dir: Path, pose_dir: Path, gt_cam1: dict, gt_cam2: dict,
@@ -786,7 +806,9 @@ def run_evaluation(config: dict, json_cache: Optional[dict] = None) -> None:
     id_mask_cfg = eval_cfg.get("identity_mask")
     identity_excluded = {
         "camera1": _identity_excluded_ids(id_mask_cfg, cam1_gt_stem, target_person),
-        "camera2": _identity_excluded_ids(id_mask_cfg, cam2_gt_stem, target_person),
+        # association.method=track_assoc: the Slave track is the one matched to the Master's track.
+        "camera2": _identity_excluded_ids(id_mask_cfg, cam2_gt_stem, target_person,
+                                          tracks=(id_mask_cfg or {}).get("camera2_tracks")),
     }
     identity_skipped = 0
     paired_with_gt = 0   # frames both tracks cover and the GT has (before the identity mask)

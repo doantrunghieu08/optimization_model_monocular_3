@@ -19,3 +19,6 @@ kornia==0.8.2
 ultralytics==8.4.53
 einops==0.8.1
 tqdm
+# GT-free cross-camera track association (association.method: track_assoc in configs/pipeline.yml).
+# Needs torch only to read hmr4d_results_<track>.pt; the GVHMR bundle pkl files are read without it.
+track-assoc @ git+https://github.com/bkhnk48/track-assoc.git@v1.1.0
