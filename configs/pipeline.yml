@@ -245,7 +245,7 @@ fusion:
 #                ghép với track của P ở Master; *_person_mapping.txt của Slave không được đọc.
 #                Nhãn GT của Master chỉ dùng để chấm điểm. Cần: pip install -r requirements.txt.
 association:
-  method: oracle        # oracle | track_assoc
+  method: track_assoc        # oracle | track_assoc
   store_dir: null       # null = vị trí mặc định của track-assoc (<sequence>/exo/track_assoc)
 learnable:
   enabled: false
