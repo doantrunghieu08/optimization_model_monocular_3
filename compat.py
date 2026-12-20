@@ -23,6 +23,7 @@ def configure_stdout_encoding():
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
 
+from contextlib import contextmanager
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -89,6 +90,40 @@ def normalize_person_name(target_person):
     return s
 
 
+# association.method=track_assoc (track_association.py): realpath of a Slave pkl -> the mapping
+# {matched Slave track: person} that replaces its *_person_mapping.txt inside person_mapping_override().
+_MAPPING_OVERRIDES = {}
+
+
+def _mapping_key(pkl_path):
+    return os.path.realpath(str(pkl_path))
+
+
+@contextmanager
+def person_mapping_override(overrides):
+    """Inside the block, parse_person_mapping(pkl) returns overrides[pkl] (track -> person) instead of
+    reading the pkl's *_person_mapping.txt; every reader (pose export, fusion, mask, 2D, MUC) then
+    resolves the person's tracks from it. Used per unit for the Slave under association.method =
+    track_assoc. Empty overrides = no change."""
+    saved = dict(_MAPPING_OVERRIDES)
+    _MAPPING_OVERRIDES.update({_mapping_key(p): {str(k): str(v).lower() for k, v in m.items()}
+                               for p, m in (overrides or {}).items()})
+    try:
+        yield
+    finally:
+        _MAPPING_OVERRIDES.clear()
+        _MAPPING_OVERRIDES.update(saved)
+
+
+def person_mapping_signature(pkl_path):
+    """'' when the pkl's mapping file is used; otherwise a stable text of its override, for caches
+    that are keyed by (pkl, person) and live across units."""
+    if pkl_path is None or not _MAPPING_OVERRIDES:
+        return ""
+    m = _MAPPING_OVERRIDES.get(_mapping_key(pkl_path))
+    return "" if m is None else "|override:" + ",".join(f"{k}={v}" for k, v in sorted(m.items()))
+
+
 def parse_person_mapping(pkl_path):
     if pkl_path is None:
         return {}
@@ -96,7 +131,12 @@ def parse_person_mapping(pkl_path):
 
     """`<pkl stem>_person_mapping.txt` wins; otherwise the folder's single *person_mapping.txt.
     Several mappings and none named after this pkl -> error. Parent folders are never searched:
-    that used to hand one camera's labels to every pkl of a shared folder (wrong identity)."""
+    that used to hand one camera's labels to every pkl of a shared folder (wrong identity).
+    Inside person_mapping_override() the override of this pkl is returned and no file is read."""
+    if _MAPPING_OVERRIDES:
+        override = _MAPPING_OVERRIDES.get(_mapping_key(pkl_path))
+        if override is not None:
+            return dict(override)
     pkl_path = Path(pkl_path)
     own = pkl_path.parent / f"{pkl_path.stem}_person_mapping.txt"
     if own.is_file():

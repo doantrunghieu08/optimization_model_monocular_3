@@ -29,6 +29,30 @@ Gộp track (`_merge_person_tracks`):
 
 Nếu mapping tồn tại nhưng không có dòng nào cho người đang xét, code **không lấy người khác thay thế**. Cặp camera đó bị lỗi, và report chỉ bỏ cặp đó.
 
+### 2b. Ghép track giữa hai camera: `association.method`
+
+Khoá `association` trong `configs/pipeline.yml` chọn cách lấy track của P ở **slave**:
+
+```yaml
+association:
+  method: oracle        # oracle | track_assoc
+  store_dir: null       # null = vị trí mặc định của track-assoc
+```
+
+- **`oracle`** (mặc định, như cũ): mỗi camera lấy track của P theo mapping của chính nó. Vì cả hai mapping đều do `label_persons.py` tạo từ GT, danh tính giữa hai camera là oracle. Không có khoá này cũng là `oracle`, và kết quả cũ chạy lại vẫn ra y hệt (khoá không được tính vào `config_sha` khi là `oracle`).
+- **`track_assoc`**: không dùng GT để ghép.
+  - Master giữ các track của P theo mapping của master. Nhãn này chỉ dùng để chấm điểm và không đi vào fusion.
+  - Track slave của track master `m` là `get_or_create({master: pkl, slave: pkl}).match(master, slave)[m]` của package [track-assoc](https://github.com/bkhnk48/track-assoc) (bản `v1.1.0`, ghi trong `requirements.txt`). Package này giải Hungarian trên xoay GVHMR (`global_orient`, `body_pose`), không dùng GT, nội tại hay ngoại tại. Repo không cài lại thuật toán này.
+  - Mapping của slave **không được đọc**. Thay vào đó, `run_method_comparison.py` đặt cho pkl slave một mapping `{track slave đã ghép: nhãn của track master}` trong suốt unit (`compat.person_mapping_override`). Nhờ vậy pose export, fusion, mask và 2D đều dùng đúng track đã ghép.
+  - Master có nhiều track của P thì mỗi track được ghép riêng, rồi các track slave được ghép thành một bằng cùng quy tắc "dài nhất thắng" ở trên.
+  - Track master không ghép được thì slave không có track đó. Nếu P không còn track nào ở slave, unit lỗi đúng như trường hợp người không có track ở slave với `oracle`.
+  - Mỗi dòng kết quả có thêm `assoc_master_tracks`, `assoc_slave_tracks`, `assoc_unmatched`. Cuối lần chạy, mỗi worker in số track master không ghép được và số unit không còn track slave.
+- Tên camera là id trong config (`cam19`, `cam20`, …), không suy từ tên file. File ghép là `<store_dir>/v1/<camA>__<camB>.json`, mặc định `<sequence>/exo/track_assoc/v1/`, dùng chung với Kineo. Nếu file được tạo từ kết quả GVHMR khác, track-assoc báo `StaleAssociationError` và lần chạy dừng lại; code không tự tính lại.
+- **Chấm điểm:** đầu ra fusion của P lấy GT của P, tức nhãn của track ở **master**. Ghép nhầm thì slave mang pose của người khác vào fusion, và sai số hiện ra trong độ đo. Baseline mono là pose của master, nên dùng cùng nhãn.
+- **Mask:** phía master giữ nguyên. Phía slave được tính trên đúng track đã ghép: `build_identity_mask.py` ghi thêm `track_margins[pkl][track][người]` cho từng track riêng lẻ, và evaluator dùng margin của track đã ghép so với P (`identity_mask.camera2_tracks`). Mask cũ không có `track_margins` sẽ bị từ chối ở chế độ này: cần tạo lại.
+- Tập frame được chấm vẫn là `F_M ∩ F_S ∩ F_GT`, với S là track slave đã ghép.
+- **MUC chưa hỗ trợ `track_assoc`:** view của MUC được tính một lần cho mỗi (người, camera) theo mapping. Ở chế độ này `run_method_comparison.py` và `muc_baseline/jobs.py` dừng lại thay vì dùng nhầm view oracle.
+
 ## 3. Frame nào được chấm
 
 Đơn vị tính là **(người P, camera master, camera slave)**. Mỗi người được tính riêng. Một frame `f` được chấm cho đơn vị này khi:
@@ -91,7 +115,7 @@ Report chỉ dùng các cặp có đủ cả `aotr`, `naive` và `adaptive_naive
 
 1. **Frame bị đứt quãng được coi là liền nhau khi làm mượt.** Pose export đánh số lại các frame chung thành 1..N. Bộ làm mượt `postprocess_aotr_3d` (Savitzky–Golay và ràng buộc gia tốc) không nhận `frame_id`, nên trong ví dụ trên frame 119 và 150 bị xử lý như hai frame kề nhau. Nó áp cho AOTR và cho baseline nào bật `use_aotr_stability`. Phần "frame trước" trong fusion cũng lấy theo thứ tự danh sách. **Chưa đo ảnh hưởng của việc này đến số liệu.** Riêng độ đo ACCEL chỉ dùng các bộ ba frame có `frame_id` liên tiếp (sau mask).
 2. **Quy tắc "track dài nhất thắng"** có thể chọn nhầm khi hai track chồng frame và track dài đang bám sai người. Ở bản masked, mask loại được các frame lệch quá 10 mm; bản unmasked thì giữ.
-3. **Gán danh tính có dùng GT** (nếu mapping do `label_persons.py` tạo hoặc được sửa bằng mắt theo người thật). Cần nêu là oracle assignment, kể cả với bản unmasked.
+3. **Gán danh tính có dùng GT** (nếu mapping do `label_persons.py` tạo hoặc được sửa bằng mắt theo người thật). Với `association.method: oracle`, cần nêu là oracle assignment, kể cả với bản unmasked. Với `track_assoc`, việc ghép giữa hai camera không dùng GT; chỉ nhãn của master (để chọn GT khi chấm) còn dùng GT.
 4. **Số frame tracker bỏ sót** chưa có trong kết quả cũ. Cần chạy lại bằng runner mới để có `coverage.json`.
 5. **Nghi vấn lỗi ở `configs/identity_mask_005_sword3.json`:** file chỉ có một khoá `wham_output`, với aria01 có 596 frame và aria02 có 0 frame. Mask được tra theo tên pkl, nên nếu nhiều camera cùng tên `wham_output.pkl` thì chúng ghi đè lên nhau, và margin của một camera bị áp cho mọi camera. `configs/pipeline.yml` đang liệt kê file này. 005_sword3 **không nằm trong** 9 sequence của `report_all.txt`. Nên đổi tên pkl theo từng camera và tạo lại mask trước khi dùng sequence này.
 6. Trong 9 sequence của report, chỉ mask của 001_mma5, 001_sword3 và 002_mma5 có trên máy này, mỗi file 20 khoá. Mask của 6 sequence còn lại không có ở đây nên **chưa kiểm tra được**.
