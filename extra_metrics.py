@@ -3,7 +3,8 @@
   python extra_metrics.py run ARGS...  = run_method_comparison.py run ARGS..., plus every evaluation also writes ALIGNED_cam1.csv
                     (the scored joints after the repo's MPJPE alignment: hip-midpoint root + one rotation per
                     camera, mm). Use with --keep-per-frame so the file is kept per unit.
-  python extra_metrics.py score OUT_DIR = metrics per (person, master, slave, mask, module) from OUT_DIR/per_frame/*/ALIGNED_cam1.csv
+  python extra_metrics.py score OUT_DIR = metrics per (person, master, slave, mask, method) and ALL (every
+                    person-frame of the pair pooled) from OUT_DIR/per_frame/*/ALIGNED_cam1.csv
 
 Definitions (scored coco17 joints, same frames as the repo's MPJPE):
   3DPCK@150  % joints with error < 150 mm          AUC   mean 3DPCK over thresholds 0,5,...,150 mm
@@ -76,11 +77,13 @@ def frame_metrics(P, T, names):
 
 
 def score(out_dir):
+    """Per person, then ALL = every (person, frame) of a camera pair pooled, as multi-person benchmarks do
+    (Panoptic MPJPE/AP pool all matched people; Shelf/Campus PCP is per actor + average)."""
     import pandas as pd
     out_dir = Path(out_dir)
     res = pd.concat([pd.read_csv(f) for f in sorted(out_dir.glob("results_w*.csv"))], ignore_index=True)
-    res = res[res.status.astype(str).str.startswith("ok")]
-    recs = []
+    ok = res[res.status.astype(str).str.startswith("ok")]
+    rows = []
     for d in sorted((out_dir / "per_frame").glob("*")):
         f = d / "ALIGNED_cam1.csv"
         if not f.is_file():
@@ -88,25 +91,53 @@ def score(out_dir):
         a = pd.read_csv(f)
         pa = pd.read_csv(d / "PA-MPJPE_cam1.csv", na_values="N/A")
         pa = pa[pd.to_numeric(pa.Frame, errors="coerce").notna()]
-        r = next(r for _, r in res.iterrows() if d.name.startswith(
+        pa.index = pa.Frame.astype(int)
+        r = next(r for _, r in ok.iterrows() if d.name.startswith(
             f"{r.segment}_{r.split}_{r.person}_{r.master}_{r.slave}_") and d.name.endswith(f"_{r.method}_{r['mask']}"))
         for mod, g in a.groupby("module", sort=False):
-            fm = [frame_metrics(h[["px", "py", "pz"]].to_numpy(), h[["tx", "ty", "tz"]].to_numpy(), h.joint.tolist())
-                  for _, h in g.groupby("Frame")]
-            m = {k: float(np.nanmean([x[k] for x in fm])) for k in fm[0]}
             label = "GVHMR mono (master)" if mod == "posed" else r.method
-            recs.append({"person": r.person, "master": r.master, "slave": r.slave, "mask": r["mask"], "method": label,
-                         "slave_track": r.get("assoc_slave_tracks", ""), "frames": len(fm),
-                         "MPJPE": m["mpjpe"], "PA-MPJPE": float(pa[f"{mod}_priority1_mm"].mean()),
-                         "N-MPJPE": m["n_mpjpe"], "3DPCK@150": m["pck150"], "AUC": m["auc"], "PCP": m["pcp"],
-                         "MPJPE_repo": float(r["mpjpe_mono" if mod == "posed" else "mpjpe"])})
-    t = pd.DataFrame(recs).drop_duplicates(["person", "master", "slave", "mask", "method"])
-    assert (t.MPJPE - t.MPJPE_repo).abs().max() < 0.006, "recomputed MPJPE differs from the repo's"
-    t = t.drop(columns="MPJPE_repo").sort_values(["mask", "person", "master", "method"])
+            for fr, h in g.groupby("Frame"):
+                m = frame_metrics(h[["px", "py", "pz"]].to_numpy(), h[["tx", "ty", "tz"]].to_numpy(), h.joint.tolist())
+                rows.append({"person": r.person, "master": r.master, "slave": r.slave, "mask": r["mask"],
+                             "method": label, "slave_track": r.get("assoc_slave_tracks", ""), "frame": int(fr),
+                             "MPJPE": m["mpjpe"], "PA-MPJPE": float(pa.loc[int(fr), f"{mod}_priority1_mm"]),
+                             "N-MPJPE": m["n_mpjpe"], "3DPCK@150": m["pck150"], "AUC": m["auc"], "PCP": m["pcp"]})
+    fr = pd.DataFrame(rows).drop_duplicates(["person", "master", "slave", "mask", "method", "frame"])
+    fr.to_csv(out_dir / "extra_metrics_frames.csv", index=False)
+    # Repo check: per-person mean MPJPE must equal results_w*.csv.
+    ref = ok.drop_duplicates(["person", "master", "slave", "mask", "method"])
+    for _, r in ref.iterrows():
+        sel = fr[(fr.person == r.person) & (fr.master == r.master) & (fr.slave == r.slave) & (fr["mask"] == r["mask"])]
+        for lab, col in (("GVHMR mono (master)", "mpjpe_mono"), (r.method, "mpjpe")):
+            v = sel[sel.method == lab].MPJPE.mean()
+            assert abs(v - float(r[col])) < 0.006, ("recomputed MPJPE differs from the repo's", r.person, lab, v, r[col])
+    # Coverage: frames with GT where both cameras have the person's track (misses of the matching count here).
+    # GT length per person (a unit that failed, e.g. no Slave match, may have no gt_frames of its own).
+    gt_len = res.groupby("person").gt_frames.max() if "gt_frames" in res else pd.Series(dtype=float)
+    metrics = ["MPJPE", "PA-MPJPE", "N-MPJPE", "3DPCK@150", "AUC", "PCP"]
+    out = []
+    for (master, slave, mask, method), g in fr.groupby(["master", "slave", "mask", "method"], sort=False):
+        persons = sorted(g.person.unique())
+        all_persons = sorted(res[(res.master == master) & (res.slave == slave)].person.unique())
+        for who in persons + ["ALL"]:
+            h = g if who == "ALL" else g[g.person == who]
+            ps = all_persons if who == "ALL" else [who]
+            n_gt = sum(float(gt_len.get(p, np.nan)) for p in ps)
+            n_paired = sum(float(ok[(ok.person == p) & (ok.master == master) & (ok.slave == slave)
+                                    & (ok["mask"] == "unmasked")].frames.max() if p in persons else 0) for p in ps)
+            rec = {"person": who, "master": master, "slave": slave, "mask": mask, "method": method,
+                   "slave_track": "" if who == "ALL" else h.slave_track.iloc[0], "frames": len(h),
+                   **{k: h[k].mean() for k in metrics}, "coverage%": 100 * n_paired / n_gt if n_gt else np.nan}
+            rec["3DPCK@150 (all GT)"] = rec["3DPCK@150"] * rec["coverage%"] / 100
+            out.append(rec)
+    t = pd.DataFrame(out)
+    t["_all"] = t.person == "ALL"
+    t = t.sort_values(["mask", "master", "_all", "person", "method"]).drop(columns="_all")
     t.to_csv(out_dir / "extra_metrics.csv", index=False)
-    pd.set_option("display.width", 220)
+    pd.set_option("display.width", 250)
     print(t.round(2).to_string(index=False))
-
+    print("ALL = every (person, frame) pooled (frame-weighted). coverage% = GT frames where both cameras have the "
+          "person's track (unmasked); 3DPCK (all GT) counts the uncovered GT frames as 0 (MuPoTS 'all' style).")
 
 if __name__ == "__main__":
     {"run": run, "score": lambda a: score(a[0])}[sys.argv[1]](sys.argv[2:])
