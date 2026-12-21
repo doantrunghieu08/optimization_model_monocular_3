@@ -1256,6 +1256,14 @@ def run_stage(a, seq, cfg, mask, out, plogs, n_auto, mem, ran, summary, stage=No
         out.mkdir(parents=True, exist_ok=True)
         log(f"4. kết quả: {rel(out)}; {link_runs(out, a.runs_dir, out.name if not main else seq + ('_smoke' if a.smoke else ''))}")
 
+    if uses_muc(a) and not a.no_run and out.is_dir():   # cặp đã xong không chấm lại: đừng giữ số MUC của bản cũ
+        from muc_baseline.shared import stale_results
+        old = stale_results(rel(out))
+        if old:
+            log(f"5. DỪNG: kết quả MUC cũ, resume sẽ giữ số cũ. {old}")
+            summary.append((tag, "kết quả MUC của bản cũ: đổi tên thư mục rồi chạy lại"))
+            return "fail"
+
     # 5a. chạy thử 1 cặp
     if a.smoke:
         if a.dry_run:

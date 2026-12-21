@@ -1,4 +1,4 @@
-"""Helpers shared by the MUC baseline stages. numpy + stdlib only, Python 3.9: imported both by venv311
+"""Helpers shared by the MUC baseline stages. numpy + stdlib (scipy in full_camera_root), Python 3.9: imported both by venv311
 (jobs.py, fusion_pipeline/muc.py) and by the MUC conda env (infer.py).
 
 Named shared.py, not common.py: infer.py runs inside MUC_BK, whose own package is called `common`.
@@ -22,7 +22,7 @@ import numpy as np
 
 # Bump when the stage-1 or stage-2 computation changes: stored in every npz, checked before reuse.
 VIEW_REVISION = "muc_view_v1"
-PAIR_REVISION = "muc_pair_v1"
+PAIR_REVISION = "muc_pair_v2"   # v2: root orientation in the full camera (v1 left it in the crop camera)
 
 # MUC (common/pose_nets/config.py): crop 512x384 (h, w), body branch 256x192, virtual camera
 # focal 5000 px with the principal point at the centre of the body branch.
@@ -134,6 +134,33 @@ def real_camera_translation(anchor, cam_trans, box, K, focal=VIRTUAL_FOCAL, prin
     return X - p
 
 
+def crop_axis_rotation(box, K, princpt=VIRTUAL_PRINCPT, body_size=(INPUT_BODY_SHAPE[1], INPUT_BODY_SHAPE[0])):
+    """(T, 3, 3) rotations from MUC's virtual crop camera to the full-image camera K: the smallest rotation taking the
+    optical axis (0, 0, 1) to the ray through the crop's principal point (its centre). Identity when that point is the
+    principal point of K. box: (T, 4); K: (3, 3) or (T, 3, 3)."""
+    box, K = np.asarray(box, float).reshape(-1, 4), np.asarray(K, float)
+    K = np.broadcast_to(K, (len(box), 3, 3)) if K.ndim == 2 else K
+    u = box[:, 0] + princpt[0] * box[:, 2] / body_size[0]
+    v = box[:, 1] + princpt[1] * box[:, 3] / body_size[1]
+    d = np.stack([(u - K[:, 0, 2]) / K[:, 0, 0], (v - K[:, 1, 2]) / K[:, 1, 1], np.ones(len(box))], axis=1)
+    x, y, z = (d / np.linalg.norm(d, axis=1, keepdims=True)).T
+    c = 1.0 / (1.0 + z)   # z > 0: the crop is in front of the camera
+    return np.stack([np.stack([1 - c * x * x, -c * x * y, x], 1),
+                     np.stack([-c * x * y, 1 - c * y * y, y], 1),
+                     np.stack([-x, -y, z], 1)], axis=1)
+
+
+def full_camera_root(root, box, K):
+    """MUC's root orientation (T, 3) axis-angle, given in its crop camera, in the full-image camera K. The network only
+    sees the crop, so a person away from the image centre looks turned by the angle of the crop's ray; GVHMR's
+    orientation is already in the full camera. Uses the estimated K only, no GT and no real calibration."""
+    from scipy.spatial.transform import Rotation
+    root = np.asarray(root, float).reshape(-1, 3)
+    if not len(root):
+        return root
+    return (Rotation.from_matrix(crop_axis_rotation(box, K)) * Rotation.from_rotvec(root)).as_rotvec()
+
+
 # ----------------------------------------------------------------------------- files
 def view_npz(pred_dir, sequence, person, camera):
     return Path(pred_dir) / sequence / "views" / person / f"{camera}.npz"
@@ -172,6 +199,26 @@ def npz_meta(path):
             return json.loads(str(z["meta"]))
     except (OSError, KeyError, ValueError):
         return None
+
+
+def stale_results(out_dir):
+    """Message when out_dir holds MUC scores made from pair files of another PAIR_REVISION, else None. Finished pairs
+    are not scored again, so resuming would keep the old numbers."""
+    import csv
+    out_dir = Path(out_dir)
+    try:
+        old = json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8")).get("muc_revision", "muc_pair_v1")
+    except (OSError, ValueError):
+        old = "muc_pair_v1"
+    if old == PAIR_REVISION:
+        return None
+    for f in sorted(out_dir.glob("results_w*.csv")):
+        with open(f, encoding="utf-8", newline="") as fh:
+            if any(str(r.get("method", "")).split("@")[0] == "muc" and str(r.get("status", "")).startswith("ok")
+                   for r in csv.DictReader(fh)):
+                return (f"{out_dir} holds MUC scores of {old}, the code now makes {PAIR_REVISION} (root orientation in "
+                        f"the full camera). Move it away and rerun: mv {out_dir} {out_dir}_{old}")
+    return None
 
 
 # ----------------------------------------------------------------------------- video table

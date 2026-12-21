@@ -247,6 +247,11 @@ def merge_seq(seq, sources, out_dir, tol, dry):
         if why:
             report.append(f"- `{rel(d)}`: BỎ cả nguồn ({'; '.join(why)})")
             continue
+        from muc_baseline.shared import stale_results
+        stale = stale_results(rel(d))
+        if stale:
+            report.append(f"- CẢNH BÁO `{rel(d)}`: MPJPE của MUC là của bản cũ. {stale}")
+            print(f"[{seq}] CẢNH BÁO: MPJPE của MUC là của bản cũ. {stale}", flush=True)
         kept, drop = [], {}
         cols = []
         for _, c, rs in read_rows(d):

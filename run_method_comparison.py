@@ -491,6 +491,11 @@ def cmd_run(a):
     mask = {"path": a.mask, "margin_mm": a.mask_margin} if a.mask else None
     commit = _git_commit()
     meta_path = out_dir / "run_meta.json"
+    if rows and any(m[1] == "muc" for m in methods):
+        from muc_baseline.shared import stale_results
+        stale = stale_results(out_dir)
+        if stale:
+            raise SystemExit(stale + " (or pass --fresh)")
     if rows and meta_path.exists():
         prev = read_run_meta(meta_path)
         prev_ext = bool(prev.get("ext", False))
@@ -535,7 +540,8 @@ def cmd_run(a):
     if path_maps or a.runs_root:   # where inputs / scratch were read from: never changes the numbers
         meta["path_map"], meta["runs_root"] = [f"{o}={n}" for o, n in path_maps], a.runs_root
     if muc_job is not None:
-        meta["muc_pred"] = str(a.muc_pred)
+        from muc_baseline.shared import PAIR_REVISION
+        meta["muc_pred"], meta["muc_revision"] = str(a.muc_pred), PAIR_REVISION
     if kineo:
         meta["kineo_pred"] = str(a.kineo_pred)
     write_run_meta(meta_path, meta, a.worker)

@@ -16,7 +16,8 @@ from fusion_pipeline.aotr_benchmark import evaluation_protocol, report_csv_name,
 from fusion_pipeline.muc import fuse_muc
 from muc_baseline import shared
 from muc_baseline.shared import (camera_id, drive_id, fill_boxes, keypoint_boxes, muc_crop_boxes, pair_npz,
-                                 process_bbox, read_video_table, real_camera_translation)
+                                 process_bbox, read_video_table, real_camera_translation,
+                                 PAIR_REVISION, crop_axis_rotation, full_camera_root, stale_results)
 
 ROOT = Path(__file__).resolve().parents[1]
 SMPLX_DIR = Path.home() / "Downloads" / "models"                       # .../smplx/SMPLX_NEUTRAL.npz
@@ -84,6 +85,55 @@ class CameraTests(unittest.TestCase):
         np.testing.assert_allclose(u_real, u_virtual, atol=1e-6)
         # a 1 m segment at the anchor depth has the same length in pixels in both cameras
         self.assertAlmostEqual(K[0, 0] / X[0, 2], 5000 * s / q[0, 2], places=9)
+
+
+class RootOrientationTests(unittest.TestCase):
+    """MUC's root is relative to its crop camera; the evaluator needs it in the full camera."""
+    K = np.array([[4405.8, 0, 1920.0], [0, 4405.8, 1080.0], [0, 0, 1]])
+
+    def test_rotation_takes_the_optical_axis_to_the_crop_centre(self):
+        box = np.array([[3000.0, 1400.0, 450.0, 600.0], [100.0, 50.0, 300.0, 400.0]])
+        R = crop_axis_rotation(box, self.K)
+        np.testing.assert_allclose(R @ R.transpose(0, 2, 1), np.tile(np.eye(3), (2, 1, 1)), atol=1e-12)
+        np.testing.assert_allclose(np.linalg.det(R), 1.0)
+        for r, b in zip(R, box):
+            uvw = self.K @ r[:, 2]
+            np.testing.assert_allclose(uvw[:2] / uvw[2], b[:2] + b[2:] / 2, atol=1e-6)
+            axis = np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]])
+            self.assertAlmostEqual(axis[2], 0.0)          # smallest rotation: no roll about the optical axis
+
+    def test_centred_crop_keeps_the_root(self):
+        box = np.array([[1920 - 225.0, 1080 - 300.0, 450.0, 600.0]])
+        root = np.array([[3.0, 0.2, -0.1]])
+        np.testing.assert_allclose(full_camera_root(root, box, self.K), root, atol=1e-9)
+
+    def test_person_looks_the_same_in_the_crop_wherever_they_stand(self):
+        """A body seen by the full camera, described in the crop camera, comes back with full_camera_root."""
+        from scipy.spatial.transform import Rotation
+        box = np.array([[3300.0, 1500.0, 450.0, 600.0]])
+        true = Rotation.from_rotvec([[2.9, 0.4, 0.3]])
+        in_crop = (Rotation.from_matrix(crop_axis_rotation(box, self.K)).inv() * true).as_rotvec()
+        self.assertGreater(np.degrees((Rotation.from_rotvec(in_crop) * true.inv()).magnitude())[0], 20)
+        got = Rotation.from_rotvec(full_camera_root(in_crop, box, self.K))
+        self.assertLess((got * true.inv()).magnitude()[0], 1e-9)
+
+    def test_per_frame_intrinsics_and_empty_track(self):
+        box = np.array([[3000.0, 1400.0, 450.0, 600.0]] * 2)
+        np.testing.assert_allclose(crop_axis_rotation(box, np.stack([self.K] * 2)), crop_axis_rotation(box, self.K))
+        self.assertEqual(full_camera_root(np.zeros((0, 3)), np.zeros((0, 4)), self.K).shape, (0, 3))
+
+
+class StaleResultsTests(unittest.TestCase):
+    def test_old_muc_scores_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.assertIsNone(stale_results(out))                                        # nothing there yet
+            (out / "results_w0.csv").write_text("person,method,status\naria01,naive,ok\n")
+            self.assertIsNone(stale_results(out))                                        # no MUC rows
+            (out / "results_w1.csv").write_text("person,method,status\naria01,muc,ok\n")
+            self.assertIn("muc_pair_v1", stale_results(out))                             # made before the key existed
+            (out / "run_meta.json").write_text(json.dumps({"muc_revision": PAIR_REVISION}))
+            self.assertIsNone(stale_results(out))
 
 
 class VideoTableTests(unittest.TestCase):

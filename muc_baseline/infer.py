@@ -13,6 +13,8 @@ Released MUC code (github bkhnk48/MUC_BK, test.py + common/pose_nets/fuse.py), s
     the local pose: Fusion_Net's only cross-view step. Shape/expression: the released fuse.py overwrites the
     predicted shapes with softmax(ones) (line 398), so its fused betas and expression are 1/V for every input;
     kept as is (1/2). Root pose and cam_trans from the master view (MUC has no common frame or translation).
+    The root pose is relative to the crop camera: it is turned into the full camera of the job's K
+    (shared.full_camera_root), the frame of GVHMR's orientation and of the evaluator.
     SMPL-X (MUC's neutral layer) -> SMPL by deformation transfer (smplx2smpl_deftrafo_setup.pkl) -> the
     evaluator's joint regressor + face vertices, placed in the master camera with the job's K
     (shared.real_camera_translation). Saved as <pred-dir>/<seq>/<person>/<master>_<slave>.npz.
@@ -426,7 +428,7 @@ def fuse_views(m, vm, vs):
 
 
 def body_points(torch, layer, pose, root, cam_trans, box, K, R, F, device="cuda", chunk=256):
-    """Fused local pose (T, 156) + master root/cam_trans/box -> evaluator joints (T, J, 3), face points
+    """Fused local pose (T, 156) + root in the camera of K + master cam_trans/box -> evaluator joints (T, J, 3), face points
     (T, 5, 3) and the translation (T, 3), in the camera of K. layer: MUC's neutral SMPL-X layer (no
     internal parameters); R, F: SMPL-X vertices -> joints / face points (torch, on device)."""
     from muc_baseline.shared import real_camera_translation
@@ -458,7 +460,7 @@ def slave_view_key(pair):
 
 def run_pairs(m, job, R, F):
     torch = m["torch"]
-    from muc_baseline.shared import npz_meta
+    from muc_baseline.shared import full_camera_root, npz_meta
     import copy
     layer = copy.deepcopy(m["smpl_x"].layer["neutral"]).cuda()
     names = job["regressor"]["names"]
@@ -476,7 +478,8 @@ def run_pairs(m, job, R, F):
         vs = {k: (a[is_] if k in ("logits", "pose") else a) for k, a in vs.items()}
         pose, w = fuse_views(m, vm, vs)
         n = len(common)
-        joints, face, transl = body_points(torch, layer, pose, vm["root"], vm["cam_trans"], vm["box"], vm["K"],
+        root = full_camera_root(vm["root"], vm["box"], vm["K"])
+        joints, face, transl = body_points(torch, layer, pose, root, vm["cam_trans"], vm["box"], vm["K"],
                                            Rt, Ft, device="cuda")
         mm, ms = json.loads(str(vm["meta"])), json.loads(str(vs["meta"]))
         meta = {"revision": job["pair_revision"], "fingerprint": p["fingerprint"], "model": m["tag"],
@@ -488,7 +491,7 @@ def run_pairs(m, job, R, F):
             meta.update(association=job.get("association"), slave_view=p["slave_view"], slave_tracks=p["slave_tracks"])
         save_npz(p["out"], frame_ids=common.astype(np.int64), joints=joints.astype(np.float32),
                  joint_names=np.array(names), face=face.astype(np.float32), face_names=np.array(face_names),
-                 pose=pose.astype(np.float32), root=vm["root"].astype(np.float32), transl=transl.astype(np.float32),
+                 pose=pose.astype(np.float32), root=root.astype(np.float32), transl=transl.astype(np.float32),
                  master_weight=w[0].astype(np.float32), meta=np.array(json.dumps(meta)))
         n_done += 1
         if n_done % 50 == 0 or i == len(job["pairs"]) - 1:
