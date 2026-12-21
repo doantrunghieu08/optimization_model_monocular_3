@@ -20,7 +20,11 @@
 Columns of the per-pair CSVs: the metrics of the frame, then per joint "<metric>:<joint>" and per limb "PCP:<limb>".
 PCP has no per-joint value: a limb is right only when both its end joints are.
 
-Definitions (scored coco17 joints, same frames as the repo's MPJPE):
+Scored joints: the 12 body joints (shoulders, elbows, wrists, hips, knees, ankles). Nose, eyes and ears, which the
+repo's evaluator also scores (evaluation.joint_set: coco17), are left out of every metric here, the PA-MPJPE alignment and
+the N-MPJPE scale included, so MPJPE / PA-MPJPE differ from results_w*.csv (still 17 joints).
+
+Definitions (same frames as the repo's MPJPE):
   3DPCK@150  % joints with error < 150 mm          AUC   mean 3DPCK over thresholds 0,5,...,150 mm
   PCP        % of the 8 limbs (upper arm, forearm, thigh, shin) whose two end joints are both within
              0.5 x GT limb length (strict PCP, per frame)
@@ -38,6 +42,7 @@ LIMB_NAMES = ["left_upper_arm", "left_forearm", "right_upper_arm", "right_forear
 COCO17 = ["nose", "left_eye", "right_eye", "left_ear", "right_ear", "left_shoulder", "right_shoulder", "left_elbow",
           "right_elbow", "left_wrist", "right_wrist", "left_hip", "right_hip", "left_knee", "right_knee", "left_ankle",
           "right_ankle"]
+BODY12 = COCO17[5:]   # the scored joints: no nose, eyes, ears
 METRICS = ["MPJPE", "PA-MPJPE", "N-MPJPE", "3DPCK@150", "AUC", "PCP"]
 JOINT_METRICS = METRICS[:-1]   # PCP is per limb
 MONO = "GVHMR mono (master)"
@@ -362,11 +367,17 @@ def score(out_dir, drive_hook=None, drive_folder_id=None, drive_name=None, keep_
                 seen.add(key)
                 P, T = h[["px", "py", "pz"]].to_numpy(), h[["tx", "ty", "tz"]].to_numpy()
                 names = h.joint.tolist()
+                # Repo check on every joint the evaluator scored, face included
+                repo_mpjpe, pa_all = np.linalg.norm(P - T, axis=1).mean(), pa_per_joint(P, T, names)
+                pa_differs += bool(pa_all) and abs(np.mean(list(pa_all.values()))
+                                                   - float(pa.loc[int(fr), f"{mod}_priority1_mm"])) > 0.01
+                body = [i for i, n in enumerate(names) if n in BODY12]
+                P, T, names = P[body], T[body], [names[i] for i in body]
                 m, pa_j = frame_metrics(P, T, names), pa_per_joint(P, T, names)
-                pa_frame = float(pa.loc[int(fr), f"{mod}_priority1_mm"])
-                pa_differs += bool(pa_j) and abs(np.mean(list(pa_j.values())) - pa_frame) > 0.01
+                pa_frame = np.mean(list(pa_j.values())) if pa_j else np.nan
                 rec = dict(zip(["sequence", "person", "master", "slave", "mask", "method", "frame"], key))
-                rec.update({"slave_track": r.get("assoc_slave_tracks", ""), "MPJPE": m["mpjpe"], "PA-MPJPE": pa_frame,
+                rec.update({"slave_track": r.get("assoc_slave_tracks", ""), "repo_mpjpe": repo_mpjpe,
+                            "MPJPE": m["mpjpe"], "PA-MPJPE": pa_frame,
                             "N-MPJPE": m["n_mpjpe"], "3DPCK@150": m["pck150"], "AUC": m["auc"], "PCP": m["pcp"]})
                 for n, v in m["joints"].items():
                     rec.update({f"{k}:{n}": x for k, x in v.items()})
@@ -374,17 +385,17 @@ def score(out_dir, drive_hook=None, drive_folder_id=None, drive_name=None, keep_
                 rec.update({f"PCP:{limb}": x for limb, x in m["limbs"].items()})
                 rows.append(rec)
     if pa_differs:
-        print(f"WARNING: PA-MPJPE per joint does not average to the repo's PA-MPJPE on {pa_differs} frame(s)")
+        print(f"WARNING: PA-MPJPE over all 17 joints differs from the repo's on {pa_differs} frame(s)")
     full = pd.DataFrame(rows)
     fr = full[["sequence", "person", "master", "slave", "mask", "method", "slave_track", "frame", *METRICS]]
     fr.to_csv(out_dir / "extra_metrics_frames.csv", index=False)
-    # Repo check: per-person mean MPJPE must equal results_w*.csv.
+    # Repo check: per-person mean MPJPE over every joint of the evaluator must equal results_w*.csv.
     ref = ok.drop_duplicates(["sequence", "person", "master", "slave", "mask", "method"])
     for _, r in ref.iterrows():
-        sel = fr[(fr.sequence == r.sequence) & (fr.person == r.person) & (fr.master == r.master)
-                 & (fr.slave == r.slave) & (fr["mask"] == r["mask"])]
+        sel = full[(full.sequence == r.sequence) & (full.person == r.person) & (full.master == r.master)
+                   & (full.slave == r.slave) & (full["mask"] == r["mask"])]
         for lab, col in ((MONO, "mpjpe_mono"), (r.method, "mpjpe")):
-            v = sel[sel.method == lab].MPJPE.mean()
+            v = sel[sel.method == lab].repo_mpjpe.mean()
             assert abs(v - float(r[col])) < 0.006, ("recomputed MPJPE differs from the repo's", r.person, lab, v, r[col])
     # Coverage: frames with GT where both cameras have the person's track (misses of the matching count here).
     # GT length per person (a unit that failed, e.g. no Slave match, may have no gt_frames of its own).
@@ -413,7 +424,8 @@ def score(out_dir, drive_hook=None, drive_folder_id=None, drive_name=None, keep_
     pd.set_option("display.width", 250)
     shown = t if t.sequence.nunique() > 1 else t.drop(columns="sequence")
     print(shown.round(2).to_string(index=False))
-    print("ALL = every (person, frame) pooled (frame-weighted). coverage% = GT frames where both cameras have the "
+    print("Scored on the 12 body joints (no nose, eyes, ears).\n"
+          "ALL = every (person, frame) pooled (frame-weighted). coverage% = GT frames where both cameras have the "
           "person's track (unmasked); 3DPCK (all GT) counts the uncovered GT frames as 0 (MuPoTS 'all' style).")
     folder = csv_folder(out_dir)
     files = write_pair_csvs(full, folder)

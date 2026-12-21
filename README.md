@@ -113,12 +113,15 @@ python brute_force_runner.py --config configs/pipeline.yml --brute-config config
 python run_muc_compare.py --seq 013_grappling2 --smoke --muc-selftest 4   # videos: configs/harmony4D-train.xlsx
 python run_muc_compare.py --seq '0*_grappling2' --stop-pod
 
-# N-MPJPE, 3DPCK@150, AUC, PCP per frame, person and joint: one CSV per method and camera pair, sent to Google Drive;
+# N-MPJPE, 3DPCK@150, AUC, PCP per frame, person and joint (12 body joints, no nose/eyes/ears): one CSV per method and camera pair, sent to Google Drive;
 # --ablation / --sensitivity also run the convex_l2 variants. Guide: docs/extra_metrics.md
 python extra_metrics.py run --ablation --sensitivity --disable-depth-flag --drive-hook <hook file> --drive-folder-id <ID> \
     --brute configs/001_mma5.yml --methods convex_l2 \
     --mask configs/identity_mask_001_mma5.json --split a1=aria01:cam19,cam20 --split a2=aria02:cam19,cam20 \
     --out output_assoc/001_mma5_cam19_cam20_abl
+# Every camera pair of the sequences of a segments file; pairs already on Drive are not run again (also on another machine)
+python extra_metrics.py sweep --segments configs/segments/harmony4d_full_test_segments.yml --disable-depth-flag \
+    --drive-hook <hook file> --drive-folder-id <ID> --out output_assoc/sweep_alignfuse --n-workers 4   # --dry-run: count only
 
 # Run unit tests
 python -m unittest discover -s tests -p "test_convex_l2.py" -v

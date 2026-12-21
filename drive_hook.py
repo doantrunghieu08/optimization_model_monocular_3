@@ -14,11 +14,15 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 RETRIES = 3   # mỗi file; lỗi do web app báo (sai key, không có quyền) thì không thử lại
-MIME = {".csv": "text/csv", ".txt": "text/plain", ".log": "text/plain", ".json": "application/json"}
+MIME = {".csv": "text/csv", ".zip": "application/zip", ".txt": "text/plain", ".log": "text/plain", ".json": "application/json"}
 
 
 class HookError(RuntimeError):
     """Lỗi do chính web app báo (key sai, không mở được thư mục, ...): thử lại không khắc phục được."""
+
+
+class OldWebApp(HookError):
+    """Web app chưa có op "done"."""
 
 
 def _detail(exc):
@@ -49,6 +53,7 @@ class DriveHook:
                 k, v = line.split("=", 1)
                 cfg[k.strip()] = v.strip()
         self.url, self.key = cfg.get("url", ""), cfg.get("key", "")
+        self._folders = {}
         if not self.url.startswith(("https://", "http://")) or not self.key:
             raise SystemExit(f"{path}: cần dòng url= (link /exec của web app) và key=")
 
@@ -95,8 +100,29 @@ class DriveHook:
     def folder(self, name):
         """(ID, link) của thư mục con tên name trong thư mục đích, tạo nếu chưa có."""
         name = re.sub(r"[^\w.-]+", "_", name)
-        res = self.call("folder", name=name)
-        return res["folder_id"], res.get("url", "")
+        if name not in self._folders:
+            res = self.call("folder", name=name)
+            self._folders[name] = res["folder_id"], res.get("url", "")
+        return self._folders[name]
+
+    def done(self, sequence, add=None):
+        """Sổ các cặp camera đã chạy của một sequence, tệp _done_<sequence>.jsonl trong thư mục đích: danh sách dict,
+        một dict mỗi dòng. add: ghi thêm một dòng. Dòng của thư mục kết quả đã xoá thì web app không trả về."""
+        kw = {"name": sequence}
+        if add is not None:
+            kw["add"] = json.dumps(add, separators=(",", ":"))
+        for i in range(RETRIES):
+            try:
+                lines = self.call("done", **kw).get("lines", [])
+                break
+            except (URLError, OSError, RuntimeError) as e:   # cả HookError: khoá bận, Drive quá tải
+                if "op không hỗ trợ" in str(e):
+                    raise OldWebApp("web app đang chạy bản cũ, chưa có sổ các cặp đã chạy (op done). Thêm đoạn trong "
+                                    "docs/extra_metrics.md vào Apps Script rồi Deploy phiên bản mới.")
+                if i == RETRIES - 1:
+                    raise RuntimeError(f"không đọc/ghi được sổ cặp đã chạy của {sequence}: {e}")
+                time.sleep(5 * (i + 1))
+        return [json.loads(ln) for ln in lines]
 
     def upload(self, path, folder_id):
         """Gửi một file (thay bản cũ cùng tên nếu khác dung lượng). Trả về file ID trên Drive."""

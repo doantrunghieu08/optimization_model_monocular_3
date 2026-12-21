@@ -421,6 +421,16 @@ def _git_commit():
         return "unknown"
 
 
+def config_fingerprint(base_cfg):
+    """Fingerprint of the whole pipeline config. association.method=oracle (the default) is left out, so results made
+    before the key existed resume."""
+    import hashlib
+    from track_association import association_cfg
+    oracle = association_cfg(base_cfg)["method"] == "oracle"
+    sha_cfg = {k: v for k, v in base_cfg.items() if k != "association"} if oracle else base_cfg
+    return hashlib.sha1(json.dumps(sha_cfg, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
 def cmd_run(a):
     a.masked_only = bool(getattr(a, "masked_only", False))
     a.unmasked_only = bool(getattr(a, "unmasked_only", False))
@@ -471,12 +481,9 @@ def cmd_run(a):
     base_cfg = load_config(Path(a.config))
     from track_association import association_cfg
     assoc = association_cfg(base_cfg)
-    # Fingerprint of the whole pipeline config: resuming with different parameters would silently mix
-    # two parameter sets in one table (this happened once), so it is refused unless --fresh / new --out.
-    # association.method=oracle (the default) is left out, so results made before the key existed resume.
-    import hashlib
-    sha_cfg = base_cfg if assoc["method"] != "oracle" else {k: v for k, v in base_cfg.items() if k != "association"}
-    config_sha = hashlib.sha1(json.dumps(sha_cfg, sort_keys=True, default=str).encode()).hexdigest()[:12]
+    # Resuming with different parameters would silently mix two parameter sets in one table (this happened once), so it
+    # is refused unless --fresh / new --out.
+    config_sha = config_fingerprint(base_cfg)
     missing = [p for p in (a.mask or []) if not Path(p).is_file()]
     if missing:  # fail before hours of fusion: --mask takes several values and swallows stray words
         raise SystemExit(f"--mask file(s) not found: {missing}. Note --mask takes several values, so a "
@@ -968,7 +975,7 @@ def _holm_adjust(p_values):
 
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
@@ -1009,7 +1016,11 @@ def main():
                    help="per-pair scratch folders in DIR instead of <out>/runs (local disk)")
     s = sub.add_parser("summarize")
     s.add_argument("--out", required=True)
-    a = ap.parse_args()
+    return ap
+
+
+def main():
+    a = build_parser().parse_args()
     cmd_run(a) if a.cmd == "run" else cmd_summarize(a)
 
 
