@@ -112,6 +112,13 @@ python brute_force_runner.py --config configs/pipeline.yml --brute-config config
 python run_muc_compare.py --seq 013_grappling2 --smoke --muc-selftest 4   # videos: configs/harmony4D-train.xlsx
 python run_muc_compare.py --seq '0*_grappling2' --stop-pod
 
+# N-MPJPE, 3DPCK@150, AUC, PCP per frame, person and joint: one CSV per method and camera pair, sent to Google Drive;
+# --ablation / --sensitivity also run the convex_l2 variants. Guide: docs/extra_metrics.md
+python extra_metrics.py run --ablation --sensitivity --disable-depth-flag --drive-hook <hook file> --drive-folder-id <ID> \
+    --brute configs/001_mma5.yml --methods convex_l2 \
+    --mask configs/identity_mask_001_mma5.json --split a1=aria01:cam19,cam20 --split a2=aria02:cam19,cam20 \
+    --out output_assoc/001_mma5_cam19_cam20_abl
+
 # Run unit tests
 python -m unittest discover -s tests -p "test_convex_l2.py" -v
 python -m unittest discover -s tests -p "test_muc_baseline.py" -v
