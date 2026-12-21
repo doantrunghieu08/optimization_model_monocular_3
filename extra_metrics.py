@@ -12,7 +12,10 @@
                     per method and camera pair, <method>_<sequence>_<master>_<slave>_<mask>.csv (mono = Master alone) in
                     OUT_DIR/metrics_<OUT_DIR name>/: one row per person and frame, last row ALL = mean of the rows.
   python extra_metrics.py upload OUT_DIR --drive-hook FILE = send that CSV folder to Google Drive (again).
-  Uploading deletes each CSV from this machine once it is on Drive (--keep-csv keeps them). Details: docs/extra_metrics.md
+  python extra_metrics.py sweep --segments FILE [--seq ...] --out DIR --drive-hook FILE [--drive-folder-id ID]
+                    = run + score + upload for every camera pair of the sequences (pair_sweep.py), --n-workers at a time.
+  Uploading deletes each CSV from this machine once it is on Drive (--keep-csv keeps them). run and sweep leave out the
+  pairs already on Drive with the same settings and methods (--redo runs them again). Details: docs/extra_metrics.md
 
 Columns of the per-pair CSVs: the metrics of the frame, then per joint "<metric>:<joint>" and per limb "PCP:<limb>".
 PCP has no per-joint value: a limb is right only when both its end joints are.
@@ -42,7 +45,13 @@ MONO = "GVHMR mono (master)"
 SO3_VARIANT = "convex_l2@static_orientation=false"
 
 
-def run(argv):
+class NothingToRun(Exception):
+    """Every unit asked for is already on Drive."""
+
+
+def run(argv, hook=None):
+    """run_method_comparison.py run ARGV, plus ALIGNED_cam1.csv per evaluation. hook: a DriveHook; the units recorded
+    there as done are left out (NothingToRun when that is all of them)."""
     sys.path.insert(0, str(REPO))
     import evaluation_pipeline.executor as ev
     calls = []
@@ -78,10 +87,28 @@ def run(argv):
                             w.writerow([row[0], mod, k, *np.round(P[k], 4), *np.round(T[k], 4)])
         return res
 
-    ev._compute_mpjpe_fixed_rotation, ev.run_evaluation = fixed, run_evaluation
     import run_method_comparison as rmc
-    sys.argv = ["run_method_comparison.py", "run"] + argv
-    rmc.main()
+    a, orig_units = rmc.build_parser().parse_args(["run"] + argv), rmc.build_units
+
+    def units_left(*args):
+        units = orig_units(*args)
+        left, done = split_done(units, a, done_lines(units, hook))
+        if done:
+            pairs = sorted({f"{u['sequence']} {u['A']['id']}->{u['B']['id']}" for u in done})
+            print(f"[extra_metrics] already on Drive, not run again (--redo runs them): {len(done)} of {len(units)} "
+                  f"units: {', '.join(pairs[:6])}{' ...' if len(pairs) > 6 else ''}", flush=True)
+        if units and not left:
+            raise NothingToRun
+        return left
+
+    ev._compute_mpjpe_fixed_rotation, ev.run_evaluation = fixed, run_evaluation
+    if hook:
+        from pair_sweep import done_lines, split_done
+        rmc.build_units = units_left
+    try:
+        rmc.cmd_run(a)
+    finally:   # sweep calls run many times in one process
+        ev._compute_mpjpe_fixed_rotation, ev.run_evaluation, rmc.build_units = orig_fixed, orig_run, orig_units
 
 
 def add_methods(methods, ablation=False, sensitivity=False, depth_flag_off=False):
@@ -135,6 +162,7 @@ def run_cli(argv):
     ap.add_argument("--drive-folder-id")
     ap.add_argument("--drive-name")
     ap.add_argument("--keep-csv", action="store_true")
+    ap.add_argument("--redo", action="store_true", help="also run the pairs already on Drive")
     ap.add_argument("--methods", nargs="+")
     ap.add_argument("--config", default="configs/pipeline.yml")
     ap.add_argument("--out")
@@ -151,9 +179,13 @@ def run_cli(argv):
         raise SystemExit("--score / --drive-hook need --out")
     if a.drive_folder_id and not a.drive_hook:
         raise SystemExit("--drive-folder-id needs --drive-hook")
+    hook = None
     if a.drive_hook:   # a wrong hook file or folder must stop here, not after hours of fusion
         from drive_hook import DriveHook
-        print("[extra_metrics] CSVs will go to Drive: " + DriveHook(a.drive_hook, a.drive_folder_id).check(), flush=True)
+        hook = DriveHook(a.drive_hook, a.drive_folder_id)
+        print("[extra_metrics] CSVs will go to Drive: " + hook.check(), flush=True)
+        if a.redo or not knows_done_pairs(hook):
+            hook = None
     methods = a.methods
     if a.ablation or a.sensitivity:
         methods = add_methods(a.methods or [], a.ablation, a.sensitivity, a.disable_depth_flag)
@@ -175,9 +207,24 @@ def run_cli(argv):
     if a.out:
         rest += ["--out", a.out]
     rest += ["--config", a.config, "--n-workers", str(a.n_workers)]
-    run(rest)
+    try:
+        run(rest, hook)
+    except NothingToRun:
+        print("[extra_metrics] nothing left to run")
+        return
     if a.score:
         score(a.out, a.drive_hook, a.drive_folder_id, a.drive_name, a.keep_csv)
+
+
+def knows_done_pairs(hook):
+    """False (with a note) for a web app from before the done files: everything is run, as before."""
+    from drive_hook import OldWebApp
+    try:
+        hook.done("ping")
+    except OldWebApp as e:
+        print(f"[extra_metrics] NOTE: {e} Until then no pair is skipped.", flush=True)
+        return False
+    return True
 
 
 def frame_metrics(P, T, names):
@@ -257,7 +304,18 @@ def send_csvs(out_dir, drive_hook, drive_folder_id=None, drive_name=None, keep_c
         raise SystemExit(f"{folder}: no CSV to upload. Write them first: extra_metrics.py score {out_dir}")
     hook = DriveHook(drive_hook, drive_folder_id)
     hook.check()
-    return upload_dir(hook, folder, drive_name or folder.name, keep=keep_csv)
+    where = upload_dir(hook, folder, drive_name or folder.name, keep=keep_csv)
+    record_done(out_dir, hook, hook.folder(drive_name or folder.name)[0])
+    return where
+
+
+def record_done(out_dir, hook, folder_id=""):
+    from drive_hook import OldWebApp
+    from pair_sweep import mark_done
+    try:
+        mark_done(out_dir, hook, folder_id)
+    except OldWebApp as e:
+        print(f"NOTE: these pairs are not remembered on Drive: {e}")
 
 
 def score(out_dir, drive_hook=None, drive_folder_id=None, drive_name=None, keep_csv=False):
@@ -276,6 +334,9 @@ def score(out_dir, drive_hook=None, drive_folder_id=None, drive_name=None, keep_
     for _, r in bad.iterrows():   # a failed unit has no row per method, whatever was scored before it failed
         print(f"NOT SCORED: {r.person} {r.master}->{r.slave}: {r.status}")
     if ok.empty:
+        if drive_hook:   # a person without a track stays so: no need to try again
+            from drive_hook import DriveHook
+            record_done(out_dir, DriveHook(drive_hook, drive_folder_id))
         raise SystemExit(f"{out_dir}: every unit failed, there is nothing to score. Fix the error above and run the "
                          "same command again: failed units are run again.")
     rows, seen, pa_differs = [], set(), 0
@@ -376,8 +437,13 @@ def _score_args(argv, prog):
     return a.out, a.drive_hook, a.drive_folder_id, a.drive_name, a.keep_csv
 
 
+def sweep_cli(argv):
+    from pair_sweep import sweep
+    sweep(argv)
+
+
 if __name__ == "__main__":
-    cmds = {"run": run_cli, "score": lambda v: score(*_score_args(v, "score")),
+    cmds = {"run": run_cli, "sweep": sweep_cli, "score": lambda v: score(*_score_args(v, "score")),
             "upload": lambda v: send_csvs(*_score_args(v, "upload"))}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         raise SystemExit(__doc__)
