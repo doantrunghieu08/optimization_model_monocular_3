@@ -450,6 +450,12 @@ def body_points(torch, layer, pose, root, cam_trans, box, K, R, F, device="cuda"
     return joints, face, transl
 
 
+def slave_view_key(pair):
+    """(person, camera) of the pair's Slave view. Under association.method=track_assoc (jobs.py) it can be another
+    person's view or a 'track_<ids>' view: the tracks matched to the Master's."""
+    return pair.get("slave_view", pair["person"]), pair["slave"]
+
+
 def run_pairs(m, job, R, F):
     torch = m["torch"]
     from muc_baseline.shared import npz_meta
@@ -463,7 +469,7 @@ def run_pairs(m, job, R, F):
     for i, p in enumerate(job["pairs"]):
         if (npz_meta(p["out"]) or {}).get("fingerprint") == p["fingerprint"]:
             continue
-        with np.load(views[(p["person"], p["master"])]) as zm, np.load(views[(p["person"], p["slave"])]) as zs:
+        with np.load(views[(p["person"], p["master"])]) as zm, np.load(views[slave_view_key(p)]) as zs:
             vm, vs = {k: zm[k] for k in zm.files}, {k: zs[k] for k in zs.files}
         common, im, is_ = np.intersect1d(vm["frame_ids"], vs["frame_ids"], return_indices=True)
         vm = {k: (a[im] if k in ("logits", "pose", "root", "cam_trans", "box") else a) for k, a in vm.items()}
@@ -478,6 +484,8 @@ def run_pairs(m, job, R, F):
                 "frames": int(n), "betas_expression": 0.5, "own_box_frames": [mm.get("own_box_frames"), ms.get("own_box_frames")],
                 "view_fingerprints": [mm.get("fingerprint"), ms.get("fingerprint")],
                 "mean_master_weight": float(w[0].mean()) if n else None}
+        if "slave_tracks" in p:
+            meta.update(association=job.get("association"), slave_view=p["slave_view"], slave_tracks=p["slave_tracks"])
         save_npz(p["out"], frame_ids=common.astype(np.int64), joints=joints.astype(np.float32),
                  joint_names=np.array(names), face=face.astype(np.float32), face_names=np.array(face_names),
                  pose=pose.astype(np.float32), root=vm["root"].astype(np.float32), transl=transl.astype(np.float32),
@@ -504,7 +512,7 @@ def selftest(m, job, n_frames):
         log("selftest skipped: no pair in this job")
         return None
     vmap = {(v["person"], v["camera"]): v for v in job["views"]}
-    vm, vs = vmap[(p["person"], p["master"])], vmap[(p["person"], p["slave"])]
+    vm, vs = vmap[(p["person"], p["master"])], vmap[slave_view_key(p)]
     common = sorted(set(vm["frame_ids"]) & set(vs["frame_ids"]))
     pick = [common[int(i)] for i in np.linspace(0, len(common) - 1, n_frames)]
     crops, d_crop = {}, 0.0

@@ -12,6 +12,10 @@ pair), so the MUC files cover the same pairs the evaluator will score. Per (pers
               original_video), else a file under --video-dir; Drive IDs are downloaded into
               <data-dir>/<seq>/exo/<cam>/images/.
 Views whose npz already matches the job (fingerprint) are not recomputed and need no video.
+association.method (configs/pipeline.yml): under track_assoc the Slave view of a pair is the track that track-assoc
+matched to the Master's track, as in run_method_comparison.py (track_association.assign_slave); the Slave's
+*_person_mapping.txt does not choose it. When these are exactly the tracks of some person's own view, that view is
+reused; otherwise a view 'track_<ids>' is added. Pair files and job.json then go to <pred-dir>/<seq>/track_assoc/.
 
   venv311/bin/python -m muc_baseline.jobs configs/013_grappling2.yml --pred-dir output_muc/predictions \\
       --videos configs/harmony4D-train.xlsx [--video-dir /workspace/videos] [--no-download]
@@ -32,7 +36,8 @@ if str(ROOT) not in sys.path:
 
 from muc_baseline.shared import (PAIR_REVISION, VIEW_REVISION, camera_id, drive_folder_id, drive_id,  # noqa: E402
                                  fingerprint, job_json,
-                                 muc_crop_boxes, npz_meta, pair_npz, read_video_table, view_npz)
+                                 muc_crop_boxes, npz_meta, pair_npz, read_video_table, track_view_name,
+                                 view_npz)
 
 PIPELINE_CONFIG = "configs/pipeline.yml"   # paths.j_regressor_3d / paths.keypoints3d_map: same joints as run_pose_export
 VIDEO_EXT = (".mp4", ".avi", ".mov", ".mkv")
@@ -162,20 +167,46 @@ def download_video(file_id, dest_dir, what):
     return path
 
 
-MUC_TRACK_ASSOC_TODO = (
-    "MUC does not support association.method=track_assoc yet: its views are computed once per (person, camera) "
-    "from the *_person_mapping.txt files and pairs look them up by (person, camera), so under track_assoc the "
-    "Slave view would be the GT-labelled track instead of the matched one. Set association.method: oracle "
-    "in configs/pipeline.yml for MUC.")
-
-
-def check_association_oracle(pipeline_config=None):
-    """Stop the MUC stage under association.method=track_assoc (MUC_TRACK_ASSOC_TODO)."""
+def association_settings():
+    """association.* of configs/pipeline.yml, the file run_method_comparison.py scores with."""
     import yaml
     from track_association import association_cfg
-    cfg = yaml.safe_load((ROOT / (pipeline_config or PIPELINE_CONFIG)).read_text(encoding="utf-8"))
-    if association_cfg(cfg)["method"] != "oracle":
-        raise JobError(MUC_TRACK_ASSOC_TODO)
+    return association_cfg(yaml.safe_load((ROOT / PIPELINE_CONFIG).read_text(encoding="utf-8")))
+
+
+def track_set(entry, person, cache):
+    """Sorted tracks of `person` in the camera's pkl, under the mapping in force (compat.person_mapping_override)."""
+    from compat import resolve_target_track_ids
+    from run_method_comparison import _local_or
+    pkl = _local_or(entry, "pkl")   # view_inputs has loaded it
+    return tuple(sorted(str(t) for t in resolve_target_track_ids(cache[str(pkl)], pkl_path=Path(pkl),
+                                                                 target_person=person)))
+
+
+def slave_view(u, store_dir, cache, assoc_cache, view_tracks, add_view):
+    """association.method=track_assoc: (view key of the unit's Slave, its tracks joined by '+'), with the tracks
+    chosen by the same call as run_method_comparison.py. A person's own view is reused when it has these tracks."""
+    from compat import person_mapping_override
+    from run_method_comparison import _local_or
+    from track_association import assign_slave
+    pkls = {}
+    for side in ("A", "B"):
+        pkls[side] = _local_or(u[side], "pkl")
+        if not (pkls[side] and Path(str(pkls[side])).is_file()):
+            raise JobError(f"{u[side]['id']}: pkl is not on this machine (run label_persons first)")
+    try:
+        sa = assign_slave(pkls["A"], u["A"]["id"], pkls["B"], u["B"]["id"], u["person"], store_dir, cache=assoc_cache)
+    except ImportError as ex:
+        raise JobError(f"association.method=track_assoc needs the track-assoc package ({ex}): "
+                       "pip install -r requirements.txt") from ex
+    except Exception as ex:   # StaleAssociationError etc.: the scoring step would stop on it too
+        raise JobError(f"track_assoc {u['A']['id']} -> {u['B']['id']}: {type(ex).__name__}: {ex}") from ex
+    tracks = tuple(sorted(sa.slave_tracks))
+    cam = u["B"]["id"]
+    key = view_tracks.get((cam, tracks), (track_view_name(tracks), cam))
+    with person_mapping_override({pkls["B"]: sa.mapping}):
+        add_view(u["B"], key, u["person"])
+    return key, "+".join(tracks)
 
 
 def build_job(config, pred_dir, data_dir="inputs/drive_gvhmr", videos=None, video_dirs=(), ckpt="rich",
@@ -186,7 +217,7 @@ def build_job(config, pred_dir, data_dir="inputs/drive_gvhmr", videos=None, vide
     raises JobError (missing video / bad input) or DownloadError (retry later)."""
     import yaml
     from run_method_comparison import build_units
-    check_association_oracle()
+    assoc = association_settings()
     brute = yaml.safe_load(Path(config).read_text(encoding="utf-8"))
     units = build_units(brute)
     if only:   # (person, master, slave), e.g. the smoke pair
@@ -203,39 +234,53 @@ def build_job(config, pred_dir, data_dir="inputs/drive_gvhmr", videos=None, vide
     import hashlib   # content, not path: the same files on the Mac and on the pod give the same fingerprint
     reg_id = {k: reg[k] for k in ("names", "indices", "face_vertex_ids")}
     reg_id["sha1"] = hashlib.sha1(Path(reg["path"]).read_bytes()).hexdigest()[:16]
-    cache, views, skipped_views = {}, {}, {}
+    cache, views, skipped_views, view_tracks = {}, {}, {}, {}
+
+    def add_view(entry, key, person):
+        """Compute the inputs of view `key` once; the person's tracks come from the mapping in force."""
+        if key in views or key in skipped_views:
+            return
+        spec, why = view_inputs(entry, person, cache)
+        if spec is None:
+            skipped_views[key] = why
+            return
+        spec["person"] = key[0]
+        spec["fingerprint"] = fingerprint({k: spec[k] for k in ("frame_ids", "boxes", "image_size")}
+                                          | {"ckpt": ckpt, "revision": VIEW_REVISION})
+        spec["out"] = str(view_npz(pred_dir, seq, *key).resolve())
+        spec["entry"] = entry
+        views[key] = spec
+
     for u in units:
-        for side in ("A", "B"):
+        for side in ("A",) if assoc["method"] == "track_assoc" else ("A", "B"):
             key = (u["person"], u[side]["id"])
-            if key in views or key in skipped_views:
-                continue
-            spec, why = view_inputs(u[side], u["person"], cache)
-            if spec is None:
-                skipped_views[key] = why
-                continue
-            spec["fingerprint"] = fingerprint({k: spec[k] for k in ("frame_ids", "boxes", "image_size")}
-                                              | {"ckpt": ckpt, "revision": VIEW_REVISION})
-            spec["out"] = str(view_npz(pred_dir, seq, *key).resolve())
-            spec["entry"] = u[side]
-            views[key] = spec
-    pairs, skipped_pairs = [], []
+            add_view(u[side], key, u["person"])
+            if key in views:
+                view_tracks.setdefault((key[1], track_set(u[side], u["person"], cache)), key)
+    pairs, skipped_pairs, assoc_cache = [], [], {}
     for u in units:
         a, b = (u["person"], u["A"]["id"]), (u["person"], u["B"]["id"])
+        slave_tracks = None
+        if assoc["method"] == "track_assoc" and a in views:
+            b, slave_tracks = slave_view(u, assoc["store_dir"], cache, assoc_cache, view_tracks, add_view)
         if a not in views or b not in views:
             skipped_pairs.append({"person": u["person"], "master": u["A"]["id"], "slave": u["B"]["id"],
                                   "reason": skipped_views.get(a) or skipped_views.get(b)})
             continue
         fp = fingerprint({"master": views[a]["fingerprint"], "slave": views[b]["fingerprint"],
-                          "K": views[a]["K"], "regressor": reg_id, "revision": PAIR_REVISION})
-        pairs.append({"person": u["person"], "master": u["A"]["id"], "slave": u["B"]["id"],
-                      "fingerprint": fp,
-                      "out": str(pair_npz(pred_dir, seq, u["person"], u["A"]["id"], u["B"]["id"]).resolve())})
+                          "K": views[a]["K"], "regressor": reg_id, "revision": PAIR_REVISION}
+                         | ({} if slave_tracks is None else {"slave_tracks": slave_tracks}))
+        pair = {"person": u["person"], "master": u["A"]["id"], "slave": u["B"]["id"], "fingerprint": fp,
+                "out": str(pair_npz(pred_dir, seq, u["person"], u["A"]["id"], u["B"]["id"], assoc["method"]).resolve())}
+        if slave_tracks is not None:
+            pair.update(slave_view=b[0], slave_tracks=slave_tracks)
+        pairs.append(pair)
     if not pairs:
         raise JobError(f"{seq}: no pair has the person in both cameras ({len(skipped_pairs)} skipped)")
     todo_pairs = [p for p in pairs if (npz_meta(p["out"]) or {}).get("fingerprint") != p["fingerprint"]]
-    needed = {(p["person"], c) for p in todo_pairs for c in (p["master"], p["slave"])}
+    needed = {k for p in todo_pairs for k in ((p["person"], p["master"]), (p.get("slave_view", p["person"]), p["slave"]))}
     todo_views = [k for k in needed if (npz_meta(views[k]["out"]) or {}).get("fingerprint") != views[k]["fingerprint"]]
-    jp = job_json(pred_dir, seq)
+    jp = job_json(pred_dir, seq, assoc["method"])
     if not todo_pairs:
         return "done", f"{seq}: all {len(pairs)} MUC pair files are up to date", jp
 
@@ -272,7 +317,7 @@ def build_job(config, pred_dir, data_dir="inputs/drive_gvhmr", videos=None, vide
         raise JobError(f"{seq}: no video for {len(missing)} camera(s): {', '.join(missing)}{hint}")
 
     job = {"sequence": seq, "config": str(Path(config).resolve()), "ckpt": ckpt,
-           "regressor": reg, "view_revision": VIEW_REVISION, "pair_revision": PAIR_REVISION,
+           "association": assoc["method"], "regressor": reg, "view_revision": VIEW_REVISION, "pair_revision": PAIR_REVISION,
            "views": [], "pairs": todo_pairs, "pairs_total": len(pairs),
            "skipped_pairs": skipped_pairs, "downloaded_videos": downloaded}
     for k in sorted(views):

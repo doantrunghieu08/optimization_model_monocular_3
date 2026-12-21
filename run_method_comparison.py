@@ -373,16 +373,21 @@ def score_eval_dir(eval_dir):
 
 
 # ----------------------------------------------------------------------------- MUC (precomputed)
-def muc_method_cfg(base, pred_dir, u):
-    """fusion.muc for one unit: its pair file + the model tag stored in it (protocol identity)."""
+def muc_method_cfg(base, pred_dir, u, sa=None):
+    """fusion.muc for one unit: its pair file + the model tag stored in it (protocol identity).
+    sa: the unit's SlaveAssignment under association.method=track_assoc; the file must be made from these tracks."""
     from muc_baseline.shared import npz_meta, pair_npz
-    path = pair_npz(pred_dir, u["sequence"], u["person"], u["A"]["id"], u["B"]["id"])
+    path = pair_npz(pred_dir, u["sequence"], u["person"], u["A"]["id"], u["B"]["id"],
+                    "oracle" if sa is None else "track_assoc")
     meta = npz_meta(path) or {}
-    return {**base, "model": meta.get("model"), "revision": meta.get("revision"), "pred_path": str(path),
-            "expect_person": u["person"], "expect_master": u["A"]["id"], "expect_slave": u["B"]["id"]}
+    cfg = {**base, "model": meta.get("model"), "revision": meta.get("revision"), "pred_path": str(path),
+           "expect_person": u["person"], "expect_master": u["A"]["id"], "expect_slave": u["B"]["id"]}
+    if sa is not None:
+        cfg["expect_slave_tracks"] = "+".join(sorted(sa.slave_tracks))
+    return cfg
 
 
-def check_muc_predictions(a, methods, units):
+def check_muc_predictions(a, methods, units, association="oracle"):
     """Stop before any fusion when the MUC stage has not produced this worker's pair files. Pairs the MUC
     stage skipped on purpose (person absent from a camera: job.json 'skipped_pairs') still run and fail at
     pose export like every other method."""
@@ -392,16 +397,18 @@ def check_muc_predictions(a, methods, units):
                          "run_muc_compare.py or muc_baseline/infer.py)")
     skipped, jobs = set(), {}
     for seq in sorted({u["sequence"] for u in units}):
-        jp = job_json(a.muc_pred, seq)
+        jp = job_json(a.muc_pred, seq, association)
         if jp.is_file():
             jobs[seq] = json.loads(jp.read_text(encoding="utf-8"))
             skipped |= {(seq, s["person"], s["master"], s["slave"]) for s in jobs[seq].get("skipped_pairs", [])}
     missing = [u for u in units
-               if not pair_npz(a.muc_pred, u["sequence"], u["person"], u["A"]["id"], u["B"]["id"]).is_file()
+               if not pair_npz(a.muc_pred, u["sequence"], u["person"], u["A"]["id"], u["B"]["id"],
+                               association).is_file()
                and (u["sequence"], u["person"], u["A"]["id"], u["B"]["id"]) not in skipped]
     if missing:
         ex = ", ".join(f"{u['sequence']}/{u['person']}/{u['A']['id']}_{u['B']['id']}" for u in missing[:5])
-        raise SystemExit(f"--muc-pred {a.muc_pred}: {len(missing)} of {len(units)} pairs have no MUC file "
+        raise SystemExit(f"--muc-pred {a.muc_pred}: {len(missing)} of {len(units)} pairs have no MUC file for "
+                         f"association.method={association} "
                          f"(e.g. {ex}). Run the MUC stage first (run_muc_compare.py).")
     return jobs
 
@@ -492,10 +499,7 @@ def cmd_run(a):
                              "Resuming would mix two parameter sets in one table: pass --fresh to rerun all "
                              "pairs (old CSVs are moved to <out>/old/), or use another --out.")
         check_mask_mode(prev, a.masked_only, out_dir, a.unmasked_only)
-    if assoc["method"] != "oracle" and any(m[1] == "muc" for m in methods):
-        from muc_baseline.jobs import MUC_TRACK_ASSOC_TODO
-        raise SystemExit(MUC_TRACK_ASSOC_TODO)
-    muc_job = check_muc_predictions(a, methods, mine) if any(m[1] == "muc" for m in methods) else None
+    muc_job = check_muc_predictions(a, methods, mine, assoc["method"]) if any(m[1] == "muc" for m in methods) else None
     kineo = {spec: overrides for spec, base, overrides in methods if base == "kineo"}
     if kineo:
         import kineo_baseline
@@ -599,7 +603,7 @@ def cmd_run(a):
                 if overrides:
                     vc["fusion"].setdefault(base_method, {}).update(overrides)
                 if base_method == "muc":
-                    vc["fusion"]["muc"] = muc_method_cfg(vc["fusion"].get("muc", {}), a.muc_pred, u)
+                    vc["fusion"]["muc"] = muc_method_cfg(vc["fusion"].get("muc", {}), a.muc_pred, u, sa)
                 if base_method == "kineo":
                     vc["fusion"]["kineo"] = kineo_baseline.method_cfg(
                         vc["fusion"].get("kineo"), a.kineo_pred, u, cfg["inputs"]["cam1_pkl"],

@@ -51,7 +51,7 @@ association:
 - **Chấm điểm:** đầu ra fusion của P lấy GT của P, tức nhãn của track ở **master**. Ghép nhầm thì slave mang pose của người khác vào fusion, và sai số hiện ra trong độ đo. Baseline mono là pose của master, nên dùng cùng nhãn.
 - **Mask:** phía master giữ nguyên. Phía slave được tính trên đúng track đã ghép: `build_identity_mask.py` ghi thêm `track_margins[pkl][track][người]` cho từng track riêng lẻ, và evaluator dùng margin của track đã ghép so với P (`identity_mask.camera2_tracks`). Mask cũ không có `track_margins` sẽ bị từ chối ở chế độ này: cần tạo lại.
 - Tập frame được chấm vẫn là `F_M ∩ F_S ∩ F_GT`, với S là track slave đã ghép.
-- **MUC chưa hỗ trợ `track_assoc`:** view của MUC được tính một lần cho mỗi (người, camera) theo mapping. Ở chế độ này `run_method_comparison.py` và `muc_baseline/jobs.py` dừng lại thay vì dùng nhầm view oracle.
+- **MUC:** `muc_baseline/jobs.py` gọi cùng hàm `track_association.assign_slave` nên view slave của mỗi cặp được cắt theo đúng track đã ghép. Nếu track đó trùng với view của một người ở camera slave thì dùng lại view ấy; nếu không thì tính thêm view `track_<id>`. Tệp cặp và `job.json` ghi vào `<pred-dir>/<seq>/track_assoc/`, tách khỏi tệp `oracle`. Mỗi tệp cặp ghi `slave_tracks`, và fusion báo lỗi nếu khác track mà bộ chấm đã ghép.
 
 ## 3. Frame nào được chấm
 

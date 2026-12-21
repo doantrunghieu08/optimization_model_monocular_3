@@ -139,12 +139,24 @@ def view_npz(pred_dir, sequence, person, camera):
     return Path(pred_dir) / sequence / "views" / person / f"{camera}.npz"
 
 
-def pair_npz(pred_dir, sequence, person, master, slave):
-    return Path(pred_dir) / sequence / person / f"{master}_{slave}.npz"
+def _association_dir(pred_dir, sequence, association):
+    """Pair files and job.json of association.method=track_assoc live in their own folder (their Slave view can be
+    another track), so they never overwrite the oracle ones. Views are shared: each names its own tracks."""
+    base = Path(pred_dir) / sequence
+    return base if association == "oracle" else base / association
 
 
-def job_json(pred_dir, sequence):
-    return Path(pred_dir) / sequence / "job.json"
+def pair_npz(pred_dir, sequence, person, master, slave, association="oracle"):
+    return _association_dir(pred_dir, sequence, association) / person / f"{master}_{slave}.npz"
+
+
+def job_json(pred_dir, sequence, association="oracle"):
+    return _association_dir(pred_dir, sequence, association) / "job.json"
+
+
+def track_view_name(tracks):
+    """'person' name of a view that is no person's own view: the Slave tracks track-assoc matched."""
+    return "track_" + "+".join(sorted(str(t) for t in tracks))
 
 
 def fingerprint(obj):

@@ -40,7 +40,7 @@ def fuse_muc(source_frame_ids, method_cfg, expected_names=None):
     if expected_names is not None and set(names) != set(expected_names):
         raise ValueError(f"MUC joints {sorted(names)} differ from the pose export joints {sorted(expected_names)}")
     meta = data["meta"]
-    for key in ("person", "master", "slave"):
+    for key in ("person", "master", "slave", "slave_tracks"):   # slave_tracks: association.method=track_assoc only
         want = method_cfg.get(f"expect_{key}")
         if want is not None and str(meta.get(key)) != str(want):
             raise ValueError(f"{path}: {key}={meta.get(key)!r}, expected {want!r} (wrong pair file)")
