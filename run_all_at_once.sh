@@ -47,7 +47,7 @@ cap() {
   chay "$1" "$2" "$3" muc --methods convex_l2 muc --muc-pred output_muc/predictions
 }
 cap 002_hugging cam08 cam14
-cap 004_sword3 cam03 cam09
+cap 004_sword3 cam02 cam09
 cap 010_ballroom2 cam07 cam11
 echo "===== XONG. Lần chạy lỗi:${loi:- không có}"
 )
