@@ -176,7 +176,9 @@ def run_kineo(repo, out, sequence, cams, settings, store_dir, sha, commit):
             code = subprocess.run(cmd, cwd=repo, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
         made = list((work / "out").rglob("pose3d/pair.npz"))
         if code != 0 or len(made) != 1:
-            raise RuntimeError(f"Kineo failed (exit code {code}), see {log}")
+            lines = [x.split("\r")[-1].rstrip()[:300] for x in log.read_text("utf-8", errors="replace").split("\n")]
+            tail = "\n    ".join([x for x in lines[1:] if x][-15:])   # lines[0] is the command
+            raise RuntimeError(f"Kineo failed (exit code {code}). End of {log}:\n    {tail}")
         with np.load(made[0], allow_pickle=False) as z:
             arrays = {k: z[k] for k in z.files}
         arrays[META_KEY] = np.array(json.dumps({"inputs_sha256": sha, "kineo_commit": commit, "settings": settings,
@@ -192,13 +194,14 @@ def run_kineo(repo, out, sequence, cams, settings, store_dir, sha, commit):
 
 def prepare_predictions(pred_dir, repo, units, settings_list, store_dir, pkl_of, log=print):
     """Before any fusion: every file the units need exists and matches the GVHMR results, or stop.
-    pkl_of(camera entry) -> pkl path. A pair on which Kineo itself fails is reported and becomes an error row."""
+    pkl_of(camera entry) -> pkl path. A pair on which Kineo itself fails is reported and becomes an error row;
+    when it fails on all of them, stop: that is its installation, and no unit could be kept."""
     from track_assoc import get_or_create
     if repo and not (Path(repo) / KINEO_CONFIG).is_file():
         raise SystemExit(f"--kineo-repo {repo}: {KINEO_CONFIG} not found there (branch fix/moge-hf-repo-moved)")
     commit = kineo_commit(repo) if repo else None
     pairs = {(u["sequence"], u["A"]["id"], u["B"]["id"]): u for u in units}
-    problems = []
+    problems, usable, failed = [], 0, 0
     for (sequence, master, slave), u in pairs.items():
         pkls = {master: pkl_of(u["A"]), slave: pkl_of(u["B"])}
         sha = inputs_sha(pkls)
@@ -207,6 +210,7 @@ def prepare_predictions(pred_dir, repo, units, settings_list, store_dir, pkl_of,
             why = outdated(path, sha, commit) if path.is_file() else "missing"
             if why is None:
                 log(f"[kineo] {path.name}: already there" + ("" if npz_meta(path) else " (made by hand)"))
+                usable += 1
                 continue
             if not repo:
                 problems.append(f"{path}: {why}")
@@ -217,10 +221,15 @@ def prepare_predictions(pred_dir, repo, units, settings_list, store_dir, pkl_of,
             cams = [(e["id"], pkls[e["id"]], image_size(e, pkls[e["id"]])) for e in (u["A"], u["B"])]
             try:
                 run_kineo(repo, path, sequence, cams, settings, store, sha, commit)
+                usable += 1
             except RuntimeError as exc:
+                failed += 1
                 log(f"[kineo] {path.name}: {exc}", flush=True)
                 if path.is_file():   # never score the outdated file in its place
                     os.replace(path, path.with_suffix(".outdated.npz"))
+    if failed and not usable:
+        raise SystemExit(f"Kineo failed on every pair ({failed}), see its messages above: nothing was fused or scored. "
+                         "Run the same command again once it is fixed, or remove kineo from --methods.")
     if problems:
         shown = "\n  ".join(problems[:10]) + (f"\n  ... {len(problems) - 10} more" if len(problems) > 10 else "")
         raise SystemExit(f"{len(problems)} Kineo file(s) cannot be used:\n  {shown}\nPass --kineo-repo <kineo-BK "

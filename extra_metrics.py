@@ -81,20 +81,32 @@ def score(out_dir):
     (Panoptic MPJPE/AP pool all matched people; Shelf/Campus PCP is per actor + average)."""
     import pandas as pd
     out_dir = Path(out_dir)
-    res = pd.concat([pd.read_csv(f) for f in sorted(out_dir.glob("results_w*.csv"))], ignore_index=True)
+    tables = sorted(out_dir.glob("results_w*.csv"))
+    if not tables:
+        raise SystemExit(f"{out_dir}: no results_w*.csv, the run command stopped before its first evaluation. "
+                         "Look at what it printed, then run it again.")
+    res = pd.concat([pd.read_csv(f) for f in tables], ignore_index=True)
     ok = res[res.status.astype(str).str.startswith("ok")]
+    bad = res[~res.status.astype(str).str.startswith("ok")]
+    for _, r in bad.iterrows():   # a failed unit has no row per method, whatever was scored before it failed
+        print(f"NOT SCORED: {r.person} {r.master}->{r.slave}: {r.status}")
+    if ok.empty:
+        raise SystemExit(f"{out_dir}: every unit failed, there is nothing to score. Fix the error above and run the "
+                         "same command again: failed units are run again.")
     rows = []
     for d in sorted((out_dir / "per_frame").glob("*")):
         f = d / "ALIGNED_cam1.csv"
         if not f.is_file():
             continue
+        r = next((r for _, r in ok.iterrows() if d.name.startswith(
+            f"{r.segment}_{r.split}_{r.person}_{r.master}_{r.slave}_") and d.name.endswith(
+                f"_{re.sub(r'[^A-Za-z0-9_.-]+', '_', r.method)}_{r['mask']}")), None)   # folder name of method@key=value
+        if r is None:   # left by a failed unit, or by an earlier run with other methods
+            continue
         a = pd.read_csv(f)
         pa = pd.read_csv(d / "PA-MPJPE_cam1.csv", na_values="N/A")
         pa = pa[pd.to_numeric(pa.Frame, errors="coerce").notna()]
         pa.index = pa.Frame.astype(int)
-        r = next(r for _, r in ok.iterrows() if d.name.startswith(
-            f"{r.segment}_{r.split}_{r.person}_{r.master}_{r.slave}_") and d.name.endswith(
-                f"_{re.sub(r'[^A-Za-z0-9_.-]+', '_', r.method)}_{r['mask']}"))   # folder name of method@key=value
         for mod, g in a.groupby("module", sort=False):
             label = "GVHMR mono (master)" if mod == "posed" else r.method
             for fr, h in g.groupby("Frame"):

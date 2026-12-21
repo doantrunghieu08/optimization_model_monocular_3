@@ -9,6 +9,7 @@ from unittest import mock
 
 import numpy as np
 
+import extra_metrics
 import kineo_baseline as kb
 from fusion_pipeline.aotr_benchmark import evaluation_protocol, verify_aotr_execution
 from fusion_pipeline.kineo import COCO17, fuse_kineo
@@ -131,16 +132,41 @@ class PairFileTests(unittest.TestCase):
             (pkl.parent / "keypoints_2d_p0.npz").write_bytes(b"npz")
             out = Path(d) / "pred" / "s_cam1_cam2.npz"
             cams = [("cam1", pkl, (64, 36)), ("cam2", pkl, (64, 36))]
+
+            def fail(cmd, stdout, **kwargs):
+                stdout.write("10%\r100%\nthe real reason\n")
+                return mock.Mock(returncode=1)
             with mock.patch.object(kb, "tracks_of", return_value={"p0": np.arange(3)}), \
                     mock.patch.object(kb, "_pixi", return_value="pixi"), \
-                    mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=1)) as run:
-                with self.assertRaisesRegex(RuntimeError, "exit code 1"):
+                    mock.patch.object(subprocess, "run", side_effect=fail) as run:
+                with self.assertRaisesRegex(RuntimeError, r"(?s)exit code 1.*the real reason$"):
                     kb.run_kineo(d, out, "s", cams, kb.DEFAULTS, d, {}, "c1")
             cmd = run.call_args.args[0]
             self.assertIn("--gvhmr-camera-init", cmd)
             self.assertEqual([Path(c).name for c in cmd[-2:]], ["cam1.mp4", "cam2.mp4"])   # the Master first
             self.assertEqual([p.name for p in out.parent.iterdir()], ["s_cam1_cam2.log"])
             self.assertEqual(sorted(p.name for p in pkl.parent.iterdir()), ["cam1.pkl", "keypoints_2d_p0.npz"])
+
+
+    def test_stops_only_when_kineo_failed_on_every_pair(self):
+        u = {"sequence": "s", "A": {"id": "cam1", "image_size": [4, 4]}, "B": {"id": "cam2", "image_size": [4, 4]}}
+        rev = {"sequence": "s", "A": u["B"], "B": u["A"]}
+        stored = mock.Mock(path=Path("store/v1/cam1__cam2.json"))
+
+        def run(repo, out, sequence, cams, *rest):
+            if cams[0][0] in broken:
+                raise RuntimeError("Kineo failed")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(kb, "inputs_sha", return_value={}), \
+                mock.patch("track_assoc.get_or_create", return_value=stored), mock.patch.object(kb, "run_kineo", run):
+            (Path(d) / kb.KINEO_CONFIG).parent.mkdir(parents=True)
+            (Path(d) / kb.KINEO_CONFIG).write_text("")
+            args = (d, d, [u, rev], [kb.DEFAULTS], None, lambda e: "x.pkl", lambda *a, **k: None)
+            broken = ("cam1",)
+            kb.prepare_predictions(*args)
+            broken = ("cam1", "cam2")
+            with self.assertRaisesRegex(SystemExit, r"every pair \(2\)"):
+                kb.prepare_predictions(*args)
 
 
 class ProtocolTests(unittest.TestCase):
@@ -166,6 +192,24 @@ class ProtocolTests(unittest.TestCase):
                 verify_aotr_execution(cfg)
             (Path(d) / "kineo_diagnostics.json").write_text(json.dumps({"frames": 3}))
             verify_aotr_execution(cfg)
+
+
+class ScoreTests(unittest.TestCase):
+    """extra_metrics.py score after units that failed, e.g. because Kineo did not run."""
+    HEAD = "segment,split,person,master,slave,method,mask,status\n"
+
+    def test_nothing_to_score_is_explained(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(SystemExit, "stopped before its first evaluation"):
+                extra_metrics.score(d)
+            # the per_frame folder of convex_l2, scored before kineo failed on the same unit
+            left = Path(d) / "per_frame" / "s_a1_aria01_cam1_cam2_convex_l2_masked"
+            left.mkdir(parents=True)
+            (left / "ALIGNED_cam1.csv").write_text("")
+            (Path(d) / "results_w0.csv").write_text(self.HEAD + "s,a1,aria01,cam1,cam2,,,error: no Kineo result\n")
+            with mock.patch("builtins.print") as out, self.assertRaisesRegex(SystemExit, "every unit failed"):
+                extra_metrics.score(d)
+            self.assertIn("aria01 cam1->cam2: error: no Kineo result", out.call_args[0][0])
 
 
 if __name__ == "__main__":

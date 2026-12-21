@@ -30,7 +30,7 @@ TQDM_DISABLE=1 venv311/bin/python extra_metrics.py run --brute configs/001_mma5.
 venv311/bin/python extra_metrics.py score output_assoc/001_mma5_cam19_cam20_kineo
 ```
 
-Trước khi dung hợp, Kineo chạy một lần cho mỗi cặp **có thứ tự** (cam19→cam20 và cam20→cam19), mỗi lần cho ra cả hai người. Kết quả nằm trong `output_kineo/predictions/` và được dùng lại ở lần sau. Lần đầu `pixi` phải cài môi trường của Kineo nên lâu hơn.
+Trước khi dung hợp, Kineo chạy một lần cho mỗi cặp **có thứ tự** (cam19→cam20 và cam20→cam19), mỗi lần cho ra cả hai người. Kết quả nằm trong `output_kineo/predictions/` và được dùng lại ở lần sau. Lần đầu `pixi` tự cài môi trường `gvhmr` của Kineo (tải khoảng 0,6 GB, chỉ dùng CPU) nên lâu hơn.
 
 ## Cách 2: máy không chạy được Kineo (macOS)
 
@@ -61,7 +61,9 @@ File do `--kineo-repo` tạo ra ghi kèm hash của đầu vào GVHMR và commit
 |---|---|
 | `already holds ... finished unit(s) without ['kineo']` | `--out` đã có kết quả chạy không có kineo. Dùng `--out` khác, hoặc thêm `--fresh` để chạy lại mọi phương pháp (CSV cũ được chuyển vào `<out>/old/`). |
 | `Kineo file(s) cannot be used` | Thiếu file hoặc file cũ: thêm `--kineo-repo`, hoặc làm theo cách 2. |
-| `Kineo failed (exit code ...)` | Đọc file `.log` cạnh file `.npz`. |
+| `Kineo failed (exit code ...)` | Các dòng cuối của log được in ngay bên dưới; log đầy đủ là file `.log` trong `output_kineo/predictions/`. Kineo hỏng ở mọi cặp thì chương trình dừng luôn; hỏng ở một vài cặp thì các cặp đó thành dòng lỗi. Sửa xong chạy lại đúng lệnh cũ, không cần `--fresh`. |
+| Log của Kineo có `Failed to build sam2` | Bản kineo-BK quá cũ, còn cài cả môi trường đầy đủ. Chạy `git pull` trong kineo-BK rồi chạy lại. |
+| `NOT SCORED: ...` khi chạy `score` | Cặp đó bị lỗi lúc `run`, không có trong bảng. Lý do in ngay sau đó, chi tiết trong `<out>/errors.log`. |
 | `no Kineo 3D for N of M frames` | Có frame mà track đã ghép không có ở cả hai camera. Cặp đó báo lỗi thay vì bỏ frame, vì bỏ thì các phương pháp không còn chấm trên cùng tập frame. |
 
 ## Lưu ý khi đọc kết quả

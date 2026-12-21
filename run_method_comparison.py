@@ -579,7 +579,7 @@ def cmd_run(a):
             assoc_counts["units"] += 1
             assoc_counts["unmatched_tracks"] += len(sa.unmatched)
             assoc_counts["no_slave_track"] += bool(sa.master_tracks) and not sa.slave_tracks
-        new_rows = []
+        new_rows, failure = [], ""
         unit_ctx = contextlib.ExitStack()
         if sa is not None:
             unit_ctx.enter_context(person_mapping_override({cfg["inputs"]["cam2_pkl"]: sa.mapping}))
@@ -643,7 +643,8 @@ def cmd_run(a):
                 r.update({"status": "ok", "seconds": secs})
             rows.extend(new_rows)
         except Exception as exc:  # record and continue with the next pair
-            rows.append({**rec_base, "status": f"error: {type(exc).__name__}: {exc}"[:300]})
+            failure = f"error: {type(exc).__name__}: {exc}"[:300]
+            rows.append({**rec_base, "status": failure})
             with (out_dir / "errors.log").open("a", encoding="utf-8") as f:
                 f.write(f"{rec_base}\n{traceback.format_exc()}\n")
         finally:
@@ -653,6 +654,8 @@ def cmd_run(a):
         brief = " ".join(f"{r['method']} {r['pa']:.1f}" for r in new_rows if r["mask"] == new_rows[0]["mask"]) \
             if new_rows else rows[-1].get("status")
         mono = f"mono {new_rows[0]['pa_mono']:.1f} " if new_rows else ""
+        if failure and new_rows:   # some methods were scored before the failure, but none of them is kept
+            brief += f" -> UNIT NOT KEPT, {failure}"
         print(f"[compare w{a.worker}] {u['split']} {u['person']} {A['id']}->{B['id']}: PA {mono}{brief} "
               f"({round(time.time() - t0, 1)}s)", flush=True)
     if assoc["method"] == "track_assoc":
