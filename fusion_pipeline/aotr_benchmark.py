@@ -16,7 +16,8 @@ NAIVE_REVISION = "naive_kabsch_average_v1"
 ADAPTIVE_NAIVE_REVISION = "adaptive_naive_conf_jitter_v1"
 CONVEX_L2_REVISION = "convex_l2_banded_fk_v1"
 MUC_REVISION = "muc_aaai25_precomputed_v1"   # model/infer revision of the npz goes into settings["muc"]
-SEQUENCE_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc")  # replace camera1 after the per-frame AOTR pass
+KINEO_REVISION = "kineo_gvhmr_precomputed_v1"   # the Kineo commit of the npz goes into settings["kineo"]
+SEQUENCE_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc", "kineo")  # replace camera1 after the per-frame AOTR pass
 
 
 ROOT = Path(__file__).resolve().parents[1]  # relative mask paths: same base as evaluation_pipeline
@@ -121,6 +122,10 @@ def evaluation_protocol(config):
         # pred_path / expect_* differ per pair; the model tag (checkpoint, infer revision) is the identity.
         settings["muc"] = {k: v for k, v in config["fusion"].get("muc", {}).items()
                            if k != "pred_path" and not k.startswith("expect_")}
+    elif method == "kineo":
+        revision = KINEO_REVISION   # as for muc: the pair's own paths and tracks are not the identity
+        settings["kineo"] = {k: v for k, v in config["fusion"].get("kineo", {}).items()
+                             if k != "pred_path" and not k.startswith("expect_")}
     # Excluding identity-swapped frames changes the metrics: never reuse unmasked caches.
     id_mask = config.get("evaluation", {}).get("identity_mask")
     if id_mask and id_mask.get("path"):
@@ -183,8 +188,8 @@ def verify_aotr_execution(config):
         return _verify_adaptive_naive(config, summary)
     if fusion_method(config) == "convex_l2":
         return _verify_convex_l2(config, summary)
-    if fusion_method(config) == "muc":
-        return _verify_muc(config, summary)
+    if fusion_method(config) in ("muc", "kineo"):
+        return _verify_precomputed(config, summary, fusion_method(config))
     frames = int(summary.get("frames", 0))
     corrected = int(summary.get("corrected_frames", 0))
     fallbacks = int(summary.get("fallback_frames", 0))
@@ -272,12 +277,12 @@ def _verify_convex_l2(config, summary):
     return summary
 
 
-def _verify_muc(config, summary):
-    """muc replaces camera1 for every frame from its precomputed pair file; diagnostics must match."""
-    report = Path(config["paths"]["fused_output_dir"]) / "muc_diagnostics.json"
-    if summary.get("mode") != "muc" or not report.is_file():
-        raise RuntimeError("fusion.method=muc but muc diagnostics are missing: " + str(summary))
+def _verify_precomputed(config, summary, method):
+    """muc / kineo replace camera1 for every frame from their precomputed pair file; diagnostics must match."""
+    report = Path(config["paths"]["fused_output_dir"]) / f"{method}_diagnostics.json"
+    if summary.get("mode") != method or not report.is_file():
+        raise RuntimeError(f"fusion.method={method} but {method} diagnostics are missing: " + str(summary))
     diag = json.loads(report.read_text(encoding="utf-8"))
     if int(diag.get("frames", 0)) <= 0 or int(diag["frames"]) != int(summary.get("frames", -1)):
-        raise RuntimeError("muc diagnostics do not cover the current pair: " + str(diag))
+        raise RuntimeError(f"{method} diagnostics do not cover the current pair: " + str(diag))
     return summary

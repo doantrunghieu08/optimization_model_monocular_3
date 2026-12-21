@@ -38,6 +38,7 @@ brute_force_report.csv
 output_gvhmr/
 # MUC (workspace GPU) và kết quả gom của run_c123.py
 output_muc/
+output_kineo/
 output_all/
 
 # Không đưa vào git (CLAUDE.md): môi trường Python, dữ liệu, checkpoint lớn

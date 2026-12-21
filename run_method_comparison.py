@@ -41,6 +41,10 @@ Method muc (MUC, AAAI'25) is precomputed on a GPU by the MUC stage and only read
       --muc-pred output_muc/predictions --mask configs/identity_mask_013_grappling2.json
 (run_muc_compare.py does the MUC stage and this step in one command.)
 
+Kineo baseline (docs/kineo_baseline.md): add kineo to --methods and --kineo-repo <kineo-BK folder>; Kineo then runs
+once per ordered pair, in its own environment, and its files are kept in --kineo-pred. Without --kineo-repo the files
+must already be there. Needs association.method: track_assoc.
+
 Cameras and GT are read from pkl_local / video_local / ground_truth_dir_local when those
 exist on disk (current brute configs keep Drive file IDs in pkl / video / ground_truth_dir);
 nothing is downloaded. --segments restricts a brute config with one segment per person.
@@ -492,6 +496,24 @@ def cmd_run(a):
         from muc_baseline.jobs import MUC_TRACK_ASSOC_TODO
         raise SystemExit(MUC_TRACK_ASSOC_TODO)
     muc_job = check_muc_predictions(a, methods, mine) if any(m[1] == "muc" for m in methods) else None
+    kineo = {spec: overrides for spec, base, overrides in methods if base == "kineo"}
+    if kineo:
+        import kineo_baseline
+        if assoc["method"] != "track_assoc":
+            raise SystemExit(kineo_baseline.NEEDS_TRACK_ASSOC)
+        # Resuming skips finished units whatever --methods is: kineo would silently be missing from the results.
+        have = {(r["segment"], r["split"], r["person"], r["master"], r["slave"], r.get("method")) for r in rows
+                if str(r["status"]).startswith("ok")}
+        lacking = {k[:-1] for k in have if any((*k[:-1], spec) not in have for spec in kineo)}
+        if lacking:
+            raise SystemExit(f"{out_dir} already holds {len(lacking)} finished unit(s) without {sorted(kineo)}, and "
+                             "finished units are not run again: pass --fresh to rerun every method (the old CSV is "
+                             "moved to <out>/old/), or use another --out.")
+        base_kineo = base_cfg["fusion"].get("kineo") or {}
+        kineo_baseline.prepare_predictions(
+            a.kineo_pred, a.kineo_repo, [u for u in mine if unit_key(u) not in done],
+            [kineo_baseline.settings_of({**base_kineo, **o}) for o in kineo.values()],
+            assoc["store_dir"], lambda entry: _local_or(entry, "pkl"))
     meta = {"commit": commit, "ext": ext, "input_model": input_model, "config": a.config, "config_sha": config_sha,
             "brute": a.brute, "mask": a.mask,
             "mask_margin_mm": a.mask_margin, "masked_only": a.masked_only, "unmasked_only": a.unmasked_only,
@@ -503,6 +525,8 @@ def cmd_run(a):
         meta["path_map"], meta["runs_root"] = [f"{o}={n}" for o, n in path_maps], a.runs_root
     if muc_job is not None:
         meta["muc_pred"] = str(a.muc_pred)
+    if kineo:
+        meta["kineo_pred"] = str(a.kineo_pred)
     write_run_meta(meta_path, meta, a.worker)
     print(f"[compare w{a.worker}] {len(mine)} of {len(units)} units, methods={a.methods}, commit={commit}"
           + (f", association={assoc['method']}" if assoc["method"] != "oracle" else ""))
@@ -576,6 +600,10 @@ def cmd_run(a):
                     vc["fusion"].setdefault(base_method, {}).update(overrides)
                 if base_method == "muc":
                     vc["fusion"]["muc"] = muc_method_cfg(vc["fusion"].get("muc", {}), a.muc_pred, u)
+                if base_method == "kineo":
+                    vc["fusion"]["kineo"] = kineo_baseline.method_cfg(
+                        vc["fusion"].get("kineo"), a.kineo_pred, u, cfg["inputs"]["cam1_pkl"],
+                        cfg["inputs"]["cam2_pkl"], sa)
                 method_dir = work / re.sub(r"[^A-Za-z0-9_.-]+", "_", method)
                 vc["paths"]["fused_output_dir"] = str(method_dir / "fused")
                 run_fusion(vc, in_memory_fused=pair_json_cache if base_method in SEQUENCE_FUSION_METHODS else None)
@@ -958,6 +986,10 @@ def main():
     r.add_argument("--keep-per-frame", action="store_true", help="keep per-frame evaluator CSVs")
     r.add_argument("--muc-pred", help="method muc: folder of precomputed MUC pair files "
                                      "(<dir>/<sequence>/<person>/<master>_<slave>.npz, muc_baseline/infer.py)")
+    r.add_argument("--kineo-repo", metavar="DIR",
+                   help="method kineo: kineo-BK checkout used to compute the missing pair files (needs pixi)")
+    r.add_argument("--kineo-pred", metavar="DIR", default="output_kineo/predictions",
+                   help="method kineo: folder of its pair files <sequence>_<master>_<slave>.npz (default: %(default)s)")
     r.add_argument("--worker", type=int, default=0)
     r.add_argument("--n-workers", type=int, default=1)
     r.add_argument("--fresh", action="store_true",

@@ -37,7 +37,8 @@ from fusion_pipeline.config import DEFAULT_MASTER_MIN_CONFIDENCE
 from fusion_pipeline.config import HEIGHT, RIGID_BONES_RATIO
 
 # Methods that run the per-frame AOTR pass (visibility/metadata) and then replace camera1.
-SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc")
+SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc", "kineo")
+OWN_FACE_METHODS = ("muc", "kineo")  # they give camera1_face themselves
 # ponytail: reuse per-pair ray-casting vis1/vis2 + loaded poses across sequence variants in one worker (current pair only)
 _SEQ_VIS_CACHE = {}
 # ponytail: per-camera mesh visibility cache across pairs in one worker (tiny bool dicts, <1 MB for 48 tracks).
@@ -1169,7 +1170,7 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
     fusion_method = str(fusion_cfg.get("method", "aotr")).strip().lower()
     if fusion_method not in ("aotr", *SEQUENCE_FUSION_METHODS):
         raise ValueError(f"Unsupported fusion.method={fusion_method!r}; use 'aotr', 'partwise', 'naive', "
-                         "'adaptive_naive', 'convex_l2' or 'muc'")
+                         "'adaptive_naive', 'convex_l2', 'muc' or 'kineo'")
     if fusion_method in SEQUENCE_FUSION_METHODS:
         if not aotr_enabled:
             raise ValueError(f"fusion.method={fusion_method} runs on the AOTR per-frame path; set fusion.aotr.enabled=true")
@@ -1668,6 +1669,10 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
             from fusion_pipeline.muc import fuse_muc
             fused_sequence, fused_faces, partwise_diag = fuse_muc(
                 source_frames, method_cfg, expected_names=list(master_sequence[0]) if master_sequence else None)
+        elif fusion_method == "kineo":
+            # Precomputed Kineo (kineo_baseline.py): triangulated COCO-17 in the master frame.
+            from fusion_pipeline.kineo import fuse_kineo
+            fused_sequence, fused_faces, partwise_diag = fuse_kineo(source_frames, method_cfg)
         else:
             from fusion_pipeline.adaptive_naive import fuse_adaptive_naive
             # Same alignment gates and the same stability pass as AOTR, by construction, unless an
@@ -1693,7 +1698,7 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
                 record["camera1_face"] = fused_faces[i]
             if "camera1_face" in pose:
                 for cam in ("camera1", "camera2"):
-                    if cam == "camera1" and fusion_method == "muc":
+                    if cam == "camera1" and fusion_method in OWN_FACE_METHODS:
                         continue
                     if f"{cam}_face" in pose and cam in record:
                         record[f"{cam}_face"] = attach_face(pose[cam], record[cam], pose[f"{cam}_face"])
@@ -1722,8 +1727,8 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
             target = output_dir / "keypoints3d" / f"fused_data_{_frame_index(p)}.json"
             record = read_json(target)
             for cam in ("camera1", "camera2"):
-                if cam == "camera1" and fusion_method == "muc":
-                    continue   # MUC's own mesh gives the face points (written above)
+                if cam == "camera1" and fusion_method in OWN_FACE_METHODS:
+                    continue   # their own face points were written above
                 if f"{cam}_face" in pose and cam in record:
                     record[f"{cam}_face"] = attach_face(pose[cam], record[cam], pose[f"{cam}_face"])
             write_json(target, record)

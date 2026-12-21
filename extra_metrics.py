@@ -11,7 +11,7 @@ Definitions (scored coco17 joints, same frames as the repo's MPJPE):
   PCP        % of the 8 limbs (upper arm, forearm, thigh, shin) whose two end joints are both within
              0.5 x GT limb length (strict PCP, per frame)
   N-MPJPE    MPJPE after the per-frame scale s = <P,T>/<P,P> (Rhodin et al. CVPR 2018)."""
-import csv, sys
+import csv, re, sys
 from pathlib import Path
 import numpy as np
 
@@ -93,7 +93,8 @@ def score(out_dir):
         pa = pa[pd.to_numeric(pa.Frame, errors="coerce").notna()]
         pa.index = pa.Frame.astype(int)
         r = next(r for _, r in ok.iterrows() if d.name.startswith(
-            f"{r.segment}_{r.split}_{r.person}_{r.master}_{r.slave}_") and d.name.endswith(f"_{r.method}_{r['mask']}"))
+            f"{r.segment}_{r.split}_{r.person}_{r.master}_{r.slave}_") and d.name.endswith(
+                f"_{re.sub(r'[^A-Za-z0-9_.-]+', '_', r.method)}_{r['mask']}"))   # folder name of method@key=value
         for mod, g in a.groupby("module", sort=False):
             label = "GVHMR mono (master)" if mod == "posed" else r.method
             for fr, h in g.groupby("Frame"):
