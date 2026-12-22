@@ -32,6 +32,10 @@ DEFAULTS = {
     "camera_init": True,        # start the calibration from GVHMR's 3D (--gvhmr-camera-init)
     "shared_intrinsics": True,  # one focal length for both cameras (--shared-intrinsics)
 }
+# "focal" (off by default, so not in DEFAULTS): fixed focal length of both cameras, as a share of the image diagonal
+# (GVHMR's and Kineo's guess is 1.0). Kineo keeps it instead of refining it. Only with camera_init=false: the start from
+# GVHMR's 3D is only right for GVHMR's own focal.
+FOCAL_RANGE = (0.1, 5.0)
 KINEO_CONFIG = "configs/demo/offline/gvhmr_keypoints_cpu_unmasked_npz.yaml"
 FPS = 20   # of the blank videos and of --target-fps: equal, so Kineo frames are GVHMR frame ids
 META_KEY = "comparison_meta"   # added to the npz files computed here
@@ -41,20 +45,28 @@ NEEDS_TRACK_ASSOC = ("method kineo pairs the people of the two cameras with trac
 
 def settings_of(cfg):
     """fusion.kineo -> the settings of a Kineo run; a misspelled key is an error, not a silent default."""
-    cfg = cfg or {}
+    cfg = dict(cfg or {})
+    focal = cfg.pop("focal", None)
     unknown = sorted(set(cfg) - set(DEFAULTS))
     if unknown:
-        raise ValueError(f"unknown kineo setting(s) {unknown}; use {sorted(DEFAULTS)}")
+        raise ValueError(f"unknown kineo setting(s) {unknown}; use {sorted([*DEFAULTS, 'focal'])}")
     out = {**DEFAULTS, **cfg}
     bad = {k: v for k, v in out.items() if not isinstance(v, bool)}
     if bad:
         raise ValueError(f"kineo settings are true or false, got {bad}")
+    if focal is not None:
+        if isinstance(focal, bool) or not isinstance(focal, (int, float)) or not FOCAL_RANGE[0] <= focal <= FOCAL_RANGE[1]:
+            raise ValueError(f"kineo focal is a share of the image diagonal ({FOCAL_RANGE[0]} to {FOCAL_RANGE[1]}, "
+                             f"e.g. 0.4), got {focal!r}")
+        if out["camera_init"]:
+            raise ValueError(f"kineo focal needs camera_init=false: kineo@camera_init=false,focal={focal}")
+        out["focal"] = float(focal)
     return out
 
 
 def pair_npz(pred_dir, sequence, master, slave, settings=None):
     """The default settings give the plain name; another choice is added to it, so variants never mix."""
-    changed = [f"{k}-{v}" for k, v in sorted((settings or DEFAULTS).items()) if v != DEFAULTS[k]]
+    changed = [f"{k}-{v}" for k, v in sorted((settings or DEFAULTS).items()) if v != DEFAULTS.get(k)]
     return Path(pred_dir) / ("_".join([sequence, master, slave]) + "".join(f"__{c}" for c in changed) + ".npz")
 
 
@@ -134,6 +146,36 @@ def _blank_video(path, size, n_frames):
     w.release()
 
 
+def fixed_focal_config(base, work, sizes, focal):
+    """A copy of Kineo's config `base` in `work` with the focal length given and kept: Kineo's own annotations_load stage
+    reads it before the stage that would guess it, and no bundle adjustment pass refines it.
+    sizes: [(W, H), ...] of the views, in the order of the videos."""
+    import pickle
+    import yaml
+    cfg = yaml.safe_load(Path(base).read_text(encoding="utf-8"))
+    stages = cfg["pipeline"]["stages"]
+    passes = [s for s in stages.values() if s and s["_target_"].endswith(".BundleAdjustmentStage")]
+    if not passes or "cameras_intrinsics" in stages:
+        raise RuntimeError(f"{base}: not the config this was written for, the focal cannot be fixed there")
+    for s in passes:
+        s["runtime_cfg"]["optimize_focal_length"] = False
+    views = []
+    for i, (w, h) in enumerate(sizes):
+        f = float(focal * np.hypot(w, h))
+        views.append({"view_id": f"view_{i}", "frame_idx": 0, "K": [[f, 0.0, w / 2], [0.0, f, h / 2], [0.0, 0.0, 1.0]],
+                      "distortion_coefficients": [0.0] * 5, "distortion_model": "brown_conrady", "resolution_hw": [h, w]})
+    with open(Path(work) / "cameras_intrinsics.pkl", "wb") as out:
+        pickle.dump({"metadata": {"version": "1"}, "annotations": views}, out)
+    load = "kineo.pipeline.stages.annotations_load.AnnotationsLoad"
+    stages["cameras_intrinsics"] = {
+        "_target_": load + "Stage", "name": "Fixed Focal Length", "order": 1,
+        "runtime_cfg": {"_target_": load + "RuntimeConfig", "annotations_keys": ["cameras_intrinsics"],
+                        "input_path_template": str(Path(work) / "{annotation_key}.pkl")}}
+    path = Path(work) / "fixed_focal.yaml"
+    path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    return path
+
+
 def _pixi():
     exe = shutil.which("pixi") or shutil.which("pixi", path=str(Path.home() / ".pixi" / "bin"))
     if not exe:
@@ -160,8 +202,12 @@ def run_kineo(repo, out, sequence, cams, settings, store_dir, sha, commit):
                 shutil.copy(f, d / f.name)
             videos.append(work / f"{cam}.mp4")
             _blank_video(videos[-1], size, n_frames)
+        config = KINEO_CONFIG
+        if settings.get("focal") is not None:
+            config = str(fixed_focal_config(Path(repo) / KINEO_CONFIG, work, [size for *_, size in cams],
+                                            settings["focal"]))
         cmd = [_pixi(), "run", "--manifest-path", str(Path(repo).resolve() / "pyproject.toml"), "kineo-offline-gvhmr",
-               "--config-file", KINEO_CONFIG, "--gvhmr-dir", str(work / "gvhmr"),
+               "--config-file", config, "--gvhmr-dir", str(work / "gvhmr"),
                "--track-assoc-dir", str(Path(store_dir).resolve()), "--sequence-name", "pair",
                "--target-fps", str(FPS)]
         cmd += ["--gvhmr-camera-init"] if settings["camera_init"] else []

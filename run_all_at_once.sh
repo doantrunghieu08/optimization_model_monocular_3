@@ -3,9 +3,13 @@ MUC_PY=~/miniconda3/envs/muc/bin/python
 MUC_ROOT=../MUC_BK
 MUC_VIDEO=configs/harmony4D-test.xlsx
 SEGMENTS=configs/segments/harmony4d_full_test_segments.yml
+# Kineo thêm một bản cố định tiêu cự = KINEO_FOCAL x đường chéo ảnh, ở thư mục ..._f<số>_kineo; bản mặc định giữ nguyên (docs/kineo_baseline.md).
+# KINEO_FOCAL=0.45 bash run_all_at_once.sh: đổi giá trị; KINEO_FOCAL= bash run_all_at_once.sh: chỉ chạy bản mặc định.
+KINEO_FOCAL=${KINEO_FOCAL-0.4}
 loi=""
 chuan_bi() {
-  if [ -f "configs/$1.yml" ] && [ -f "configs/identity_mask_$1.json" ]; then return 0; fi
+  # mask cũ (trước 12-20, vài tệp nằm trong git) không có track_margins: track_assoc không chấm được -> tạo lại
+  if [ -f "configs/$1.yml" ] && grep -qs '"track_margins"' "configs/identity_mask_$1.json"; then return 0; fi
   echo "===== $1: tải dữ liệu, gán nhãn, tạo mặt nạ"
   venv311/bin/python run_gvhmr_pipeline.py --segments "$SEGMENTS" --seq "$1" --methods convex_l2 --no-run --no-ext --remask --no-ablations --no-sensitivity --no-report --download-tries 3
 }
@@ -44,6 +48,7 @@ cap() {
   if ! chuan_bi "$1"; then loi="$loi $1/chuan_bi"; return; fi
   chay "$1" "$2" "$3" abl --ablation --sensitivity --methods convex_l2
   chay "$1" "$2" "$3" kineo --methods convex_l2 kineo --kineo-repo ../kineo-BK
+  if [ -n "$KINEO_FOCAL" ]; then chay "$1" "$2" "$3" "f${KINEO_FOCAL}_kineo" --methods convex_l2 "kineo@camera_init=false,focal=$KINEO_FOCAL" --kineo-repo ../kineo-BK; fi
   chay "$1" "$2" "$3" muc --methods convex_l2 muc --muc-pred output_muc/predictions
 }
 cap 002_hugging cam08 cam14

@@ -1,6 +1,7 @@
 """Method kineo: reading its pair files, and when a file may be used. Kineo itself is not run here."""
 import copy
 import json
+import pickle
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
+import yaml
 
 import extra_metrics
 import kineo_baseline as kb
@@ -93,6 +95,63 @@ class PairFileTests(unittest.TestCase):
             kb.settings_of({"camera_int": False})
         with self.assertRaisesRegex(ValueError, "true or false"):
             kb.settings_of({"camera_init": 3})
+
+    def test_focal_setting(self):
+        cfg = kb.settings_of({"camera_init": False, "focal": 0.4})
+        self.assertEqual(cfg, {"camera_init": False, "shared_intrinsics": True, "focal": 0.4})
+        self.assertEqual(kb.pair_npz("d", "s", "cam1", "cam2", cfg).name, "s_cam1_cam2__camera_init-False__focal-0.4.npz")
+        self.assertEqual(kb.settings_of({"focal": None}), kb.DEFAULTS)   # off: same settings and file as before
+        with self.assertRaisesRegex(ValueError, "needs camera_init=false"):
+            kb.settings_of({"focal": 0.4})
+        for bad in (True, "0,4", 0, 1765):
+            with self.assertRaisesRegex(ValueError, "share of the image diagonal"):
+                kb.settings_of({"camera_init": False, "focal": bad})
+
+    def test_fixed_focal_config(self):
+        ba = {"_target_": "kineo.pipeline.stages.bundle_adjustment.BundleAdjustmentStage"}
+        base = {"shared_intrinsics": True, "pipeline": {"seed": 19, "stages": {
+            "gvhmr_keypoints_load": {"_target_": "x.GVHMRKeypointsLoadStage", "order": 5}, "rerun_export": None,
+            "ba1": {**ba, "runtime_cfg": {"optimize_focal_length": False, "optimize_rotation": True}},
+            "ba2": {**ba, "runtime_cfg": {"optimize_focal_length": True, "shared_intrinsics": "${shared_intrinsics}"}}}}}
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "base.yaml"
+            src.write_text(yaml.safe_dump(base))
+            cfg = yaml.safe_load(kb.fixed_focal_config(src, d, [(3840, 2160), (2160, 3840)], 0.4).read_text())
+            stages = cfg["pipeline"]["stages"]
+            load = stages.pop("cameras_intrinsics")
+            self.assertLess(load["order"], 5)   # before the stage that would guess the focal
+            for name in ("ba1", "ba2"):
+                self.assertFalse(stages[name]["runtime_cfg"].pop("optimize_focal_length"))
+                base["pipeline"]["stages"][name]["runtime_cfg"].pop("optimize_focal_length")
+            self.assertEqual(cfg, base)   # nothing else changed
+            template = load["runtime_cfg"]["input_path_template"]
+            with open(template.format(sequence_name="pair", annotation_key="cameras_intrinsics"), "rb") as f:
+                views = pickle.load(f)["annotations"]
+            self.assertEqual([v["view_id"] for v in views], ["view_0", "view_1"])
+            self.assertEqual([v["resolution_hw"] for v in views], [[2160, 3840], [3840, 2160]])
+            np.testing.assert_allclose(views[1]["K"], [[1762.32, 0, 1080], [0, 1762.32, 1920], [0, 0, 1]], atol=0.01)
+            src.write_text(yaml.safe_dump({"pipeline": {"stages": {}}}))
+            with self.assertRaisesRegex(RuntimeError, "focal cannot be fixed"):
+                kb.fixed_focal_config(src, d, [(4, 4)], 0.4)
+
+    def test_run_all_at_once_passes_the_focal(self):
+        """KINEO_FOCAL adds one run of its own; the default Kineo call stays as it was."""
+        text = (Path(kb.__file__).parent / "run_all_at_once.sh").read_text(encoding="utf-8")
+        cap = text[text.index("KINEO_FOCAL=${"):text.index("\nloi=")] + "\nchuan_bi() { :; }\nchay() { echo \"$@\"; }\n" + \
+            text[text.index("cap() {"):text.index("\ncap ")] + "\ncap s cam1 cam2\n"
+        import os
+        import shutil
+        if not shutil.which("bash"):
+            self.skipTest("no bash")
+        for value, wanted in ((None, "0.4"), ("0.45", "0.45"), ("", None)):
+            env = {k: v for k, v in os.environ.items() if k != "KINEO_FOCAL"}
+            env.update({} if value is None else {"KINEO_FOCAL": value})
+            lines = subprocess.run(["bash", "-c", cap], env=env, capture_output=True, text=True, check=True).stdout.splitlines()
+            lines = [x for x in lines if "kineo" in x]
+            self.assertEqual(lines[0], "s cam1 cam2 kineo --methods convex_l2 kineo --kineo-repo ../kineo-BK")
+            self.assertEqual(lines[1:], [] if wanted is None else [
+                f"s cam1 cam2 f{wanted}_kineo --methods convex_l2 kineo@camera_init=false,focal={wanted} "
+                "--kineo-repo ../kineo-BK"])
 
     def test_outdated(self):
         with tempfile.TemporaryDirectory() as d:
