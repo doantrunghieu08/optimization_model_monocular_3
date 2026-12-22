@@ -5157,24 +5157,6 @@ segments:
         image_size:
           - 3840
           - 2160
-      - id: aria02
-        pkl: 1C_uKha9ALNL6gHNlg1xdnMKeY_SBr-w1
-        tracking_result: 1M9cTcEispIHE_AxxvRxaDxXQIJVQkdhk
-        keypoints_2d:
-          p0: 1sZHOjP4iw6W-XH95gpAIgeOrqyfxJJdR
-          p1: 1RTqaZhNJwjCeFVaGL6hiljT9en_3xduj
-        image_size:
-          - 480
-          - 640
-      - id: aria01
-        pkl: 1OamVMRMwoS2jLmimDuoKoHYgfllxW586
-        tracking_result: 1i_xy95SeCwaHE-35zPc3EkXNYIoU6fZu
-        keypoints_2d:
-          p0: 1Yjwaz4woIAlWidJialC5klCwypApdApJ
-          p1: 1JLdPiy9wTfs25mTtqoZ2yyfiVp_jNdq_
-        image_size:
-          - 480
-          - 640
   - name: 005_sword3_aria02
     target_person: aria02
     added_by: label_persons --persons

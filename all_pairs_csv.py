@@ -52,7 +52,7 @@ def is_done(job):
 
 
 def run_pair(job):
-    """One camera pair, both directions, every person. Never raises. -> units scored, without a track, error."""
+    """One camera pair, both directions, every person. Never raises. -> units scored, without a track or frame, error."""
     out, t0, res = Path(job["out"]), time.time(), {"ok": 0, "none": 0, "error": ""}
     Path(job["logs"]).mkdir(parents=True, exist_ok=True)
     with open(Path(job["logs"]) / f"w{os.getpid()}.log", "a", encoding="utf-8", buffering=1) as log, \
@@ -64,7 +64,10 @@ def run_pair(job):
             r = read_results(out)
             r["status"] = r.status.astype(str)
             for _, g in r.groupby(["person", "master", "slave"]):
-                if g.status.str.startswith("ok").any():
+                good = g.status.str.startswith("ok")
+                if good.any() and not g.frames[good].fillna(0).any():   # the identity mask left no frame to score
+                    res["none"] += 1
+                elif good.any():
                     res["ok"] += 1
                 elif any(t in s for s in g.status for t in NO_RESULT):
                     res["none"] += 1
@@ -163,7 +166,7 @@ def main(argv=None):
                 if r["error"]:
                     failed[futures[f]] = r["error"]
                 left = (time.time() - t0) / i * (len(todo) - i) / 60
-                print(f"{i}/{len(todo)} {futures[f]}: {r['ok']} ok, {r['none']} without a track"
+                print(f"{i}/{len(todo)} {futures[f]}: {r['ok']} ok, {r['none']} without a track or frame"
                       + (f", FAILED: {r['error'][:200]}" if r["error"] else "") + f" (about {left:.0f} min left)", flush=True)
                 if len(failed) == i == 5:
                     pool.shutdown(wait=True, cancel_futures=True)
@@ -173,7 +176,7 @@ def main(argv=None):
                  f"run. {list(failed.items())[:3]}")
     n = {k: sum(json.loads((Path(j["out"]) / DONE).read_text())[k] for j in jobs) for k in ("ok", "none")}
     files = join_csvs([j["out"] for j in jobs], out / "csv")
-    print(f"{n['ok']} units (person, master, slave) scored, {n['none']} without a track -> {len(files)} CSVs, "
+    print(f"{n['ok']} units (person, master, slave) scored, {n['none']} without a track or frame -> {len(files)} CSVs, "
           f"{sum(f.stat().st_size for f in files) / 1e6:.0f} MB in {out}/csv", flush=True)
     rows = pd.concat([pd.read_csv(f).iloc[-1:] for f in files])
     w = rows[em.METRICS].mul(rows.frames, axis=0).groupby([rows["mask"], rows.method]).sum()
