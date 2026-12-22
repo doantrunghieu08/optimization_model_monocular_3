@@ -6,6 +6,16 @@
 
 CSV tạo trước thay đổi này (có cột `MPJPE:nose`) là số 17 khớp. Còn `per_frame/` trên máy thì chỉ cần chạy lại `score`, không phải chạy lại fusion.
 
+## Mọi cặp camera của một sequence, cho notebook so sánh
+
+`run_muc_compare.py` và `run_gvhmr_pipeline.py` chỉ ghi `results_w*.csv` (một dòng mỗi cặp, 17 khớp); `colab_fusion_metrics.ipynb` không đọc được loại này. `all_pairs_csv.py` chấm lại mọi cặp của một sequence bằng `extra_metrics.py`, từ tệp dự đoán MUC đã có (không cần GPU, không cần video), rồi gộp các camera phụ của mỗi camera chính vào một tệp `<phương pháp>_<sequence>_<cam chính>_all_<mask>.csv`:
+
+```bash
+python all_pairs_csv.py --seq 002_hugging --methods convex_l2 muc --muc-pred output_muc/predictions --masked-only --n-workers 8 --drive-hook ../WHAM_BK/wham_sheet_hook.txt --drive-name 002_hugging_muc
+```
+
+Dừng giữa chừng thì chạy lại đúng lệnh đó, cặp đã xong không chạy lại. Tên thư mục trên Drive phải kết thúc bằng `abl`, `kineo` hoặc `muc`.
+
 ## Độ đo nào tính được theo khớp
 
 | Độ đo | Theo khớp? | Cách tính |
