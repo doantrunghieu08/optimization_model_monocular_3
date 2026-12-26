@@ -58,13 +58,13 @@ File do `--kineo-repo` tạo ra ghi kèm hash của đầu vào GVHMR và commit
 
 ### Cố định tiêu cự (`focal`)
 
-Với 2 camera, Kineo ước lượng tiêu cự không ổn định (khoảng 1700 đến 5200 px tuỳ cặp, trong khi các camera Harmony4D cùng loại). `run_all_at_once.sh` chạy thêm bản cố định tiêu cự cạnh bản mặc định, giá trị lấy từ biến `KINEO_FOCAL` (mặc định 0.4):
+Với 2 camera, Kineo ước lượng tiêu cự không ổn định (khoảng 1700 đến 5200 px tuỳ cặp, trong khi các camera Harmony4D cùng loại). Đặt biến `FOCAL` thì mọi lần chạy Kineo trong `run_all_at_once.sh` dùng tiêu cự đó:
 
 ```bash
-KINEO_FOCAL=0.45 bash run_all_at_once.sh
+FOCAL=0.4 bash run_all_at_once.sh
 ```
 
-`KINEO_FOCAL=` (rỗng) thì chỉ chạy bản mặc định. Kết quả nằm trong `output_assoc/<sequence>_<camA>_<camB>_f<giá trị>_kineo`, file của Kineo có đuôi `__camera_init-False__focal-<giá trị>`. Bản mặc định không đổi.
+Không đặt `FOCAL` thì chạy Kineo mặc định. Hai loại nằm ở thư mục khác nhau (`..._f0.4_kineo` và `..._kineo`) và file của Kineo có tên khác nhau (`__camera_init-False__focal-0.4`), nên chạy cả hai không lẫn vào nhau.
 
 Thử ngày 22-12-2026 (12 khớp, có mask, so với bản mặc định):
 
@@ -78,6 +78,32 @@ Thử ngày 22-12-2026 (12 khớp, có mask, so với bản mặc định):
 - Ở cặp kém ổn định, lượt tối ưu cuối của Kineo có hai lời giải và thay đổi rất nhỏ cũng làm nó nhảy sang lời giải kia: 001_mma5 cam19 → cam20, tiêu cự lệch 0,0001 px đủ đổi 3D khoảng 1,26 m (MPJPE 107 mm ở lời giải này). Cùng một máy thì chạy lại ra đúng số cũ, nhưng máy khác hoặc bản torch khác có thể ra số khác.
 - 0,4 trùng với tiêu cự thật của camera (khoảng 1765 px), nên phải ghi rõ cách chọn: trên 20 cặp train, 3D của Kineo khớp với 3D của GVHMR nhất ở 0,4 (so 0,3 đến 0,8), không dùng GT hay calib thật.
 - Chỉ `camera_init=false`, không có `focal`, thì kém hẳn (446 mm trên tập train).
+
+## Chạy mọi cặp camera với `run_all_at_once.sh`
+
+**Có `SEQ`: phân tích đầy đủ.** Mỗi cặp camera của các sequence đó có ba thư mục trên Drive, giống các cặp đã chọn: `metrics_<seq>_<camA>_<camB>_abl` (ablation, độ nhạy), `..._f0.4_kineo`, `..._muc`.
+
+```bash
+FOCAL=0.4 SEQ="002_hugging 001_mma5" bash run_all_at_once.sh
+```
+
+**Không có `SEQ`:** 3 cặp đã chọn, rồi bảng gộp mono, AlignFuse, Kineo (có mặt nạ) cho mọi cặp của 39 sequence. Phần này không có CSV từng frame.
+
+| Biến | Ý nghĩa |
+|---|---|
+| `FOCAL=0.4` | Tiêu cự cố định của Kineo; không đặt = Kineo mặc định, thư mục có đuôi `_kineo`. |
+| `SEQ="..."` | Các sequence cần phân tích đầy đủ. |
+| `LOAI="abl kineo"` | Đi với `SEQ`: chỉ làm các loại này (mặc định `abl kineo muc`). |
+| `WORKERS=8` | Số cặp camera chạy cùng lúc. |
+
+- Với `SEQ`, bảng gộp nằm ở thư mục `abl_moi_cap`, `f0.4_kineo_moi_cap`, `muc_moi_cap` trên Drive (`tong_hop.csv`, `units.csv`), cập nhật sau mỗi sequence. Không có `SEQ` thì ở `f0.4_kineo_tat_ca_cap`.
+- Mỗi cặp có 76 CSV, khoảng 15 đến 45 MB. Web app hết hạn mức trong ngày thì CSV chưa gửi còn trên máy; hôm sau chạy lại đúng lệnh cũ, lệnh chỉ gửi tiếp.
+- Cặp đã làm bằng `extra_metrics.py run` trên cùng máy (cùng `output_assoc/<seq>_<camA>_<camB>_<loại>`, cùng thiết lập, 12 khớp) không chạy lại.
+- MUC tính một lần cho cả sequence (cần GPU, tải video của mọi camera rồi xoá). Dự đoán đã có trong `output_muc/predictions` thì dùng lại.
+- Kineo không ra kết quả ở một đơn vị thì mono và AlignFuse của đơn vị đó vẫn được giữ. Bảng gộp chỉ tính các đơn vị mà **mọi** phương pháp đều có, và cột `lost` đếm số đơn vị Kineo hỏng. Báo cáo phải kèm số này.
+- Một lần chạy Kineo quá 15 phút (`TIMEOUT_S`) thì bị dừng và tính là hỏng.
+- Dừng giữa chừng thì chạy lại đúng lệnh cũ: cặp đã xong được bỏ qua, cặp Kineo hỏng được thử lại.
+- Nếu 5 cặp đầu tiên của một sequence đều hỏng thì sequence đó dừng, vì thường là lỗi cài đặt.
 
 ## Lỗi thường gặp
 

@@ -16,6 +16,8 @@ python all_pairs_csv.py --seq 002_hugging --methods convex_l2 muc --muc-pred out
 
 Dừng giữa chừng thì chạy lại đúng lệnh đó, cặp đã xong không chạy lại. Tên thư mục trên Drive phải kết thúc bằng `abl`, `kineo` hoặc `muc`.
 
+Thêm `--summary` thì chỉ ghi một dòng cho mỗi (người, cặp camera, phương pháp), dùng khi chạy nhiều sequence: xem mục "Chạy mọi cặp camera" trong [kineo_baseline.md](kineo_baseline.md).
+
 ## Độ đo nào tính được theo khớp
 
 | Độ đo | Theo khớp? | Cách tính |

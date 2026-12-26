@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -37,6 +38,7 @@ DEFAULTS = {
 # GVHMR's 3D is only right for GVHMR's own focal.
 FOCAL_RANGE = (0.1, 5.0)
 KINEO_CONFIG = "configs/demo/offline/gvhmr_keypoints_cpu_unmasked_npz.yaml"
+TIMEOUT_S = 900   # of one Kineo run (it takes seconds): a run that hangs must not hold its worker for ever
 FPS = 20   # of the blank videos and of --target-fps: equal, so Kineo frames are GVHMR frame ids
 META_KEY = "comparison_meta"   # added to the npz files computed here
 NEEDS_TRACK_ASSOC = ("method kineo pairs the people of the two cameras with track-assoc: set association.method: "
@@ -176,6 +178,19 @@ def fixed_focal_config(base, work, sizes, focal):
     return path
 
 
+def _run(cmd, timeout, **kwargs):
+    """Exit code of cmd. After `timeout` seconds it is stopped with every process it started (pixi starts Python)."""
+    p = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+    try:
+        return p.wait(timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Kineo stopped: not finished after {timeout:g} s") from None
+    finally:
+        if p.poll() is None:   # also on Ctrl-C, which no longer reaches a process group of its own
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+
+
 def _pixi():
     exe = shutil.which("pixi") or shutil.which("pixi", path=str(Path.home() / ".pixi" / "bin"))
     if not exe:
@@ -219,7 +234,7 @@ def run_kineo(repo, out, sequence, cams, settings, store_dir, sha, commit):
         with open(log, "w", encoding="utf-8") as f:
             f.write(" ".join(cmd) + "\n")
             f.flush()
-            code = subprocess.run(cmd, cwd=repo, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+            code = _run(cmd, TIMEOUT_S, cwd=repo, env=env, stdout=f, stderr=subprocess.STDOUT)
         made = list((work / "out").rglob("pose3d/pair.npz"))
         if code != 0 or len(made) != 1:
             lines = [x.split("\r")[-1].rstrip()[:300] for x in log.read_text("utf-8", errors="replace").split("\n")]
@@ -238,10 +253,11 @@ def run_kineo(repo, out, sequence, cams, settings, store_dir, sha, commit):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def prepare_predictions(pred_dir, repo, units, settings_list, store_dir, pkl_of, log=print):
+def prepare_predictions(pred_dir, repo, units, settings_list, store_dir, pkl_of, log=print, may_fail=False):
     """Before any fusion: every file the units need exists and matches the GVHMR results, or stop.
     pkl_of(camera entry) -> pkl path. A pair on which Kineo itself fails is reported and becomes an error row;
-    when it fails on all of them, stop: that is its installation, and no unit could be kept."""
+    when it fails on all of them, stop: that is its installation, and no unit could be kept.
+    may_fail: go on even then, the other methods are still scored (--kineo-may-fail)."""
     from track_assoc import get_or_create
     if repo and not (Path(repo) / KINEO_CONFIG).is_file():
         raise SystemExit(f"--kineo-repo {repo}: {KINEO_CONFIG} not found there (branch fix/moge-hf-repo-moved)")
@@ -273,7 +289,7 @@ def prepare_predictions(pred_dir, repo, units, settings_list, store_dir, pkl_of,
                 log(f"[kineo] {path.name}: {exc}", flush=True)
                 if path.is_file():   # never score the outdated file in its place
                     os.replace(path, path.with_suffix(".outdated.npz"))
-    if failed and not usable:
+    if failed and not usable and not may_fail:
         raise SystemExit(f"Kineo failed on every pair ({failed}), see its messages above: nothing was fused or scored. "
                          "Run the same command again once it is fixed, or remove kineo from --methods.")
     if problems:

@@ -134,24 +134,68 @@ class PairFileTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "focal cannot be fixed"):
                 kb.fixed_focal_config(src, d, [(4, 4)], 0.4)
 
-    def test_run_all_at_once_passes_the_focal(self):
-        """KINEO_FOCAL adds one run of its own; the default Kineo call stays as it was."""
-        text = (Path(kb.__file__).parent / "run_all_at_once.sh").read_text(encoding="utf-8")
-        cap = text[text.index("KINEO_FOCAL=${"):text.index("\nloi=")] + "\nchuan_bi() { :; }\nchay() { echo \"$@\"; }\n" + \
-            text[text.index("cap() {"):text.index("\ncap ")] + "\ncap s cam1 cam2\n"
+    def test_run_all_at_once(self):
+        """FOCAL reaches every Kineo call and its result folders; every sequence of the segments file is run."""
         import os
         import shutil
+        import sys
         if not shutil.which("bash"):
             self.skipTest("no bash")
-        for value, wanted in ((None, "0.4"), ("0.45", "0.45"), ("", None)):
-            env = {k: v for k, v in os.environ.items() if k != "KINEO_FOCAL"}
-            env.update({} if value is None else {"KINEO_FOCAL": value})
-            lines = subprocess.run(["bash", "-c", cap], env=env, capture_output=True, text=True, check=True).stdout.splitlines()
-            lines = [x for x in lines if "kineo" in x]
-            self.assertEqual(lines[0], "s cam1 cam2 kineo --methods convex_l2 kineo --kineo-repo ../kineo-BK")
-            self.assertEqual(lines[1:], [] if wanted is None else [
-                f"s cam1 cam2 f{wanted}_kineo --methods convex_l2 kineo@camera_init=false,focal={wanted} "
-                "--kineo-repo ../kineo-BK"])
+        root = Path(kb.__file__).parent
+        text = (root / "run_all_at_once.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "configs/segments").mkdir(parents=True)
+            (Path(d) / "configs/segments/harmony4d_full_test_segments.yml").write_text(yaml.safe_dump(
+                {"segments": [{"name": f"{s}_{p}", "target_person": p, "ground_truth_dir": s, "cameras": [{"id": "cam01"}]}
+                              for s in ("001_mma5", "004_sword3") for p in ("aria01", "aria02")]}))
+            fake = Path(d) / "venv311/bin/python"   # runs the inline code, prints the calls of the scripts
+            fake.parent.mkdir(parents=True)
+            fake.write_text(f'#!/bin/sh\ncase "$1" in\n  -c|-) PYTHONPATH="{root}" exec "{sys.executable}" "$@";;\n'
+                            '  *) echo "CALL $@";;\nesac\n')
+            fake.chmod(0o755)
+            text = text.replace("tinh_muc() {", "tinh_muc() { return 0; }\ntinh_muc_that() {")
+
+            def run(**env):
+                base = {k: v for k, v in os.environ.items() if k not in ("FOCAL", "KINEO_FOCAL", "SEQ", "WORKERS", "LOAI")}
+                return subprocess.run(["bash", "-c", text], cwd=d, env={**base, **env}, capture_output=True, text=True)
+
+            for env, spec, name in (({}, "kineo", "kineo"), ({"FOCAL": ""}, "kineo", "kineo"),
+                                    ({"FOCAL": "0.4"}, "kineo@camera_init=false,focal=0.4", "f0.4_kineo"),
+                                    ({"KINEO_FOCAL": "0.5"}, "kineo@camera_init=false,focal=0.5", "f0.5_kineo")):
+                out = run(**env)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                calls = [x for x in out.stdout.splitlines() if x.startswith("CALL") and "--kineo-repo" in x]
+                self.assertEqual(len(calls), 3 + 2)   # the three chosen pairs, then the two sequences
+                for c in calls:
+                    self.assertIn(f"--methods convex_l2 {spec} --kineo-repo ../kineo-BK", c)
+                self.assertTrue(calls[0].endswith(f"--out output_assoc/002_hugging_cam08_cam14_{name}"))
+                self.assertTrue(calls[-1].endswith(f"--out output_assoc/{name}_tat_ca_cap/004_sword3"))
+                self.assertIn("không có", out.stdout.splitlines()[-1])
+            only = [x for x in run(SEQ="001_mma5 004_sword3", WORKERS="3", FOCAL="0.4").stdout.splitlines() if "--folders" in x]
+            self.assertEqual([x.split("--folders ")[1].split()[0] for x in only], ["abl", "f0.4_kineo", "muc"] * 2)
+            self.assertIn("--ablation --sensitivity --methods convex_l2 --folders abl", only[0])
+            self.assertIn("--methods convex_l2 kineo@camera_init=false,focal=0.4 --kineo-repo ../kineo-BK", only[1])
+            for x in only:
+                self.assertIn("--n-workers 3", x)
+                self.assertNotIn("--masked-only", x)
+            one = run(SEQ="001_mma5", LOAI="kineo").stdout
+            self.assertEqual([one.count("--folders"), one.count("--folders kineo")], [1, 1])
+            self.assertNotEqual(run(SEQ="001_mma5", LOAI="abc").returncode, 0)
+            bad = run(FOCAL="0,4")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertNotIn("CALL", bad.stdout)
+
+    def test_a_run_that_hangs_is_stopped_with_its_children(self):
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            pid = Path(d) / "pid"
+            t0 = time.time()
+            with self.assertRaisesRegex(RuntimeError, "not finished after 1 s"):
+                kb._run(["sh", "-c", f"sleep 60 & echo $! > {pid}; wait"], 1)
+            self.assertLess(time.time() - t0, 10)
+            time.sleep(0.3)
+            self.assertNotEqual(subprocess.run(["kill", "-0", pid.read_text().strip()], capture_output=True).returncode, 0)
+        self.assertEqual(kb._run(["sh", "-c", "exit 3"], 10), 3)
 
     def test_outdated(self):
         with tempfile.TemporaryDirectory() as d:
@@ -192,12 +236,12 @@ class PairFileTests(unittest.TestCase):
             out = Path(d) / "pred" / "s_cam1_cam2.npz"
             cams = [("cam1", pkl, (64, 36)), ("cam2", pkl, (64, 36))]
 
-            def fail(cmd, stdout, **kwargs):
+            def fail(cmd, timeout, stdout, **kwargs):
                 stdout.write("10%\r100%\nthe real reason\n")
-                return mock.Mock(returncode=1)
+                return 1
             with mock.patch.object(kb, "tracks_of", return_value={"p0": np.arange(3)}), \
                     mock.patch.object(kb, "_pixi", return_value="pixi"), \
-                    mock.patch.object(subprocess, "run", side_effect=fail) as run:
+                    mock.patch.object(kb, "_run", side_effect=fail) as run:
                 with self.assertRaisesRegex(RuntimeError, r"(?s)exit code 1.*the real reason$"):
                     kb.run_kineo(d, out, "s", cams, kb.DEFAULTS, d, {}, "c1")
             cmd = run.call_args.args[0]
@@ -226,6 +270,7 @@ class PairFileTests(unittest.TestCase):
             broken = ("cam1", "cam2")
             with self.assertRaisesRegex(SystemExit, r"every pair \(2\)"):
                 kb.prepare_predictions(*args)
+            kb.prepare_predictions(*args, may_fail=True)   # --kineo-may-fail: the other methods go on
 
 
 class ProtocolTests(unittest.TestCase):

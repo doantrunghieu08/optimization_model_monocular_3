@@ -529,7 +529,7 @@ def cmd_run(a):
         kineo_baseline.prepare_predictions(
             a.kineo_pred, a.kineo_repo, [u for u in mine if unit_key(u) not in done],
             [kineo_baseline.settings_of({**base_kineo, **o}) for o in kineo.values()],
-            assoc["store_dir"], lambda entry: _local_or(entry, "pkl"))
+            assoc["store_dir"], lambda entry: _local_or(entry, "pkl"), may_fail=a.kineo_may_fail)
     meta = {"commit": commit, "ext": ext, "input_model": input_model, "config": a.config, "config_sha": config_sha,
             "brute": a.brute, "mask": a.mask,
             "mask_margin_mm": a.mask_margin, "masked_only": a.masked_only, "unmasked_only": a.unmasked_only,
@@ -596,7 +596,7 @@ def cmd_run(a):
             assoc_counts["units"] += 1
             assoc_counts["unmatched_tracks"] += len(sa.unmatched)
             assoc_counts["no_slave_track"] += bool(sa.master_tracks) and not sa.slave_tracks
-        new_rows, failure = [], ""
+        new_rows, lost, failure = [], [], ""
         unit_ctx = contextlib.ExitStack()
         if sa is not None:
             unit_ctx.enter_context(person_mapping_override({cfg["inputs"]["cam2_pkl"]: sa.mapping}))
@@ -623,9 +623,16 @@ def cmd_run(a):
                         cfg["inputs"]["cam2_pkl"], sa)
                 method_dir = work / re.sub(r"[^A-Za-z0-9_.-]+", "_", method)
                 vc["paths"]["fused_output_dir"] = str(method_dir / "fused")
-                run_fusion(vc, in_memory_fused=pair_json_cache if base_method in SEQUENCE_FUSION_METHODS else None)
-                verify_aotr_execution(vc)
-                for tag, m in score_masks(mask, a.masked_only, a.unmasked_only):
+                try:
+                    run_fusion(vc, in_memory_fused=pair_json_cache if base_method in SEQUENCE_FUSION_METHODS else None)
+                    verify_aotr_execution(vc)
+                    tags = score_masks(mask, a.masked_only, a.unmasked_only)
+                except Exception as exc:
+                    if not (a.kineo_may_fail and base_method == "kineo"):
+                        raise
+                    lost.append({**rec_base, "method": method, "status": f"error: {type(exc).__name__}: {exc}"[:300]})
+                    tags = []
+                for tag, m in tags:
                     ec = copy.deepcopy(vc)
                     ec["evaluation"]["identity_mask"] = copy.deepcopy(m)
                     if sa is not None and m:   # Slave side masked on the matched track, not on its mapping
@@ -658,7 +665,7 @@ def cmd_run(a):
             secs = round(time.time() - t0, 1)
             for r in new_rows:
                 r.update({"status": "ok", "seconds": secs})
-            rows.extend(new_rows)
+            rows.extend(new_rows + lost)
         except Exception as exc:  # record and continue with the next pair
             failure = f"error: {type(exc).__name__}: {exc}"[:300]
             rows.append({**rec_base, "status": failure})
@@ -673,6 +680,8 @@ def cmd_run(a):
         mono = f"mono {new_rows[0]['pa_mono']:.1f} " if new_rows else ""
         if failure and new_rows:   # some methods were scored before the failure, but none of them is kept
             brief += f" -> UNIT NOT KEPT, {failure}"
+        if lost and not failure:
+            brief += " | " + "; ".join(f"{r['method']}: {r['status']}" for r in lost)
         print(f"[compare w{a.worker}] {u['split']} {u['person']} {A['id']}->{B['id']}: PA {mono}{brief} "
               f"({round(time.time() - t0, 1)}s)", flush=True)
     if assoc["method"] == "track_assoc":
@@ -1010,6 +1019,9 @@ def build_parser():
                    help="method kineo: kineo-BK checkout used to compute the missing pair files (needs pixi)")
     r.add_argument("--kineo-pred", metavar="DIR", default="output_kineo/predictions",
                    help="method kineo: folder of its pair files <sequence>_<master>_<slave>.npz (default: %(default)s)")
+    r.add_argument("--kineo-may-fail", action="store_true",
+                   help="where Kineo gives no result, keep the other methods of the unit (default: the whole unit is an "
+                        "error, so every method covers the same units)")
     r.add_argument("--worker", type=int, default=0)
     r.add_argument("--n-workers", type=int, default=1)
     r.add_argument("--fresh", action="store_true",
