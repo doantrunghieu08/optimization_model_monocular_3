@@ -156,7 +156,7 @@ class PairFileTests(unittest.TestCase):
             text = text.replace("tinh_muc() {", "tinh_muc() { return 0; }\ntinh_muc_that() {")
 
             def run(**env):
-                base = {k: v for k, v in os.environ.items() if k not in ("FOCAL", "KINEO_FOCAL", "SEQ", "WORKERS", "LOAI")}
+                base = {k: v for k, v in os.environ.items() if k not in ("FOCAL", "KINEO_FOCAL", "SEQ", "WORKERS", "LOAI", "CAMS")}
                 return subprocess.run(["bash", "-c", text], cwd=d, env={**base, **env}, capture_output=True, text=True)
 
             for env, spec, name in (({}, "kineo", "kineo"), ({"FOCAL": ""}, "kineo", "kineo"),
@@ -180,6 +180,9 @@ class PairFileTests(unittest.TestCase):
                 self.assertNotIn("--masked-only", x)
             one = run(SEQ="001_mma5", LOAI="kineo").stdout
             self.assertEqual([one.count("--folders"), one.count("--folders kineo")], [1, 1])
+            self.assertNotIn("--cams", one)
+            pair = run(SEQ="001_mma5", CAMS="cam03 cam09").stdout
+            self.assertEqual(pair.count("--cams cam03 cam09 --drive-hook"), 3)
             self.assertNotEqual(run(SEQ="001_mma5", LOAI="abc").returncode, 0)
             bad = run(FOCAL="0,4")
             self.assertNotEqual(bad.returncode, 0)

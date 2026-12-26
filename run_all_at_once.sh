@@ -8,6 +8,7 @@ SEGMENTS=configs/segments/harmony4d_full_test_segments.yml
 # SEQ="001_mma5 002_hugging" ...      phân tích đầy đủ (abl, kineo, muc) MỌI cặp camera của các sequence này, mỗi cặp một
 #                                     thư mục metrics_<seq>_<camA>_<camB>_<loại> trên Drive; không đặt = 3 cặp + bảng gộp 39 sequence
 # LOAI="abl kineo"                    đi với SEQ: chỉ làm các loại này
+# CAMS="cam03 cam09"                  đi với SEQ: chỉ các cặp giữa những camera này (vd để chạy thử một cặp)
 # WORKERS=8                           số cặp camera chạy cùng lúc
 FOCAL=${FOCAL-${KINEO_FOCAL-}}
 WORKERS=${WORKERS:-8}
@@ -87,7 +88,7 @@ moi_cap() {
 moi_thu_muc() {
   s=$1; d=$2; shift 2
   echo "===== $s: mọi cặp camera, $d"
-  venv311/bin/python all_pairs_csv.py --seq "$s" --segments "$SEGMENTS" "$@" --folders "$d" --drive-hook "$HOOK" --n-workers "$WORKERS" --out "output_assoc/${d}_moi_cap/$s" || loi="$loi $s/$d"
+  venv311/bin/python all_pairs_csv.py --seq "$s" --segments "$SEGMENTS" "$@" --folders "$d" ${CAMS:+--cams $CAMS} --drive-hook "$HOOK" --n-workers "$WORKERS" --out "output_assoc/${d}_moi_cap/$s" || loi="$loi $s/$d"
   venv311/bin/python all_pairs_csv.py total "output_assoc/${d}_moi_cap" --drive-hook "$HOOK" || loi="$loi $s/$d/tong_hop"
 }
 day_du() {
@@ -96,7 +97,7 @@ day_du() {
     case "$l" in
       abl) moi_thu_muc "$1" abl --ablation --sensitivity --methods convex_l2;;
       kineo) moi_thu_muc "$1" "$DUOI" --methods convex_l2 "$KINEO" --kineo-repo ../kineo-BK;;
-      muc) if tinh_muc "$1"; then moi_thu_muc "$1" muc --methods convex_l2 muc --muc-pred output_muc/predictions; else loi="$loi $1/muc"; fi;;
+      muc) if tinh_muc "$1" $CAMS; then moi_thu_muc "$1" muc --methods convex_l2 muc --muc-pred output_muc/predictions; else loi="$loi $1/muc"; fi;;
     esac
   done
 }

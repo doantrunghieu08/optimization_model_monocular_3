@@ -94,6 +94,7 @@ FOCAL=0.4 SEQ="002_hugging 001_mma5" bash run_all_at_once.sh
 | `FOCAL=0.4` | Tiêu cự cố định của Kineo; không đặt = Kineo mặc định, thư mục có đuôi `_kineo`. |
 | `SEQ="..."` | Các sequence cần phân tích đầy đủ. |
 | `LOAI="abl kineo"` | Đi với `SEQ`: chỉ làm các loại này (mặc định `abl kineo muc`). |
+| `CAMS="cam03 cam09"` | Đi với `SEQ`: chỉ các cặp giữa những camera này, vd để chạy thử một cặp. Lần chạy đủ sau đó bỏ qua cặp đã xong. |
 | `WORKERS=8` | Số cặp camera chạy cùng lúc. |
 
 - Với `SEQ`, bảng gộp nằm ở thư mục `abl_moi_cap`, `f0.4_kineo_moi_cap`, `muc_moi_cap` trên Drive (`tong_hop.csv`, `units.csv`), cập nhật sau mỗi sequence. Không có `SEQ` thì ở `f0.4_kineo_tat_ca_cap`.
