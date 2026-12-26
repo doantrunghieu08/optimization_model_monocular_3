@@ -10,24 +10,6 @@ import numpy as np
 from scipy.spatial import procrustes
 from keypoints_map import load_keypoints3d_map
 
-# #region agent log
-_DEBUG_LOG_PATH = Path(__file__).resolve().parents[1] / "debug-0e35fc.log"
-
-def _agent_dbg(hypothesis_id: str, location: str, message: str, data: dict) -> None:
-    payload = {
-        "sessionId": "0e35fc",
-        "runId": "gt-switch",
-        "hypothesisId": hypothesis_id,
-        "location": location,
-        "message": message,
-        "data": data,
-        "timestamp": int(time.time() * 1000),
-    }
-    with _DEBUG_LOG_PATH.open("a", encoding="utf-8") as _df:
-        _df.write(json.dumps(payload, default=str) + "\n")
-# #endregion
-
-MODULES = ["posed", "fused", "learnable"]
 MODULES = ["posed", "fused", "learnable"]
 
 EVALUATION_OUTPUT_MODULE_NAMES = {
@@ -140,17 +122,20 @@ def _compute_pck(pred: dict[str, np.ndarray], truth: dict[str, np.ndarray], keys
 
 
 def _compute_mble(pred: dict[str, np.ndarray], truth: dict[str, np.ndarray], bones: list[list[str]]) -> tuple[float, dict]:
-    details = {}
-    for start, end in bones:
-        if start not in pred or end not in pred or start not in truth or end not in truth:
-            continue
-        pred_length = float(np.linalg.norm(pred[start] - pred[end]) * 1000.0)
-        truth_length = float(np.linalg.norm(truth[start] - truth[end]) * 1000.0)
-        details[f"{start}-{end}"] = {
-            "pred_length_mm": pred_length,
-            "truth_length_mm": truth_length,
-            "error_mm": abs(pred_length - truth_length),
-        }
+    valid = [(s, e) for s, e in bones if s in pred and e in pred and s in truth and e in truth]
+    if not valid:
+        return float("nan"), {}
+    ps = np.array([pred[s] for s, _ in valid], dtype=float)
+    pe = np.array([pred[e] for _, e in valid], dtype=float)
+    ts = np.array([truth[s] for s, _ in valid], dtype=float)
+    te = np.array([truth[e] for _, e in valid], dtype=float)
+    plen = np.linalg.norm(ps - pe, axis=1) * 1000.0
+    tlen = np.linalg.norm(ts - te, axis=1) * 1000.0
+    err = np.abs(plen - tlen)
+    details = {
+        f"{s}-{e}": {"pred_length_mm": float(pl), "truth_length_mm": float(tl), "error_mm": float(er)}
+        for (s, e), pl, tl, er in zip(valid, plen, tlen, err)
+    }
     errors = [values["error_mm"] for values in details.values()]
     return (float(np.mean(errors)) if errors else float("nan")), details
 
@@ -189,19 +174,25 @@ def _compute_acceleration_error(
     rotation: Optional[np.ndarray] = None,
 ) -> tuple[float, dict]:
     """Per-joint acceleration error; `rotation` maps prediction frame into the truth frame."""
+    if not keys:
+        return float("nan"), {}
     pred_prev, pred_current, pred_next = pred_triplet
     truth_prev, truth_current, truth_next = truth_triplet
-    details = {}
-    for key in keys:
-        pred_accel = pred_next[key] - 2.0 * pred_current[key] + pred_prev[key]
-        if rotation is not None:
-            pred_accel = rotation @ pred_accel
-        truth_accel = truth_next[key] - 2.0 * truth_current[key] + truth_prev[key]
-        details[key] = {
-            "pred_accel_mm_frame2": float(np.linalg.norm(pred_accel) * 1000.0),
-            "truth_accel_mm_frame2": float(np.linalg.norm(truth_accel) * 1000.0),
-            "error_mm_frame2": float(np.linalg.norm(pred_accel - truth_accel) * 1000.0),
+    pa = np.array([pred_next[k] - 2.0 * pred_current[k] + pred_prev[k] for k in keys], dtype=float)
+    if rotation is not None:
+        pa = pa @ rotation.T
+    ta = np.array([truth_next[k] - 2.0 * truth_current[k] + truth_prev[k] for k in keys], dtype=float)
+    p_norm = np.linalg.norm(pa, axis=1) * 1000.0
+    t_norm = np.linalg.norm(ta, axis=1) * 1000.0
+    e_norm = np.linalg.norm(pa - ta, axis=1) * 1000.0
+    details = {
+        key: {
+            "pred_accel_mm_frame2": float(pn),
+            "truth_accel_mm_frame2": float(tn),
+            "error_mm_frame2": float(en),
         }
+        for key, pn, tn, en in zip(keys, p_norm, t_norm, e_norm)
+    }
     errors = [values["error_mm_frame2"] for values in details.values()]
     return (float(np.mean(errors)) if errors else float("nan")), details
 
@@ -288,38 +279,7 @@ def _load_ground_truth(path: Path, truth_dir: Path = None, target_person: str = 
                     }
                     joints = {k: np.array(pdata[i, :3], dtype=float) for k, i in coco_map.items() if i < len(pdata)}
                     gt_map[fid] = {"joints": joints, "frame_id": fid}
-                    # #region agent log
-                    if idx == 0:
-                        sample = np.array(pdata[:, :3], dtype=float)
-                        _agent_dbg("H1", "evaluation_pipeline/executor.py:_load_ground_truth", "loaded pose3d ndarray GT", {
-                            "file": str(p), "shape": list(pdata.shape), "person": matched_person,
-                            "coord_abs_mean": float(np.nanmean(np.abs(sample))),
-                            "coord_abs_max": float(np.nanmax(np.abs(sample))),
-                            "derived_joints": False,
-                            "joint_names": sorted(joints.keys()),
-                        })
-                    # #endregion
-                # #region agent log
-                if idx == 0 and isinstance(pdata, dict) and "joints" in pdata:
-                    raw_j = np.array(pdata["joints"], dtype=float)
-                    _agent_dbg("H1", "evaluation_pipeline/executor.py:_load_ground_truth", "loaded SMPL dict joints GT", {
-                        "file": str(p), "joints_shape": list(raw_j.shape), "person": matched_person,
-                        "coord_abs_mean": float(np.nanmean(np.abs(raw_j))),
-                        "coord_abs_max": float(np.nanmax(np.abs(raw_j))),
-                        "mapped_names": sorted(joints.keys()) if "joints" in locals() else [],
-                    })
-                # #endregion
         if gt_map:
-            # #region agent log
-            sample_item = next(iter(gt_map.values()))
-            sample_joints = sample_item.get("joints", {})
-            _agent_dbg("H3", "evaluation_pipeline/executor.py:_load_ground_truth", "gt_map summary", {
-                "search_dir": str(search_dir), "n_frames": len(gt_map),
-                "target_person": person_key, "sample_joint_count": len(sample_joints),
-                "has_neck": "neck" in sample_joints, "has_head": "head" in sample_joints,
-                "has_hands": "left_hand" in sample_joints,
-            })
-            # #endregion
             return gt_map
 
     raise FileNotFoundError(f"GT file not found: {path} and no .npy GT in {search_dir}")
@@ -495,15 +455,20 @@ def run_evaluation(config: dict) -> None:
     
     target_person = inputs.get("target_person", "aria01")
     gt_cam1_data = _load_ground_truth(cam1_gt_path, truth_dir=truth_dir, target_person=target_person)
-    gt_cam2_data = _load_ground_truth(cam2_gt_path, truth_dir=truth_dir, target_person=target_person)
+    if not cam1_gt_path.exists() and not cam2_gt_path.exists():
+        # ponytail: directory-level .npy GT is camera-agnostic; avoid loading T .npy files twice
+        gt_cam2_data = gt_cam1_data
+    else:
+        gt_cam2_data = _load_ground_truth(cam2_gt_path, truth_dir=truth_dir, target_person=target_person)
     gt_cam_data = {"camera1": gt_cam1_data, "camera2": gt_cam2_data}
-    # #region agent log
-    _agent_dbg("H4", "evaluation_pipeline/executor.py:run_evaluation", "evaluation GT config", {
-        "truth_dir": str(truth_dir), "target_person": target_person,
-        "n_gt_cam1": len(gt_cam1_data), "n_gt_cam2": len(gt_cam2_data),
-        "priority1": list(priority1_names),
-    })
-    # #endregion
+
+    mem_cache = config.get("_pipeline_cache") if isinstance(config.get("_pipeline_cache"), dict) else {}
+    pose_cached = mem_cache.get("pose_dir") == str(Path(paths["pose_output_dir"]).resolve())
+    fused_cached = mem_cache.get("fused_dir") == str(Path(paths.get("fused_output_dir", "")).resolve())
+    cached_pose_frames = mem_cache.get("pose_frames", {}) if pose_cached else {}
+    cached_pose_meta = mem_cache.get("pose_meta", {}) if pose_cached else {}
+    cached_fused_frames = mem_cache.get("fused_frames", {}) if fused_cached else {}
+    cached_fused_meta = mem_cache.get("fused_meta", {}) if fused_cached else {}
 
     gt_camera_keys = {
         "camera1": _camera_key_from_video_path(inputs.get("camera1_video")),
@@ -537,10 +502,13 @@ def run_evaluation(config: dict) -> None:
 
     for frame in frames:
         # Resolve actual frame_id from metadata
-        metadata_path = Path(paths["pose_output_dir"]) / "metadata" / f"pose_data_{frame}.json"
-        if not metadata_path.exists():
-            continue
-        metadata = _load_json(metadata_path)
+        if pose_cached and frame in cached_pose_meta:
+            metadata = cached_pose_meta[frame]
+        else:
+            metadata_path = Path(paths["pose_output_dir"]) / "metadata" / f"pose_data_{frame}.json"
+            if not metadata_path.exists():
+                continue
+            metadata = _load_json(metadata_path)
         src_indices = metadata.get("metadata", {}).get("source_frame_indices", {})
         
         cam1_frame_id = src_indices.get("camera1")
@@ -551,12 +519,25 @@ def run_evaluation(config: dict) -> None:
             
         evaluated_frames.append(frame)
 
-        fused_metadata_path = Path(paths.get("fused_output_dir", "")) / "metadata" / f"fused_data_{frame}.json"
-        fused_meta = _load_json(fused_metadata_path) if fused_metadata_path.exists() else {}
+        if fused_cached and frame in cached_fused_meta:
+            fused_meta = cached_fused_meta[frame]
+        else:
+            fused_metadata_path = Path(paths.get("fused_output_dir", "")) / "metadata" / f"fused_data_{frame}.json"
+            fused_meta = _load_json(fused_metadata_path) if fused_metadata_path.exists() else {}
         vis_by_cam = {
             "camera1": fused_meta.get("vis1", {}),
             "camera2": fused_meta.get("vis2", {}),
         }
+
+        # ponytail: load each module frame once outside the camera loop (or straight from RAM cache)
+        mod_data_by_name = {}
+        for mod in module_names:
+            if mod == "posed" and pose_cached and frame in cached_pose_frames:
+                mod_data_by_name[mod] = cached_pose_frames[frame]
+            elif mod == "fused" and fused_cached and frame in cached_fused_frames:
+                mod_data_by_name[mod] = cached_fused_frames[frame]
+            else:
+                mod_data_by_name[mod] = _load_json(module_frame_maps[mod][frame])
 
         for cam in CAMERAS:
             gt_frame_id = cam1_frame_id if cam == "camera1" else cam2_frame_id
@@ -573,10 +554,9 @@ def run_evaluation(config: dict) -> None:
                     results[metric][cam][frame] = {}
 
             for mod in module_names:
-                mod_path = module_frame_maps[mod][frame]
-                mod_data = _load_json(mod_path)
+                mod_data = mod_data_by_name[mod]
                 if cam not in mod_data:
-                    raise ValueError(f"Missing {cam} in {mod_path}")
+                    raise ValueError(f"Missing {cam} in {module_frame_maps[mod][frame]}")
 
                 pred_joints = {k: np.array(v, dtype=float) for k, v in mod_data[cam].items()}
 
@@ -651,20 +631,6 @@ def run_evaluation(config: dict) -> None:
         mod: EVALUATION_OUTPUT_MODULE_NAMES.get(mod, mod)
         for mod in module_names
     }
-    # #region agent log
-    if metric_enabled.get("PA-MPJPE") and "posed" in module_names and "fused" in module_names:
-        for cam in CAMERAS:
-            posed_vals = [results["PA-MPJPE"][cam][fr]["posed"]["priority1_mm"] for fr in evaluated_frames if fr in results["PA-MPJPE"][cam]]
-            fused_vals = [results["PA-MPJPE"][cam][fr]["fused"]["priority1_mm"] for fr in evaluated_frames if fr in results["PA-MPJPE"][cam]]
-            if not posed_vals or not fused_vals:
-                continue
-            b = float(np.mean(posed_vals)); m = float(np.mean(fused_vals))
-            _agent_dbg("H2", "evaluation_pipeline/executor.py:run_evaluation", "PA-MPJPE posed vs fused", {
-                "cam": cam, "n_frames": len(posed_vals), "posed_mean_mm": b, "fused_mean_mm": m,
-                "abs_gain_mm": b - m, "pct_gain": ((b - m) * 100.0 / b) if b else None,
-                "truth_dir": str(truth_dir), "target_person": target_person,
-            })
-    # #endregion
 
     accel_results = {cam: {} for cam in CAMERAS}
     if accel_enabled:

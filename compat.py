@@ -19,26 +19,71 @@ def configure_stdout_encoding():
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
 
+from functools import lru_cache
 from pathlib import Path
 
 
-def load_joblib_compat(filepath):
-    p = Path(filepath)
+@lru_cache(maxsize=8)
+def _load_joblib_cached(resolved_path: str, mtime_ns: int, size: int):
+    p = Path(resolved_path)
     if p.suffix.lower() in ('.pt', '.pth'):
         try:
             import torch
             return torch.load(p, map_location='cpu', weights_only=False)
         except Exception:
             pass
-    with open(filepath, 'rb') as f:
+    with open(resolved_path, 'rb') as f:
         return joblib.load(f)
+
+
+def load_joblib_compat(filepath):
+    p = Path(filepath)
+    st = p.stat()
+    # ponytail: stat-keyed LRU avoids reloading 50-150MB .pt/.pkl 5x across pipeline stages
+    return _load_joblib_cached(str(p.resolve()), st.st_mtime_ns, st.st_size)
 
 
 _smpl_model_cache = None
 
 
-def _gvhmr_to_payload(data, pkl_path=None, target_str=None):
-    # ponytail: translate GVHMR HMR4D prediction into canonical SMPL payload
+def _compute_smpl_verts(pose: np.ndarray, trans: np.ndarray, betas: np.ndarray, chunk_size: int = 256):
+    global _smpl_model_cache
+    if _smpl_model_cache is None:
+        patch_numpy_and_inspect()
+        from pose_pipeline.smpl_runner import create_smpl_model
+        _smpl_model_cache = create_smpl_model("models/SMPL_NEUTRAL.pkl")
+    import torch
+    n = len(pose)
+    if betas.ndim == 1:
+        betas = np.repeat(betas[None, :], n, axis=0)
+    chunks = []
+    with torch.no_grad():
+        for s in range(0, n, chunk_size):
+            e = min(n, s + chunk_size)
+            out = _smpl_model_cache(
+                body_pose=torch.as_tensor(np.ascontiguousarray(pose[s:e, 3:]), dtype=torch.float32),
+                global_orient=torch.as_tensor(np.ascontiguousarray(pose[s:e, :3]), dtype=torch.float32),
+                transl=torch.as_tensor(np.ascontiguousarray(trans[s:e]), dtype=torch.float32),
+                betas=torch.as_tensor(np.ascontiguousarray(betas[s:e]), dtype=torch.float32),
+            )
+            chunks.append(out.vertices.cpu().numpy())
+    return np.concatenate(chunks, axis=0) if chunks else np.empty((0, 6890, 3), dtype=np.float32)
+
+
+@lru_cache(maxsize=4)
+def _cached_gvhmr_verts(resolved_path: str, mtime_ns: int, size: int, target_str: str):
+    data = _load_joblib_cached(resolved_path, mtime_ns, size)
+    incam = data.get("smpl_params_incam", {})
+    to_np = lambda x: x.detach().cpu().numpy() if hasattr(x, "detach") else np.asarray(x)
+    bp = to_np(incam.get("body_pose"))
+    if bp.shape[1] == 63:
+        bp = np.pad(bp, ((0, 0), (0, 6)))
+    pose = np.concatenate([to_np(incam.get("global_orient")), bp], axis=-1)
+    return _compute_smpl_verts(pose, to_np(incam.get("transl")), to_np(incam.get("betas")))
+
+
+def _gvhmr_to_payload(data, pkl_path=None, target_str=None, include_verts: bool = True):
+    # ponytail: translate GVHMR HMR4D prediction into canonical SMPL payload; skip mesh verts unless fusion needs ray-casting
     incam = data.get("smpl_params_incam", {})
     glob = data.get("smpl_params_global", {})
 
@@ -65,25 +110,17 @@ def _gvhmr_to_payload(data, pkl_path=None, target_str=None):
     n_frames = len(pose) if pose is not None else 0
     frame_ids = np.arange(n_frames)
 
-    # ponytail: generate SMPL mesh vertices for 3D ray-casting occlusion
     verts = None
-    try:
-        global _smpl_model_cache
-        if _smpl_model_cache is None:
-            patch_numpy_and_inspect()
-            from pose_pipeline.smpl_runner import create_smpl_model
-            _smpl_model_cache = create_smpl_model("models/SMPL_NEUTRAL.pkl")
-        import torch
-        with torch.no_grad():
-            out = _smpl_model_cache(
-                body_pose=torch.tensor(pose[:, 3:], dtype=torch.float32),
-                global_orient=torch.tensor(pose[:, :3], dtype=torch.float32),
-                transl=torch.tensor(trans, dtype=torch.float32),
-                betas=torch.tensor(betas, dtype=torch.float32),
-            )
-            verts = out.vertices.cpu().numpy()
-    except Exception:
-        pass
+    if include_verts and pose is not None and trans is not None and betas is not None:
+        try:
+            p = Path(pkl_path) if pkl_path is not None else None
+            if p is not None and p.is_file():
+                st = p.stat()
+                verts = _cached_gvhmr_verts(str(p.resolve()), st.st_mtime_ns, st.st_size, str(target_str or ""))
+            else:
+                verts = _compute_smpl_verts(pose, trans, betas)
+        except Exception:
+            pass
 
     tracking = None
     if pkl_path is not None:
@@ -92,8 +129,7 @@ def _gvhmr_to_payload(data, pkl_path=None, target_str=None):
         vit_files = list(p.parent.glob(pattern)) or list(p.parent.glob("preprocess/vitpose*.pt"))
         if vit_files:
             try:
-                import torch
-                kpts = torch.load(vit_files[0], map_location="cpu", weights_only=False)
+                kpts = load_joblib_compat(vit_files[0])
                 kpts_np = kpts.cpu().numpy() if hasattr(kpts, "cpu") else np.asarray(kpts)
                 tracking = {"keypoints": kpts_np, "frame_id": np.arange(len(kpts_np))}
             except Exception:
@@ -152,7 +188,7 @@ def resolve_target_pt_path(pkl_path, target_person):
     return p
 
 
-def resolve_person_payload(wham_data, pkl_path=None, target_person=None):
+def resolve_person_payload(wham_data, pkl_path=None, target_person=None, include_verts: bool = True):
     if target_person is not None and pkl_path is not None:
         resolved_pt = resolve_target_pt_path(pkl_path, target_person)
         if resolved_pt != Path(pkl_path):
@@ -165,7 +201,7 @@ def resolve_person_payload(wham_data, pkl_path=None, target_person=None):
         subj = str(wham_data.get("subject", "")).lower()
         if target_str and subj and target_str != subj:
             return None
-        return _gvhmr_to_payload(wham_data, pkl_path=pkl_path, target_str=target_str)
+        return _gvhmr_to_payload(wham_data, pkl_path=pkl_path, target_str=target_str, include_verts=include_verts)
 
     if not isinstance(wham_data, dict) and "defaultdict" not in str(type(wham_data)):
         if isinstance(wham_data, list):

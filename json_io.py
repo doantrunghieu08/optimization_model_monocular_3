@@ -20,8 +20,9 @@ def read_json(path):
         return json.load(f)
 
 
-def write_json(path, data, indent=4):
+def write_json(path, data, indent=None, ensure_parent=True):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=indent, ensure_ascii=False, default=json_default)
+    if ensure_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    # ponytail: single C-level json.dumps + compact default avoids 3-4x Python indent stream overhead
+    path.write_text(json.dumps(data, indent=indent, ensure_ascii=False, default=json_default), encoding="utf-8")

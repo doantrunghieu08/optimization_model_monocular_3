@@ -27,6 +27,7 @@ def _load_tracking_payload(pkl_path: Path, target_person=None) -> Optional[dict]
         load_joblib_compat(pkl_path),
         pkl_path=pkl_path,
         target_person=target_person,
+        include_verts=False,
     )
     if person is not None:
         tracking = person.get("tracking_results_for_reproj")
@@ -37,7 +38,7 @@ def _load_tracking_payload(pkl_path: Path, target_person=None) -> Optional[dict]
     if tracking_files:
         pth_path = tracking_files[0]
         t_raw = load_joblib_compat(pth_path)
-        t = resolve_person_payload(t_raw, pkl_path=pkl_path, target_person=target_person)
+        t = resolve_person_payload(t_raw, pkl_path=pkl_path, target_person=target_person, include_verts=False)
         if isinstance(t, Mapping) and "keypoints" in t:
             return dict(t)
 

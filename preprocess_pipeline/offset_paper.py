@@ -16,6 +16,7 @@ def load_pkl_data(file_path, target_person=None):
         load_joblib_compat(file_path),
         pkl_path=file_path,
         target_person=target_person,
+        include_verts=False,
     )
     if person_data is None:
         raise ValueError(f"Cannot parse payload from {file_path}")
@@ -23,6 +24,30 @@ def load_pkl_data(file_path, target_person=None):
         if key not in person_data:
             raise KeyError(f"Missing key '{key}' in {file_path}")
     return person_data
+
+
+def _extract_first_frame_id(person_data: dict) -> Optional[int]:
+    total = int(np.asarray(person_data["pose"]).shape[0])
+    if total == 0:
+        return None
+    if person_data.get("frame_ids") is not None:
+        fids = np.asarray(person_data["frame_ids"]).astype(int).reshape(-1)
+        if fids.shape[0] == total:
+            return int(fids[0])
+    tracking = person_data.get("tracking_results_for_reproj")
+    if isinstance(tracking, dict) and "frame_id" in tracking:
+        fids = np.asarray(tracking["frame_id"]).astype(int).reshape(-1)
+        if fids.shape[0] == total:
+            return int(fids[0])
+    return None
+
+
+def resolve_direct_frame_id_offset(pkl1_path, pkl2_path, target_person=None) -> Optional[int]:
+    # ponytail: pose_pipeline overrides DTW offset whenever both cameras carry frame_ids; compute directly in O(1)
+    cam1 = load_pkl_data(str(pkl1_path), target_person=target_person)
+    cam2 = load_pkl_data(str(pkl2_path), target_person=target_person)
+    f1, f2 = _extract_first_frame_id(cam1), _extract_first_frame_id(cam2)
+    return (f1 - f2) if (f1 is not None and f2 is not None) else None
 
 
 def get_canonical_joints_3d(model, person_data, regressor_path, map_path):
@@ -52,11 +77,8 @@ def get_canonical_joints_3d(model, person_data, regressor_path, map_path):
     if len(row_indices) != 21:
         raise ValueError("Map does not contain 21 keys")
 
-    reg_tensor = torch.as_tensor(regressor, dtype=torch.float32)
-    vertices = output.vertices # (t, 6890, 3)
-    joints_all = torch.einsum('jv, tvc -> tjc', reg_tensor, vertices)
-    result = joints_all[:, row_indices, :].cpu().numpy()
-    return result
+    reg21 = torch.as_tensor(regressor[row_indices], dtype=torch.float32)
+    return torch.matmul(reg21, output.vertices).cpu().numpy()
 
 
 def build_canonical_sequence(joints_3d):

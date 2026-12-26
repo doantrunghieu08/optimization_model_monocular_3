@@ -12,7 +12,7 @@ from preprocess_pipeline.extract_2d import export_tracking_2d_to_camera_profiles
 from preprocess_pipeline.logs import log_module_start
 from preprocess_pipeline.calib import export_camera_jsons
 from preprocess_pipeline.logs import log_offset_selected
-from preprocess_pipeline.offset_paper import compute_offset_from_pkls
+from preprocess_pipeline.offset_paper import compute_offset_from_pkls, resolve_direct_frame_id_offset
 from preprocess_pipeline.calib import resolve_selected_offset_from_camera_profile
 
 
@@ -126,16 +126,20 @@ def run_offset_estimation(
         return 0
 
     print(f"[Preprocess] Offset input | cam1={os.path.basename(pkl1)} | cam2={os.path.basename(pkl2)}")
-    offset = compute_offset_from_pkls(
-        pkl1,
-        pkl2,
-        smpl_model_path,
-        j_regressor_path,
-        map_path,
-        verbose=False,
-        max_frames=max_frames,
-        target_person=target_person,
-    )
+    direct_offset = resolve_direct_frame_id_offset(pkl1, pkl2, target_person=target_person)
+    if direct_offset is not None:
+        offset = direct_offset
+    else:
+        offset = compute_offset_from_pkls(
+            pkl1,
+            pkl2,
+            smpl_model_path,
+            j_regressor_path,
+            map_path,
+            verbose=False,
+            max_frames=max_frames,
+            target_person=target_person,
+        )
 
     print(f"[Preprocess] Offset={offset}")
     return int(offset)

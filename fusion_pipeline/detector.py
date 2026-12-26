@@ -106,9 +106,6 @@ def load_torso_mask(seg_path=None):
     return None
 
 
-import trimesh
-
-
 def require_ray_casting_backend() -> None:
     try:
         import rtree  # noqa: F401
@@ -116,6 +113,21 @@ def require_ray_casting_backend() -> None:
         raise RuntimeError(
             "fusion.occlusion.enabled requires the 'rtree' package; install requirements.txt"
         ) from exc
+
+
+def _hull_occludes_rays(hull_verts: np.ndarray, ray_dirs: np.ndarray, max_hit_dists: np.ndarray) -> np.ndarray:
+    # ponytail: exact ray vs convex-hull half-space intersection (A x + b <= 0); skips trimesh+rtree build per frame
+    eq = ConvexHull(hull_verts).equations
+    A, b = eq[:, :3], eq[:, 3:4]
+    denom = A @ ray_dirs.T
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = -b / denom
+    t_enter = np.where(denom < -1e-12, t, -np.inf).max(axis=0)
+    t_exit = np.where(denom > 1e-12, t, np.inf).min(axis=0)
+    par_out = ((np.abs(denom) <= 1e-12) & (b > 1e-12)).any(axis=0)
+    hit = (~par_out) & (np.maximum(t_enter, 0.0) <= t_exit + 1e-9)
+    t_first = np.where(t_enter >= 0.0, t_enter, t_exit)
+    return hit & (t_first < max_hit_dists)
 
 
 def compute_visibility_from_mesh_vertices(joints, verts, intrinsics=None, occlusion_tau=0.05, extra_verts=None):
@@ -137,20 +149,6 @@ def compute_visibility_from_mesh_vertices(joints, verts, intrinsics=None, occlus
     if len(torso_verts) < 4:
         return visibility
 
-    try:
-        hull_3d = ConvexHull(torso_verts)
-        mesh = trimesh.Trimesh(vertices=torso_verts, faces=hull_3d.simplices, process=False)
-        if extra_verts is not None:
-            extra_v = np.asarray(extra_verts, dtype=float)
-            if extra_v.ndim == 2 and len(extra_v) == len(_TORSO_MASK):
-                extra_torso = extra_v[_TORSO_MASK]
-                if len(extra_torso) >= 4:
-                    hull_extra = ConvexHull(extra_torso)
-                    mesh_extra = trimesh.Trimesh(vertices=extra_torso, faces=hull_extra.simplices, process=False)
-                    mesh = trimesh.util.concatenate([mesh, mesh_extra])
-    except Exception:
-        return visibility
-
     check_names = [name for name in joints.keys() if name in OCCLUSION_CHECK_JOINTS]
     if not check_names:
         return visibility
@@ -161,21 +159,24 @@ def compute_visibility_from_mesh_vertices(joints, verts, intrinsics=None, occlus
     if not np.any(valid):
         return visibility
 
-    ray_dirs = np.zeros_like(pts)
-    ray_dirs[valid] = pts[valid] / dists[valid, None]
-    ray_origins = np.zeros_like(ray_dirs)
+    ray_dirs = pts[valid] / dists[valid, None]
+    max_hit = dists[valid] - occlusion_tau
 
     try:
-        locs, index_ray, _ = mesh.ray.intersects_location(ray_origins[valid], ray_dirs[valid])
-    except Exception as exc:
-        raise RuntimeError("Occlusion ray-casting failed") from exc
-    if len(locs) > 0:
+        occ = _hull_occludes_rays(torso_verts, ray_dirs, max_hit)
+        if extra_verts is not None:
+            extra_v = np.asarray(extra_verts, dtype=float)
+            if extra_v.ndim == 2 and len(extra_v) == len(_TORSO_MASK):
+                extra_torso = extra_v[_TORSO_MASK]
+                if len(extra_torso) >= 4:
+                    occ = occ | _hull_occludes_rays(extra_torso, ray_dirs, max_hit)
+    except Exception:
+        return visibility
+
+    if np.any(occ):
         valid_indices = np.where(valid)[0]
-        for loc, ray_i in zip(locs, index_ray):
-            orig_idx = valid_indices[ray_i]
-            hit_dist = float(np.linalg.norm(loc))
-            if hit_dist < (dists[orig_idx] - occlusion_tau):
-                visibility[check_names[orig_idx]] = False
+        for orig_idx in valid_indices[occ]:
+            visibility[check_names[orig_idx]] = False
 
     return visibility
 

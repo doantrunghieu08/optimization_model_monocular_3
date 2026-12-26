@@ -4,9 +4,8 @@ import joblib
 import numpy as np
 from tqdm import tqdm  # Thêm thư viện tqdm tạo progress bar
 
-from pose_pipeline.smpl_runner import create_smpl_model
+from pose_pipeline.smpl_runner import create_smpl_model, get_3d_joints_batch, get_3d_joints_for_frame
 from config_loader import resolve_inputs
-from pose_pipeline.smpl_runner import get_3d_joints_for_frame
 from json_io import write_json
 from compat import load_joblib_compat, resolve_person_payload
 from preprocess_pipeline.calib import resolve_selected_offset_from_camera_profile
@@ -23,7 +22,7 @@ def load_pkl_data(file_path, target_person=None):
     file_path = Path(file_path)
     if not file_path.exists():
         raise FileNotFoundError("PKL file not found: {}".format(file_path))
-    person_data = resolve_person_payload(load_joblib_compat(file_path), pkl_path=file_path, target_person=target_person)
+    person_data = resolve_person_payload(load_joblib_compat(file_path), pkl_path=file_path, target_person=target_person, include_verts=False)
     if person_data is None:
         raise ValueError("Cannot read person payload from {}".format(file_path))
     for key in ("pose", "trans", "betas"):
@@ -37,10 +36,12 @@ def slice_person_frames(person_data, start, frame_count):
     frame_count = int(frame_count)
     total_frames = int(np.asarray(person_data["pose"]).shape[0])
     end = min(total_frames, start + frame_count)
-    out = copy.deepcopy(dict(person_data))
-    for key, value in list(out.items()):
-        if isinstance(value, np.ndarray) and value.ndim > 0 and value.shape[0] == total_frames:
-            out[key] = value[start:end].copy()
+    out = {}
+    for key, value in person_data.items():
+        if isinstance(value, np.ndarray):
+            out[key] = value[start:end].copy() if (value.ndim > 0 and value.shape[0] == total_frames) else value.copy()
+        else:
+            out[key] = copy.deepcopy(value)
     return out
 
 
@@ -164,13 +165,23 @@ def run_pose_export(config: dict) -> None:
             camera_data["betas"] = np.repeat(shared_betas[None, :], min_frames, axis=0)
 
     use_world = bool(pose_cfg.get("use_world_coords", False))
+    joint_names, cam1_joints = get_3d_joints_batch(model, cam1_export_data, j_regressor_path, paths["keypoints3d_map"], use_world=use_world)
+    _, cam2_joints = get_3d_joints_batch(model, cam2_export_data, j_regressor_path, paths["keypoints3d_map"], use_world=use_world)
+    cam1_lists = cam1_joints.tolist()
+    cam2_lists = cam2_joints.tolist()
 
-    # Sử dụng tqdm bọc quanh range() để tạo progress bar
+    kp_dir = output_dir / "keypoints3d"
+    meta_dir = output_dir / "metadata"
+    kp_dir.mkdir(parents=True, exist_ok=True)
+    meta_dir.mkdir(parents=True, exist_ok=True)
+
+    pose_frames_cache = {}
+    pose_meta_cache = {}
     for i in tqdm(range(min_frames), desc="[Pose] Exporting JSONs", unit="frame"):
         out_frame_id = i + 1
         keypoints3d_data = {
-            "camera1": get_3d_joints_for_frame(model, cam1_export_data, i, j_regressor_path, paths["keypoints3d_map"], use_world=use_world),
-            "camera2": get_3d_joints_for_frame(model, cam2_export_data, i, j_regressor_path, paths["keypoints3d_map"], use_world=use_world),
+            "camera1": dict(zip(joint_names, cam1_lists[i])),
+            "camera2": dict(zip(joint_names, cam2_lists[i])),
         }
         metadata_data = {
             "metadata": {
@@ -181,10 +192,17 @@ def run_pose_export(config: dict) -> None:
                 },
             }
         }
-        keypoints_path = output_dir / "keypoints3d" / f"pose_data_{out_frame_id}.json"
-        metadata_path = output_dir / "metadata" / f"pose_data_{out_frame_id}.json"
-        write_json(keypoints_path, keypoints3d_data)
-        write_json(metadata_path, metadata_data)
+        write_json(kp_dir / f"pose_data_{out_frame_id}.json", keypoints3d_data, ensure_parent=False)
+        write_json(meta_dir / f"pose_data_{out_frame_id}.json", metadata_data, ensure_parent=False)
+        pose_frames_cache[out_frame_id] = keypoints3d_data
+        pose_meta_cache[out_frame_id] = metadata_data
+
+    # ponytail: pass in-memory pose outputs to downstream stages in the same run_pipeline call
+    cache = config.setdefault("_pipeline_cache", {})
+    cache["pose_dir"] = str(output_dir.resolve())
+    cache["pose_frames"] = pose_frames_cache
+    cache["pose_meta"] = pose_meta_cache
+    cache.pop("fused_dir", None)
 
     print(f"[Pose] Done. Output: {output_dir}")
 

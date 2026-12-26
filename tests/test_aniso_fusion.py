@@ -124,6 +124,49 @@ class AnisoFusionTests(unittest.TestCase):
         cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "pipeline.yml")
         self.assertEqual(cfg["fusion"]["method"], "aniso")
 
+    def test_belief_only_and_halfspace_raycast_match_full_stage1(self):
+        import trimesh
+        from scipy.spatial import ConvexHull
+        from fusion_pipeline import detector
+        from fusion_pipeline.executor import run_phase3_pipeline
+        from keypoints_map import EXPECTED_NAMES
+
+        verts = self.rng.normal(0.0, 0.2, size=(6890, 3)) + np.array([0.0, 0.0, 2.5])
+        mask = np.zeros(6890, dtype=bool)
+        mask[:200] = True
+        old_mask = detector._TORSO_MASK
+        detector._TORSO_MASK = mask
+        try:
+            cam1 = {n: (self.rng.normal(0.0, 0.35, 3) + [0.0, 0.0, 2.6]).tolist() for n in EXPECTED_NAMES}
+            cam2 = {n: (self.rng.normal(0.0, 0.35, 3) + [0.0, 0.0, 2.6]).tolist() for n in EXPECTED_NAMES}
+            hull = ConvexHull(verts[mask])
+            mesh = trimesh.Trimesh(vertices=verts[mask], faces=hull.simplices, process=False)
+            vis_fast = detector.compute_visibility_from_mesh_vertices(cam1, verts, occlusion_tau=0.05)
+            for name, v in vis_fast.items():
+                if name not in detector.OCCLUSION_CHECK_JOINTS:
+                    continue
+                p = np.asarray(cam1[name], float)
+                d = np.linalg.norm(p)
+                locs, _, _ = mesh.ray.intersects_location([[0.0, 0.0, 0.0]], [p / d])
+                ref_vis = not any(np.linalg.norm(loc) < d - 0.05 for loc in locs)
+                self.assertEqual(v, ref_vis, name)
+
+            kw = dict(
+                data_in={"camera1": cam1, "camera2": cam2},
+                map_path=str(Path(__file__).resolve().parents[1] / "configs" / "keypoints3D_map.yml"),
+                occlusion_tau=0.05, ransac_threshold=0.05, ransac_max_combos=50,
+                belief_alpha=0.001, belief_beta=0.8,
+                verts_by_cam={"camera1": verts, "camera2": verts},
+                intrinsics_by_cam={"camera1": np.eye(3), "camera2": np.eye(3)},
+            )
+            full = run_phase3_pipeline(**kw, belief_only=False)
+            fast = run_phase3_pipeline(**kw, belief_only=True)
+            self.assertEqual(fast["vis1"], full["vis1"])
+            self.assertEqual(fast["vis2"], full["vis2"])
+            self.assertEqual(fast["joint_confidence"], full["joint_confidence"])
+        finally:
+            detector._TORSO_MASK = old_mask
+
 
 if __name__ == "__main__":
     unittest.main()

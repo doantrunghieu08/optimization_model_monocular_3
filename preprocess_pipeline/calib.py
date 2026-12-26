@@ -15,7 +15,7 @@ def _extract_person_payload(wham_data):
 def _load_wham_camera_payload(pkl_path: Path, target_person=None) -> dict:
     if not pkl_path.exists():
         raise FileNotFoundError(f"WHAM PKL not found: {pkl_path}")
-    person = resolve_person_payload(load_joblib_compat(pkl_path), pkl_path=pkl_path, target_person=target_person)
+    person = resolve_person_payload(load_joblib_compat(pkl_path), pkl_path=pkl_path, target_person=target_person, include_verts=False)
     if person is None:
         raise ValueError(f"Cannot extract person payload from WHAM PKL: {pkl_path}")
     return person

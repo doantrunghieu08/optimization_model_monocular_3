@@ -264,7 +264,8 @@ def fuse_sequence(P1, P2, W1, W2, names, rotation_window=0, irls_iters=5, max_re
 
 
 def run_aniso_fusion(keypoints_dir: Path, metadata_dir: Path, pose_dir: Path, aniso_cfg: dict | None = None,
-                     enforce_bone_lengths: bool = True) -> dict:
+                     enforce_bone_lengths: bool = True, preloaded_poses: list[tuple[int, dict]] | None = None,
+                     preloaded_meta: dict[int, dict] | None = None, out_cache: dict | None = None) -> dict:
     """Overwrite fused keypoints with the anisotropic fusion of the raw monocular poses.
 
     Uses the Stage-1 metadata (``joint_confidence``, ``vis1``, ``vis2``) as beliefs.
@@ -272,22 +273,32 @@ def run_aniso_fusion(keypoints_dir: Path, metadata_dir: Path, pose_dir: Path, an
     from fusion_pipeline.executor import _enforce_bone_lengths
 
     cfg = aniso_cfg or {}
-    pose_files = sorted(Path(pose_dir).glob("pose_data_*.json"), key=_frame_index)
-    if len(pose_files) < 3:
+    if preloaded_poses is not None:
+        frame_ids = [fid for fid, _ in preloaded_poses]
+        poses = [p for _, p in preloaded_poses]
+    else:
+        pose_files = sorted(Path(pose_dir).glob("pose_data_*.json"), key=_frame_index)
+        frame_ids = [_frame_index(p) for p in pose_files]
+        poses = [json.loads(p.read_text(encoding="utf-8")) for p in pose_files]
+    if len(poses) < 3:
         print("[Fusion][aniso] Fewer than 3 frames; skipped.")
         return {}
-    poses = [json.loads(p.read_text(encoding="utf-8")) for p in pose_files]
     names = [n for n in poses[0]["camera1"] if n in poses[0]["camera2"]]
     P1 = np.array([[f["camera1"][n] for n in names] for f in poses], dtype=float)
     P2 = np.array([[f["camera2"][n] for n in names] for f in poses], dtype=float)
     W1 = np.ones(P1.shape[:2])
     W2 = np.ones(P2.shape[:2])
-    for t, p in enumerate(pose_files):
-        mp = Path(metadata_dir) / f"fused_data_{_frame_index(p)}.json"
-        if mp.exists():
-            m = json.loads(mp.read_text(encoding="utf-8"))
+    for t, fid in enumerate(frame_ids):
+        if preloaded_meta is not None and fid in preloaded_meta:
+            m = preloaded_meta[fid]
             W1[t] = _beliefs(m, names, "camera1", "vis1")
             W2[t] = _beliefs(m, names, "camera2", "vis2")
+        else:
+            mp = Path(metadata_dir) / f"fused_data_{fid}.json"
+            if mp.exists():
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                W1[t] = _beliefs(m, names, "camera1", "vis1")
+                W2[t] = _beliefs(m, names, "camera2", "vis2")
 
     Y1, Y2, info = fuse_sequence(
         P1, P2, W1, W2, names,
@@ -303,8 +314,13 @@ def run_aniso_fusion(keypoints_dir: Path, metadata_dir: Path, pose_dir: Path, an
     shared = shared_bone_lengths(F, names, KINEMATIC_CHAINS) if bone_mode == "shared" else None
     info["bone_lengths"] = bone_mode
 
-    for t, p in enumerate(pose_files):
-        fid = _frame_index(p)
+    kp_dir = Path(keypoints_dir)
+    md_dir = Path(metadata_dir)
+    kp_dir.mkdir(parents=True, exist_ok=True)
+    md_dir.mkdir(parents=True, exist_ok=True)
+    fused_frames_mem = {}
+    fused_meta_mem = {}
+    for t, fid in enumerate(frame_ids):
         out = {"camera1": {n: [round(float(x), 6) for x in Y1[t, j]] for j, n in enumerate(names)},
                "camera2": {n: [round(float(x), 6) for x in Y2[t, j]] for j, n in enumerate(names)}}
         if enforce_bone_lengths:
@@ -313,11 +329,22 @@ def run_aniso_fusion(keypoints_dir: Path, metadata_dir: Path, pose_dir: Path, an
                     project_bone_lengths(out[cam], shared)
                 else:
                     _enforce_bone_lengths(out[cam], poses[t][cam])
-        (Path(keypoints_dir) / f"fused_data_{fid}.json").write_text(json.dumps(out), encoding="utf-8")
-        mp = Path(metadata_dir) / f"fused_data_{fid}.json"
-        if mp.exists():
-            m = json.loads(mp.read_text(encoding="utf-8"))
+        (kp_dir / f"fused_data_{fid}.json").write_text(json.dumps(out), encoding="utf-8")
+        fused_frames_mem[fid] = out
+        if preloaded_meta is not None and fid in preloaded_meta:
+            m = preloaded_meta[fid]
             m["fusion_method"] = "aniso"
-            mp.write_text(json.dumps(m), encoding="utf-8")
-    print(f"[Fusion][aniso] Fused {len(pose_files)} frames: {info}")
+            (md_dir / f"fused_data_{fid}.json").write_text(json.dumps(m), encoding="utf-8")
+            fused_meta_mem[fid] = m
+        else:
+            mp = md_dir / f"fused_data_{fid}.json"
+            if mp.exists():
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                m["fusion_method"] = "aniso"
+                mp.write_text(json.dumps(m), encoding="utf-8")
+                fused_meta_mem[fid] = m
+    if out_cache is not None:
+        out_cache["fused_frames"] = fused_frames_mem
+        out_cache["fused_meta"] = fused_meta_mem
+    print(f"[Fusion][aniso] Fused {len(poses)} frames: {info}")
     return info

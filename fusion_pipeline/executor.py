@@ -4,7 +4,7 @@ import numpy as np
 from tqdm.auto import tqdm
 from json_io import read_json
 from config_loader import resolve_inputs
-from fusion_pipeline.detector import compute_visibility_from_mesh_vertices
+from fusion_pipeline.detector import compute_visibility_from_mesh_vertices, compute_harmonic_precision, _blend_detector_confidences
 from keypoints_map import load_keypoints3d_map
 from json_io import write_json
 from fusion_pipeline.detector import detect_cross_view_errors
@@ -345,7 +345,9 @@ def _quality_joints_from_vertices(vertices, regressor_path, map_path):
     mapping = load_keypoints3d_map(map_path)["keypoints"]
     indices = [item["regressor_index"] for item in mapping]
     names = [item["name"] for item in mapping]
-    joints = np.einsum("jv,fvc->fjc", regressor, np.asarray(vertices, dtype=float))[:, indices]
+    # ponytail: slice 21 rows first and use float32 BLAS matmul instead of 45-row float64 einsum (4.5s -> 15ms)
+    reg21 = np.asarray(regressor[indices], dtype=np.float32)
+    joints = np.matmul(reg21, np.asarray(vertices, dtype=np.float32)).astype(float)
     return joints, names
 
 
@@ -374,6 +376,7 @@ def run_phase3_pipeline(
     reference_bones=None,
     prev_raw=None,
     prev_prev_raw=None,
+    belief_only=False,
 ):
     cam1 = {k: as_xyz(v) for k, v in data_in["camera1"].items()}
     cam2 = {k: as_xyz(v) for k, v in data_in["camera2"].items()}
@@ -410,6 +413,16 @@ def run_phase3_pipeline(
                 vis_dict[n] = False
     if belief_alpha is None or belief_beta is None:
         raise ValueError("fusion.belief.alpha and fusion.belief.beta must be provided in config")
+    if belief_only:
+        # ponytail: aniso recomputes all keypoints from raw poses; skip RANSAC and Stage-1 geometric replacements
+        _, h1_base, h2_base = compute_harmonic_precision(cam1, cam2, names, vis1, vis2, alpha=belief_alpha, beta=belief_beta)
+        h1_all = _blend_detector_confidences(names, h1_base, confidence2d_by_cam.get("camera1"), vis=vis1)
+        h2_all = _blend_detector_confidences(names, h2_base, confidence2d_by_cam.get("camera2"), vis=vis2)
+        return {
+            "joint_confidence": {"camera1": h1_all, "camera2": h2_all},
+            "vis1": {k: bool(v) for k, v in vis1.items()},
+            "vis2": {k: bool(v) for k, v in vis2.items()},
+        }
     detected = detect_cross_view_errors(
         cam1,
         cam2,
@@ -915,13 +928,30 @@ def run_fusion(config: dict) -> None:
     file_paths = sorted(keypoints_dir.glob("pose_data_*.json"), key=_frame_index)
     print(f"[Fusion] Found {len(file_paths)} pose JSON files")
 
+    mem_cache = config.get("_pipeline_cache")
+    use_pose_cache = isinstance(mem_cache, dict) and mem_cache.get("pose_dir") == str(input_dir.resolve())
+    cached_pose_frames = mem_cache.get("pose_frames", {}) if use_pose_cache else {}
+    cached_pose_meta = mem_cache.get("pose_meta", {}) if use_pose_cache else {}
+
+    def _get_pose_frame(path: Path, f_idx: int) -> dict:
+        if use_pose_cache and f_idx in cached_pose_frames:
+            d = dict(cached_pose_frames[f_idx])
+            if f_idx in cached_pose_meta:
+                d.update(cached_pose_meta[f_idx])
+            return d
+        return _load_pose_frame(path, metadata_dir=metadata_dir)
+
     ransac_cfg = fusion_cfg["ransac"]
     frame_results = []
     selective_cfg = fusion_cfg.get("selective_joint_fusion", {})
     selective_enabled = bool(selective_cfg.get("enabled", False))
+    fusion_method = str(fusion_cfg.get("method", "legacy")).lower()
+    if fusion_method not in ("legacy", "aniso"):
+        raise ValueError(f"Unsupported fusion.method: {fusion_method} (expected 'aniso' or 'legacy')")
+    aniso_fast = fusion_method == "aniso" and not selective_enabled
     enforce_bone_lengths = bool(fusion_cfg.get("enforce_bone_lengths", True))
     reference_bones = (
-        reference_bone_lengths([read_json(p).get("camera1", {}) for p in file_paths])
+        reference_bone_lengths([_get_pose_frame(p, _frame_index(p)).get("camera1", {}) for p in file_paths])
         if selective_enabled else {}
     )
     previous_raw, previous_previous_raw = None, None
@@ -938,7 +968,7 @@ def run_fusion(config: dict) -> None:
         d1_pts, d2_pts = [], []
         quality_names = None
         for p in file_paths:
-            raw_pose = _load_pose_frame(p, metadata_dir=metadata_dir)
+            raw_pose = _get_pose_frame(p, _frame_index(p))
             if "camera1" in raw_pose and "camera2" in raw_pose:
                 quality_names = sorted(set(raw_pose["camera1"]) & set(raw_pose["camera2"]))
                 d1_pts.append([raw_pose["camera1"][j] for j in quality_names])
@@ -958,11 +988,18 @@ def run_fusion(config: dict) -> None:
     effective_master_margin = float(master_cfg.get("confidence_margin", 0.15)) if (should_protect_master and master_cfg.get("enabled", True)) else 0.0
     print(f"[Fusion] Master Protection: should_protect={should_protect_master}, margin={effective_master_margin}")
 
-    # --- THÊM TQDM Ở ĐÂY ---
+    out_kp_dir = output_dir / "keypoints3d"
+    out_md_dir = output_dir / "metadata"
+    out_kp_dir.mkdir(parents=True, exist_ok=True)
+    out_md_dir.mkdir(parents=True, exist_ok=True)
+    preloaded_poses = []
+    preloaded_meta = {}
+    occ_frames, occ_c1, occ_c2 = 0, 0, 0
+
     for path in tqdm(file_paths, desc="[Fusion] Processing", unit="frame", dynamic_ncols=True):
         frame_idx = _frame_index(path)
         out_name = f"fused_data_{frame_idx}.json"
-        data = _load_pose_frame(path, metadata_dir=metadata_dir)
+        data = _get_pose_frame(path, frame_idx)
 
         if wham_loaded:
             source_frames = _source_frame_indices(data, frame_idx)
@@ -977,7 +1014,6 @@ def run_fusion(config: dict) -> None:
                     if 0 <= idx1 < len(extra_1) and 0 <= idx2 < len(extra_2):
                         extra_input = {"camera1": extra_1[idx1], "camera2": extra_2[idx2]}
             else:
-                # Dùng tqdm.write thay cho print trong vòng lặp
                 tqdm.write(f"[Fusion] Frame {frame_idx}: WHAM frame out of range. Occlusion skipped.")
                 verts_input = None
                 extra_input = None
@@ -1012,41 +1048,44 @@ def run_fusion(config: dict) -> None:
                 reference_bones=reference_bones,
                 prev_raw=previous_raw,
                 prev_prev_raw=previous_previous_raw,
+                belief_only=aniso_fast,
             )
-            # 1. Lấy dữ liệu an toàn
-                
-            occluded_cam1 = sorted(name for name, visible in result.get("vis1", {}).items() if not visible)
-            occluded_cam2 = sorted(name for name, visible in result.get("vis2", {}).items() if not visible)
-            occlusion_parts = []
-            if occluded_cam1:
-                occlusion_parts.append(f"cam1: {', '.join(occluded_cam1)}")
-            if occluded_cam2:
-                occlusion_parts.append(f"cam2: {', '.join(occluded_cam2)}")
-            if occlusion_parts:
-                # Dùng tqdm.write thay cho print
-                tqdm.write(f"[Fusion] Frame {frame_idx}: Occlusion: {' | '.join(occlusion_parts)}")
+            n_occ1 = sum(not visible for visible in result.get("vis1", {}).values())
+            n_occ2 = sum(not visible for visible in result.get("vis2", {}).values())
+            if n_occ1 or n_occ2:
+                occ_frames += 1
+                occ_c1 += n_occ1
+                occ_c2 += n_occ2
         except Exception as e:
-            # Dùng tqdm.write thay cho print
             tqdm.write(f"[Fusion] Frame {frame_idx}: FAILED ({e}) -> fallback")
             result = make_raw_judgement_fallback(data, frame_idx, e)
             if selective_enabled:
                 result["selective_error"] = f"{type(e).__name__}: {e}"
 
-        fused_keypoints = {
-            "camera1": result.get("optimized", {}).get("camera1", {}),
-            "camera2": result.get("optimized", {}).get("camera2", {}),
-        }
-        # In selective mode KEEP must be byte-for-byte equivalent to Master.
-        # The old per-frame length projection can move even untouched joints.
-        if not selective_enabled and enforce_bone_lengths:
-            for cam_k in ("camera1", "camera2"):
-                if cam_k in fused_keypoints and cam_k in data:
-                    _enforce_bone_lengths(fused_keypoints[cam_k], data[cam_k])
         fused_metadata = {k: v for k, v in result.items() if k not in ("camera1", "camera2", "optimized")}
-        write_json(output_dir / "keypoints3d" / out_name, fused_keypoints)
-        write_json(output_dir / "metadata" / out_name, fused_metadata)
         frame_results.append(result)
         previous_previous_raw, previous_raw = previous_raw, data
+
+        if aniso_fast:
+            preloaded_poses.append((frame_idx, {"camera1": data["camera1"], "camera2": data["camera2"]}))
+            preloaded_meta[frame_idx] = fused_metadata
+        else:
+            fused_keypoints = {
+                "camera1": result.get("optimized", {}).get("camera1", {}),
+                "camera2": result.get("optimized", {}).get("camera2", {}),
+            }
+            # In selective mode KEEP must be byte-for-byte equivalent to Master.
+            # The old per-frame length projection can move even untouched joints.
+            if not selective_enabled and enforce_bone_lengths:
+                for cam_k in ("camera1", "camera2"):
+                    if cam_k in fused_keypoints and cam_k in data:
+                        _enforce_bone_lengths(fused_keypoints[cam_k], data[cam_k])
+            write_json(out_kp_dir / out_name, fused_keypoints, ensure_parent=False)
+            write_json(out_md_dir / out_name, fused_metadata, ensure_parent=False)
+
+    if occ_frames:
+        # ponytail: 1 summary line instead of T per-frame stdout flushes across worker pipes
+        print(f"[Fusion] Occlusion detected in {occ_frames}/{len(file_paths)} frames (cam1: {occ_c1}, cam2: {occ_c2} joint-frames)")
 
     if selective_enabled:
         n_selected = sum(
@@ -1063,27 +1102,36 @@ def run_fusion(config: dict) -> None:
     else:
         slave_better, pair_gate = detect_pair_fusion_gate(frame_results, master_distorted=master_is_distorted)
     pair_gate["zero_gt_quality"] = pair_quality
-    for metadata_path in (output_dir / "metadata").glob("fused_data_*.json"):
-        metadata = read_json(metadata_path)
-        metadata["pair_quality_gate"] = pair_gate
-        write_json(metadata_path, metadata)
 
-    fusion_method = str(fusion_cfg.get("method", "legacy")).lower()
-    if fusion_method == "aniso" and not selective_enabled:
-        # Stage 1 above only supplies beliefs/occlusion; keypoints are recomputed from raw poses.
+    if aniso_fast:
+        for m in preloaded_meta.values():
+            m["pair_quality_gate"] = pair_gate
         from fusion_pipeline.aniso import run_aniso_fusion
+        aniso_out = {}
         info = run_aniso_fusion(
-            output_dir / "keypoints3d",
-            metadata_dir=output_dir / "metadata",
-            pose_dir=input_dir / "keypoints3d",
+            out_kp_dir,
+            metadata_dir=out_md_dir,
+            pose_dir=keypoints_dir,
             aniso_cfg=fusion_cfg.get("aniso", {}),
             enforce_bone_lengths=enforce_bone_lengths,
+            preloaded_poses=preloaded_poses,
+            preloaded_meta=preloaded_meta,
+            out_cache=aniso_out,
         )
-        write_json(output_dir / "aniso_fusion_info.json", info)
+        write_json(output_dir / "aniso_fusion_info.json", info, indent=4)
+        if isinstance(mem_cache, dict):
+            mem_cache["fused_dir"] = str(output_dir.resolve())
+            mem_cache["fused_frames"] = aniso_out.get("fused_frames", {})
+            mem_cache["fused_meta"] = aniso_out.get("fused_meta", {})
         print(f"\n[Fusion] Done. Output: {output_dir}")
         return
-    if fusion_method not in ("legacy", "aniso"):
-        raise ValueError(f"Unsupported fusion.method: {fusion_method} (expected 'aniso' or 'legacy')")
+
+    if isinstance(mem_cache, dict):
+        mem_cache.pop("fused_dir", None)
+    for metadata_path in out_md_dir.glob("fused_data_*.json"):
+        metadata = read_json(metadata_path)
+        metadata["pair_quality_gate"] = pair_gate
+        write_json(metadata_path, metadata, ensure_parent=False)
 
     quality_fallback = (slave_is_noisy and not master_is_distorted) and not selective_enabled
     if quality_fallback and pair_mode == "posed_fallback":
