@@ -198,6 +198,30 @@ class PairCsvTests(unittest.TestCase):
                 self.assertAlmostEqual(r[c], last[c], places=3)
 
 
+class NoFrameTests(unittest.TestCase):
+    def test_a_person_without_a_frame_left_by_the_mask(self):
+        """The evaluator writes status ok and no number; the other person of the pair is still scored."""
+        with tempfile.TemporaryDirectory() as d, mock.patch("builtins.print"):
+            out = Path(d) / "r"
+            write_run(out, methods=("convex_l2",))
+            t = pd.read_csv(out / "results_w0.csv")
+            gone = (t.person == "aria02") & (t.master == "cam19") & (t["mask"] == "masked")
+            self.assertEqual(gone.sum(), 1)
+            t.loc[gone, "frames"] = 0
+            t.loc[gone, ["mpjpe", "mpjpe_mono"]] = np.nan
+            folder, = (out / "per_frame").glob("*_aria02_cam19_*_masked")
+            for f in folder.glob("*.csv"):
+                pd.read_csv(f).iloc[:0].to_csv(f, index=False)
+            with self.assertRaises(AssertionError):   # results_w*.csv has a number, the frames are gone: still an error
+                em.score(out)
+            t.to_csv(out / "results_w0.csv", index=False)
+            em.score(out)
+            s = pd.read_csv(out / "extra_metrics.csv")
+            s = s[(s.master == "cam19") & (s["mask"] == "masked")]
+            self.assertEqual(set(s.person), {"aria01", "ALL"})
+            self.assertEqual(set(s.frames), {4})
+
+
 class FaceJointsTests(unittest.TestCase):
     def test_wrong_face_joints_change_nothing(self):
         """Nose, eyes and ears are read by no metric: not by the means, the PA alignment nor the N-MPJPE scale."""

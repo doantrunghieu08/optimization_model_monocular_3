@@ -4,6 +4,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 from pathlib import Path
 
@@ -124,6 +125,40 @@ class FolderTests(unittest.TestCase):
                 run.assert_not_called()
             self.assertEqual(tries, [])
             self.assertTrue(ap.is_done(job))
+
+    def sweep(self, tmp, error):
+        """main --folders on 8 camera pairs that all end with this error. -> pairs tried, the message it stops with"""
+        tried = []
+
+        def run_pair(job):
+            tried.append(job["name"])
+            return {"ok": 4, "none": 0, "lost": 0, "error": error, "seconds": 0}
+
+        class Pool(ThreadPoolExecutor):
+            def __init__(self, n, mp_context):
+                super().__init__(1)
+        cfg, mask, pipeline = (Path(tmp, n) for n in ("s.yml", "mask.json", "pipeline.yml"))
+        for f in (cfg, mask, pipeline):
+            f.write_text("{}")
+        units = [{"A": {"id": "cam01"}, "B": {"id": f"cam{i:02d}"}, "segment": "s_aria01", "person": "aria01"} for i in range(2, 10)]
+        with mock.patch.object(ap, "sequence_files", return_value=[("s", cfg, mask)]), \
+                mock.patch.object(ap, "units_with_data", return_value=units), mock.patch.object(ap, "run_pair", run_pair), \
+                mock.patch.object(ap, "is_done", return_value=False), mock.patch.object(ap, "ProcessPoolExecutor", Pool), \
+                mock.patch.object(ap, "as_completed", list), mock.patch("drive_hook.DriveHook"), \
+                mock.patch.dict(ap.os.environ), mock.patch("builtins.print"), self.assertRaises(SystemExit) as stop:
+            ap.main(["--seq", "s", "--methods", "convex_l2", "--folders", "abl", "--drive-hook", "h", "--keep-depth-flag",
+                     "--config", str(pipeline), "--out", str(Path(tmp, "out"))])
+        return tried, str(stop.exception), Path(tmp, "out", ap.UNITS).exists()
+
+    def test_a_refusing_web_app_does_not_stop_the_scoring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tried, message, table = self.sweep(tmp, "HookError: too many times for one day: urlfetch.")
+            self.assertEqual((len(tried), table), (8, True))
+            self.assertIn("8 camera pair(s) are scored but the web app refused", message)
+        with tempfile.TemporaryDirectory() as tmp:
+            _, message, table = self.sweep(tmp, "ValueError: broken install")
+            self.assertIn("first 5 camera pairs all failed", message)
+            self.assertFalse(table)
 
     def test_everything_sent_but_not_noted(self):
         with tempfile.TemporaryDirectory() as tmp:

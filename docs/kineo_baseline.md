@@ -98,13 +98,13 @@ FOCAL=0.4 SEQ="002_hugging 001_mma5" bash run_all_at_once.sh
 | `WORKERS=8` | Số cặp camera chạy cùng lúc. |
 
 - Với `SEQ`, bảng gộp nằm ở thư mục `abl_moi_cap`, `f0.4_kineo_moi_cap`, `muc_moi_cap` trên Drive (`tong_hop.csv`, `units.csv`), cập nhật sau mỗi sequence. Không có `SEQ` thì ở `f0.4_kineo_tat_ca_cap`.
-- Mỗi cặp có 76 CSV, khoảng 15 đến 45 MB. Web app hết hạn mức trong ngày thì CSV chưa gửi còn trên máy; hôm sau chạy lại đúng lệnh cũ, lệnh chỉ gửi tiếp.
+- Mỗi cặp có 76 CSV, khoảng 15 đến 45 MB. Web app hết hạn mức trong ngày (`Service invoked too many times for one day: urlfetch`) thì lệnh vẫn tính tiếp các cặp còn lại, CSV chưa gửi nằm trên máy; hôm sau chạy lại đúng lệnh cũ, lệnh chỉ gửi tiếp.
 - Cặp đã làm bằng `extra_metrics.py run` trên cùng máy (cùng `output_assoc/<seq>_<camA>_<camB>_<loại>`, cùng thiết lập, 12 khớp) không chạy lại.
 - MUC tính một lần cho cả sequence (cần GPU, tải video của mọi camera rồi xoá). Dự đoán đã có trong `output_muc/predictions` thì dùng lại.
 - Kineo không ra kết quả ở một đơn vị thì mono và AlignFuse của đơn vị đó vẫn được giữ. Bảng gộp chỉ tính các đơn vị mà **mọi** phương pháp đều có, và cột `lost` đếm số đơn vị Kineo hỏng. Báo cáo phải kèm số này.
 - Một lần chạy Kineo quá 15 phút (`TIMEOUT_S`) thì bị dừng và tính là hỏng.
 - Dừng giữa chừng thì chạy lại đúng lệnh cũ: cặp đã xong được bỏ qua, cặp Kineo hỏng được thử lại.
-- Nếu 5 cặp đầu tiên của một sequence đều hỏng thì sequence đó dừng, vì thường là lỗi cài đặt.
+- Nếu 5 cặp đầu tiên của một sequence đều hỏng (không kể lỗi Drive từ chối nhận tệp) thì sequence đó dừng, vì thường là lỗi cài đặt.
 
 ## Lỗi thường gặp
 

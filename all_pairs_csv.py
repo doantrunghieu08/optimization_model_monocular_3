@@ -316,7 +316,7 @@ def main(argv=None):
     for v in THREAD_VARS:   # read when a worker imports numpy
         os.environ.setdefault(v, "1")
     os.environ.setdefault("TQDM_DISABLE", "1")
-    t0, failed, useless = time.time(), {}, 0
+    t0, failed, useless, unsent = time.time(), {}, 0, 0
     if todo:
         with ProcessPoolExecutor(a.n_workers, mp_context=multiprocessing.get_context("spawn")) as pool:
             futures = {pool.submit(run_pair, j): j["name"] for j in todo}
@@ -324,7 +324,9 @@ def main(argv=None):
                 r = f.result()
                 if r["error"]:
                     failed[futures[f]] = r["error"]
-                useless += bool(r["error"]) or 0 < r["ok"] == r["lost"]
+                refused = r["error"].startswith("HookError")   # scored, but Drive takes no more today: go on scoring
+                unsent += refused
+                useless += bool(r["error"]) and not refused or 0 < r["ok"] == r["lost"]
                 left = (time.time() - t0) / i * (len(todo) - i) / 60
                 print(f"{i}/{len(todo)} {futures[f]}: {r['ok']} ok, {r['none']} without a track or frame"
                       + (f", {r['lost']} WITHOUT KINEO" if r["lost"] else "")
@@ -335,6 +337,9 @@ def main(argv=None):
                              "*.log): fix that and run the same command again.")
     if a.folders:   # for all_pairs_csv.py total, also when some pair is missing
         unit_rows([j["out"] for j in jobs]).to_csv(out / UNITS, index=False)
+    if unsent and unsent == len(failed):
+        sys.exit(f"{unsent} camera pair(s) are scored but the web app refused their CSVs: {list(failed.values())[0]} "
+                 "Run the same command again later (daily quota: after a day): they are only sent.")
     if failed:
         sys.exit(f"{len(failed)} camera pair(s) failed" + ("" if a.folders else ", nothing sent to Drive") + ". Run the same "
                  f"command again: only these are run. {list(failed.items())[:3]}")

@@ -396,6 +396,9 @@ def score(out_dir, drive_hook=None, drive_folder_id=None, drive_name=None, keep_
                    & (full.slave == r.slave) & (full["mask"] == r["mask"])]
         for lab, col in ((MONO, "mpjpe_mono"), (r.method, "mpjpe")):
             v = sel[sel.method == lab].repo_mpjpe.mean()
+            if not (sel.method == lab).any() and pd.isna(r[col]):   # the mask left no frame of this person: nothing to compare
+                print(f"NO FRAME: {r.person} {r.master}->{r.slave} {r['mask']} {lab}")
+                continue
             assert abs(v - float(r[col])) < 0.006, ("recomputed MPJPE differs from the repo's", r.person, lab, v, r[col])
     # Coverage: frames with GT where both cameras have the person's track (misses of the matching count here).
     # GT length per person (a unit that failed, e.g. no Slave match, may have no gt_frames of its own).
