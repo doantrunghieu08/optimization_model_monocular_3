@@ -5,6 +5,7 @@ candidate *bone orientation*, not an unconditional 3D replacement.
 The measured decrease is in a geometric surrogate, NOT guaranteed MPJPE.
 """
 from collections import defaultdict
+import math
 import numpy as np
 
 from fusion_pipeline.correction import (
@@ -344,51 +345,93 @@ def optimize_aotr(
     prior_strong = float(cfg.get("unobserved_prior_weight", 3e-3))
     huber_delta = float(cfg.get("huber_delta_normalized", 0.008))
     min_gain = float(cfg.get("minimum_cost_reduction", 1e-7))
-    def reconstruct(alphas):
-        pose = {j: M[j].copy() for j in M}
-        for child, parent in bones:
-            if child not in directions:
-                # No candidate: preserve local master direction, but move with its parent.
-                local = M[child] - M[parent]
-            else:
-                um, us = directions[child]
-                alpha = float(alphas.get(child, 0.0))
-                v = _unit((1.0-alpha)*um + alpha*us)
-                if v is None:
-                    v = um
-                local = lengths[child] * v
-            pose[child] = pose[parent] + local
-        return pose
 
-    def energy(alphas):
-        pose = reconstruct(alphas)
-        value = 0.0
-        # Keep the full 2D objective for downstream joints affected by
-        # a parent rotation; fixed bone lengths are enforced by FK.
-        for obs, K, transform in (
-            (obs1, K1, None), (obs2, K2, t12),
-        ):
-            f = float(np.sqrt(K[0, 0] * K[1, 1]))
-            for j, (uv, conf) in obs.items():
-                p = pose[j] if transform is None else apply_similarity(pose[j], transform)
-                projected = _project(p, K)
-                if projected is None:
-                    return 1e9
-                value += conf * _huber_norm((projected-uv)/f, huber_delta)
-        for j, pos in pose.items():
-            if j == "pelvis":
-                continue
-            delta = pos - M[j]
-            N = null_projectors[j]
-            n = N @ delta
-            o = delta - n
-            value += prior_strong*float(n @ n) + prior_weak*float(o @ o)
-        return value
+    # ponytail: subtree-incremental scalar energy; exact math of reconstruct()+energy() without 60k dict/numpy loops
+    names = list(M)
+    j_idx = {j: i for i, j in enumerate(names)}
+    n_j = len(names)
+    bones_idx = [(j_idx[c], j_idx[p]) for c, p in bones]
+    M_list = [(float(M[j][0]), float(M[j][1]), float(M[j][2])) for j in names]
+    is_pelvis = [j == "pelvis" for j in names]
+    N_flat = [tuple(float(v) for v in null_projectors[j].ravel()) for j in names]
+
+    inv_f1 = 1.0 / math.sqrt(float(K1[0, 0] * K1[1, 1]))
+    inv_f2 = 1.0 / math.sqrt(float(K2[0, 0] * K2[1, 1]))
+    k1 = tuple(float(v) for v in K1.ravel())
+    k2 = tuple(float(v) for v in K2.ravel())
+    obs1_arr = [(float(obs1[j][0][0]), float(obs1[j][0][1]), float(obs1[j][1])) if j in obs1 else None for j in names]
+    obs2_arr = [(float(obs2[j][0][0]), float(obs2[j][0][1]), float(obs2[j][1])) if j in obs2 else None for j in names]
+
+    s12 = float(t12[0])
+    sR12 = s12 * np.asarray(t12[1], dtype=float)
+    tr12 = np.asarray(t12[2], dtype=float)
+    sr = tuple(float(v) for v in sR12.ravel())
+    tx2, ty2, tz2 = float(tr12[0]), float(tr12[1]), float(tr12[2])
+
+    subtrees = []
+    for b_pos, (c_i, _) in enumerate(bones_idx):
+        moved = {c_i}
+        for c2, p2 in bones_idx[b_pos + 1:]:
+            if p2 in moved:
+                moved.add(c2)
+        subtrees.append(tuple(sorted(moved)))
+
+    def _joint_term(i, px, py, pz, qx, qy, qz):
+        val = 0.0
+        o1 = obs1_arr[i]
+        if o1 is not None:
+            if pz <= 1e-5:
+                return None
+            w = k1[6] * px + k1[7] * py + k1[8] * pz
+            u = (k1[0] * px + k1[1] * py + k1[2] * pz) / w
+            v = (k1[3] * px + k1[4] * py + k1[5] * pz) / w
+            if not (math.isfinite(u) and math.isfinite(v)):
+                return None
+            du, dv = (u - o1[0]) * inv_f1, (v - o1[1]) * inv_f1
+            rn = math.sqrt(du * du + dv * dv)
+            val += o1[2] * (0.5 * rn * rn if rn <= huber_delta else huber_delta * (rn - 0.5 * huber_delta))
+        o2 = obs2_arr[i]
+        if o2 is not None:
+            if qz <= 1e-5:
+                return None
+            w = k2[6] * qx + k2[7] * qy + k2[8] * qz
+            u = (k2[0] * qx + k2[1] * qy + k2[2] * qz) / w
+            v = (k2[3] * qx + k2[4] * qy + k2[5] * qz) / w
+            if not (math.isfinite(u) and math.isfinite(v)):
+                return None
+            du, dv = (u - o2[0]) * inv_f2, (v - o2[1]) * inv_f2
+            rn = math.sqrt(du * du + dv * dv)
+            val += o2[2] * (0.5 * rn * rn if rn <= huber_delta else huber_delta * (rn - 0.5 * huber_delta))
+        if not is_pelvis[i]:
+            mx, my, mz = M_list[i]
+            dx, dy, dz = px - mx, py - my, pz - mz
+            nf = N_flat[i]
+            nx = nf[0] * dx + nf[1] * dy + nf[2] * dz
+            ny = nf[3] * dx + nf[4] * dy + nf[5] * dz
+            nz = nf[6] * dx + nf[7] * dy + nf[8] * dz
+            ox, oy, oz = dx - nx, dy - ny, dz - nz
+            val += prior_strong * (nx * nx + ny * ny + nz * nz) + prior_weak * (ox * ox + oy * oy + oz * oz)
+        return val
+
+    base_p = list(M_list)
+    base_q = [
+        (sr[0] * px + sr[1] * py + sr[2] * pz + tx2,
+         sr[3] * px + sr[4] * py + sr[5] * pz + ty2,
+         sr[6] * px + sr[7] * py + sr[8] * pz + tz2)
+        for px, py, pz in base_p
+    ]
+    j_costs = [0.0] * n_j
+    initial_cost = 0.0
+    for i in range(n_j):
+        t_val = _joint_term(i, *base_p[i], *base_q[i])
+        if t_val is None:
+            return fallback("invalid_baseline_projection")
+        j_costs[i] = t_val
+        initial_cost += t_val
+    if not math.isfinite(initial_cost) or initial_cost >= 1e8:
+        return fallback("invalid_baseline_projection")
 
     alphas = {}
-    initial_cost = float(energy(alphas))
-    if not np.isfinite(initial_cost) or initial_cost >= 1e8:
-        return fallback("invalid_baseline_projection")
     current_cost = initial_cost
     max_iter = int(cfg.get("trust_max_iter", 12))
     radius = float(cfg.get("trust_initial_radius", 0.25))
@@ -397,7 +440,7 @@ def optimize_aotr(
     fixed_alpha = None if fixed_alpha is None else float(np.clip(float(fixed_alpha), 0.0, 1.0))
     accepted = []
     evaluations = 1
-    for child, parent in bones:
+    for b_pos, (child, parent) in enumerate(bones):
         if child not in directions:
             continue
         # Require independent Slave 2D. If Master is visibly occluded, the
@@ -405,10 +448,45 @@ def optimize_aotr(
         # Do not treat a missing Master observation as occlusion by itself.
         if child not in obs2 or (child not in obs1 and valid_vis1.get(child, True)):
             continue
+        c_i, p_i = bones_idx[b_pos]
+        sub = subtrees[b_pos]
+        um, us = directions[child]
+        umx, umy, umz = float(um[0]), float(um[1]), float(um[2])
+        usx, usy, usz = float(us[0]), float(us[1]), float(us[2])
+        length_c = float(lengths[child])
+        ppx, ppy, ppz = base_p[p_i]
+        cpx, cpy, cpz = base_p[c_i]
+        const_cost = current_cost - sum(j_costs[k] for k in sub)
+
+        def _shift(alpha):
+            a = float(alpha)
+            om = 1.0 - a
+            vx = om * umx + a * usx
+            vy = om * umy + a * usy
+            vz = om * umz + a * usz
+            vn = math.sqrt(vx * vx + vy * vy + vz * vz)
+            if vn > 1e-9:
+                sc = length_c / vn
+                lx, ly, lz = vx * sc, vy * sc, vz * sc
+            else:
+                lx, ly, lz = umx * length_c, umy * length_c, umz * length_c
+            return (ppx + lx) - cpx, (ppy + ly) - cpy, (ppz + lz) - cpz
+
         def probe(alpha):
-            proposal = dict(alphas)
-            proposal[child] = alpha
-            return energy(proposal)
+            dx, dy, dz = _shift(alpha)
+            qx_d = sr[0] * dx + sr[1] * dy + sr[2] * dz
+            qy_d = sr[3] * dx + sr[4] * dy + sr[5] * dz
+            qz_d = sr[6] * dx + sr[7] * dy + sr[8] * dz
+            total = const_cost
+            for k in sub:
+                bpx, bpy, bpz = base_p[k]
+                bqx, bqy, bqz = base_q[k]
+                t_val = _joint_term(k, bpx + dx, bpy + dy, bpz + dz, bqx + qx_d, bqy + qy_d, bqz + qz_d)
+                if t_val is None:
+                    return 1e9
+                total += t_val
+            return total
+
         if fixed_alpha is None:
             alpha, best, n_eval = _trust_region_1d(probe, max_iter, radius)
         else:  # ablation: no trust-region search and no "accept only if the cost decreases"
@@ -417,11 +495,27 @@ def optimize_aotr(
         gain = current_cost - best
         if alpha > 1e-5 and (fixed_alpha is not None or gain > min_gain):
             alphas[child] = alpha
-            current_cost = float(energy(alphas))
+            dx, dy, dz = _shift(alpha)
+            qx_d = sr[0] * dx + sr[1] * dy + sr[2] * dz
+            qy_d = sr[3] * dx + sr[4] * dy + sr[5] * dz
+            qz_d = sr[6] * dx + sr[7] * dy + sr[8] * dz
+            new_sub_cost = 0.0
+            for k in sub:
+                bpx, bpy, bpz = base_p[k]
+                bqx, bqy, bqz = base_q[k]
+                npx, npy, npz = bpx + dx, bpy + dy, bpz + dz
+                nqx, nqy, nqz = bqx + qx_d, bqy + qy_d, bqz + qz_d
+                base_p[k] = (npx, npy, npz)
+                base_q[k] = (nqx, nqy, nqz)
+                t_val = _joint_term(k, npx, npy, npz, nqx, nqy, nqz)
+                j_costs[k] = t_val
+                new_sub_cost += t_val
+            current_cost = const_cost + new_sub_cost
             evaluations += 1
             accepted.append({"joint": child, "alpha": round(alpha, 6),
                              "cost_gain": round(gain, 10)})
-    pose = reconstruct(alphas) if accepted else M
+
+    pose = {names[i]: np.array(base_p[i], dtype=float) for i in range(n_j)} if accepted else M
     # Preserve exact Master bits for joints with no meaningful displacement.
     # FK arithmetic alone can introduce 1e-16 numerical differences in KEEP.
     for j in M:
@@ -437,7 +531,7 @@ def optimize_aotr(
     details["accepted_bones"] = accepted
     details["evaluations"] = evaluations
     details["cost_before"] = initial_cost
-    details["cost_after"] = float(energy(alphas)) if accepted else initial_cost
+    details["cost_after"] = current_cost if accepted else initial_cost
     details["status"] = "corrected" if accepted else "unchanged"
     details["reason"] = "objective_improved" if accepted else "no_supported_improvement"
     # The raw master is returned exactly when no bone has been corrected.

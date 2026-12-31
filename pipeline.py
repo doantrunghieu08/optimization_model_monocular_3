@@ -79,7 +79,7 @@ def check_cameras_synchronized(config: dict) -> tuple[bool, str]:
         return False, f"Số frame không khớp và không có frame_ids: cam1={l1}, cam2={l2}"
     return True, "Synchronized"
 
-def _run_full_pipeline(config, include_visualization: bool) -> bool:
+def _run_full_pipeline(config, include_visualization: bool, in_memory_fused: bool = False) -> bool:
     if is_skip_unsynchronized(config):
         synced, reason = check_cameras_synchronized(config)
         if not synced:
@@ -91,7 +91,14 @@ def _run_full_pipeline(config, include_visualization: bool) -> bool:
     print(f"[Pipeline] Running pose with offset={selected_offset}")
     run_pose_export(config)
     print(f"[Pipeline] Running fusion with offset={selected_offset}")
-    run_fusion(config)
+    use_mem = (
+        in_memory_fused
+        and not visualization_enabled
+        and not config.get("learnable", {}).get("enabled", False)
+        and not config.get("learnable_extra", {}).get("enabled", False)
+    )
+    json_cache = {} if use_mem else None
+    run_fusion(config, in_memory_fused=json_cache)
     print(f"[Pipeline] Running learnable with offset={selected_offset}")
     run_learnable_smplify(config)
     learnable_extra_cfg = config.get("learnable_extra", {})
@@ -99,13 +106,13 @@ def _run_full_pipeline(config, include_visualization: bool) -> bool:
         print(f"[Pipeline] Running learnable extra with offset={selected_offset}")
         run_learnable_smplify_extra(config)
     print(f"[Pipeline] Running evaluation with offset={selected_offset}")
-    run_evaluation(config)
+    run_evaluation(config, json_cache=json_cache)
     if visualization_enabled:
         print(f"[Pipeline] Running visualization with offset={selected_offset}")
         run_visualization(config)
     return True
 
-def run_pipeline(config, stage_override=None):
+def run_pipeline(config, stage_override=None, in_memory_fused: bool = False):
     if stage_override == "evaluation":
         _require_evaluation_inputs(config)
         print("[Pipeline] Running evaluation only")
@@ -113,9 +120,9 @@ def run_pipeline(config, stage_override=None):
         return True
 
     if stage_override is None:
-        return _run_full_pipeline(config, include_visualization=False)
+        return _run_full_pipeline(config, include_visualization=False, in_memory_fused=in_memory_fused)
 
     if stage_override == "visualization":
-        return _run_full_pipeline(config, include_visualization=True)
+        return _run_full_pipeline(config, include_visualization=True, in_memory_fused=in_memory_fused)
 
     raise ValueError(f"Unsupported runtime.stage: {stage_override}")

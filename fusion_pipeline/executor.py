@@ -1300,6 +1300,8 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
     print(f"[Fusion] Master Protection: should_protect={should_protect_master}, margin={effective_master_margin}")
 
     # --- THÊM TQDM Ở ĐÂY ---
+    aotr_direct = aotr_enabled and fusion_method == "aotr"
+    aotr_keypoints, aotr_metas = [], []
     last_clean_transform = None
     if seq_cached is not None:
         frame_results = seq_cached["frame_results"]
@@ -1430,29 +1432,28 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
                         _enforce_bone_lengths(fused_keypoints[cam_k], data[cam_k])
             if seq_cache_key is None:
                 fused_metadata = {k: v for k, v in result.items() if k not in ("camera1", "camera2", "optimized")}
-                write_json(output_dir / "keypoints3d" / out_name, fused_keypoints)
-                write_json(output_dir / "metadata" / out_name, fused_metadata)
+                if aotr_direct:
+                    # ponytail: keep AOTR frames in memory through stability/gate/face passes; flush once at end
+                    aotr_keypoints.append(fused_keypoints)
+                    aotr_metas.append(fused_metadata)
+                else:
+                    write_json(output_dir / "keypoints3d" / out_name, fused_keypoints)
+                    write_json(output_dir / "metadata" / out_name, fused_metadata)
             frame_results.append(result)
             previous_previous_raw, previous_raw = previous_raw, data
         # ponytail: release local refs to mesh vertices before sequence fusion
         verts_cam1 = verts_cam2 = extra_1 = extra_2 = None
 
     aotr_postprocessing = {"status": "disabled"}
-    if (aotr_enabled and fusion_method == "aotr"
+    if (aotr_direct
             and bool(aotr_cfg.get("sequence_stability", {}).get("enabled", False))):
         # Offline second pass. Master/Fused sequences are synchronized and
         # evaluated independently from any ground-truth data.
         evidence = [r.get("aotr", {}).get("evidence_mode") for r in frame_results]
         if evidence:
             from fusion_pipeline.aotr_stability import postprocess_aotr_3d
-            master_sequence = [
-                _load_pose_frame(p, metadata_dir)["camera1"] for p in file_paths
-            ]
-            target_paths = [
-                output_dir / "keypoints3d" / f"fused_data_{_frame_index(p)}.json"
-                for p in file_paths
-            ]
-            fused_sequence = [read_json(p)["camera1"] for p in target_paths]
+            master_sequence = [pose["camera1"] for pose in loaded_raw_poses]
+            fused_sequence = [rec["camera1"] for rec in aotr_keypoints]
             stability_cfg = dict(aotr_cfg.get("sequence_stability", {}))
             anat_cfg = dict(stability_cfg.get("anatomical_calibration", {}))
             inputs_cfg = config.get("inputs", {})
@@ -1479,18 +1480,16 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
                     for r in frame_results
                 ],
             )
-            for i, target_path in enumerate(target_paths):
-                record = read_json(target_path)
-                record["camera1"] = corrected_sequence[i]
-                write_json(target_path, record)
-                metadata_path = output_dir / "metadata" / target_path.name
-                metadata = read_json(metadata_path)
+            for i in range(len(aotr_keypoints)):
+                old_cam1 = fused_sequence[i]
+                aotr_keypoints[i]["camera1"] = corrected_sequence[i]
+                metadata = aotr_metas[i]
                 original = master_sequence[i]
                 moved = [
                     j for j in original
                     if float(np.linalg.norm(
                         np.asarray(corrected_sequence[i][j], dtype=float)
-                        - np.asarray(fused_sequence[i][j], dtype=float)
+                        - np.asarray(old_cam1[j], dtype=float)
                     )) > 1e-7
                 ]
                 if moved:
@@ -1501,7 +1500,6 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
                         if decisions.get(j) == "KEEP":
                             decisions[j] = "POSTPROCESS"
                     metadata["joint_selection"] = decisions
-                write_json(metadata_path, metadata)
             print(f"[Fusion] AOTR sequence stability: {aotr_postprocessing}")
         else:
             aotr_postprocessing = {"status": "skipped_no_frames"}
@@ -1533,7 +1531,10 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
     else:
         slave_better, pair_gate = detect_pair_fusion_gate(frame_results, master_distorted=master_is_distorted)
     pair_gate["zero_gt_quality"] = pair_quality
-    if seq_cache_key is None:
+    if aotr_direct:
+        for metadata in aotr_metas:
+            metadata["pair_quality_gate"] = pair_gate
+    elif seq_cache_key is None:
         for metadata_path in (output_dir / "metadata").glob("fused_data_*.json"):
             metadata = read_json(metadata_path)
             metadata["pair_quality_gate"] = pair_gate
@@ -1717,7 +1718,24 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
         write_json(diag_path, partwise_diag)
         print(f"[Fusion] {fusion_method} diagnostics: {partwise_diag}")
 
-    if aotr_enabled and seq_cache_key is None:
+    if aotr_direct:
+        # Evaluation-only COCO face points follow the fused neck->head bone.
+        from fusion_pipeline.face import attach_face
+        for p, pose, record, meta in zip(file_paths, loaded_raw_poses, aotr_keypoints, aotr_metas):
+            if "camera1_face" in pose:
+                for cam in ("camera1", "camera2"):
+                    if f"{cam}_face" in pose and cam in record:
+                        record[f"{cam}_face"] = attach_face(pose[cam], record[cam], pose[f"{cam}_face"])
+            name = f"fused_data_{_frame_index(p)}.json"
+            kp_path = output_dir / "keypoints3d" / name
+            meta_path = output_dir / "metadata" / name
+            if in_memory_fused is not None:
+                in_memory_fused[str(kp_path)] = record
+                in_memory_fused[str(meta_path)] = meta
+            else:
+                write_json(kp_path, record)
+                write_json(meta_path, meta)
+    elif aotr_enabled and seq_cache_key is None:
         # Evaluation-only COCO face points follow the fused neck->head bone.
         from fusion_pipeline.face import attach_face
         for p in file_paths:
