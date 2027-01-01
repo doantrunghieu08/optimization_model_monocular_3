@@ -11,6 +11,7 @@ preprocess:
 pose_export:
   enabled: true
   use_world_coords: false
+  use_smpl_joints: true   # khớp baseline SMPL-45 của sheet AISTpp_aniso (feat/gvhmr)
 
 inputs:
   cam1_pkl: inputs/aistpp/c01/hmr4d_results.pt
@@ -36,8 +37,8 @@ paths:
 
 fusion:
   enabled: true
-  # aotr | convex_l2 | partwise | naive | adaptive_naive
-  method: aotr
+  # convex_l2 | aniso | aotr | partwise | naive | adaptive_naive
+  method: convex_l2
   aotr:
     enabled: true
     missing_2d_mode: 3d_surrogate
@@ -91,6 +92,13 @@ fusion:
     min_conf_2d_weight: 0.15
     fk_project: true
     iterations: 4
+  aniso:
+    rotation_window: 0
+    irls_iters: 5
+    max_residual_m: 0.5
+    smoothing_lambda: 0.5
+    noise_model: global
+    bone_lengths: mono
   naive:
     master_weight: 0.5
     use_aotr_stability: true
@@ -184,8 +192,8 @@ evaluation:
   testcase_name: null
   cameras:
     - camera1
-  joint_set: coco17
-  mpjpe_alignment: sequence
+  joint_set: priority1
+  mpjpe_alignment: frame
   identity_mask: null
   metrics:
     pa_mpjpe: true

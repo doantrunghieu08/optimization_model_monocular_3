@@ -199,14 +199,15 @@ def run_pose_export(config: dict) -> None:
 
     use_world = bool(pose_cfg.get("use_world_coords", False))
     export_face = bool(pose_cfg.get("export_face", True))
+    use_smpl_joints = bool(pose_cfg.get("use_smpl_joints", False))
 
     cam1_joints, cam1_faces = get_3d_joints_and_face_sequence(
         model, cam1_export_data, j_regressor_path, paths["keypoints3d_map"],
-        use_world=use_world, export_face=export_face,
+        use_world=use_world, export_face=export_face, use_smpl_joints=use_smpl_joints,
     )
     cam2_joints, cam2_faces = get_3d_joints_and_face_sequence(
         model, cam2_export_data, j_regressor_path, paths["keypoints3d_map"],
-        use_world=use_world, export_face=export_face,
+        use_world=use_world, export_face=export_face, use_smpl_joints=use_smpl_joints,
     )
 
     for i in tqdm(range(min_frames), desc="[Pose] Exporting JSONs", unit="frame"):

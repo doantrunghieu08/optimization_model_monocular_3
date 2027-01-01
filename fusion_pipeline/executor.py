@@ -37,7 +37,7 @@ from fusion_pipeline.config import DEFAULT_MASTER_MIN_CONFIDENCE
 from fusion_pipeline.config import HEIGHT, RIGID_BONES_RATIO
 
 # Methods that run the per-frame AOTR pass (visibility/metadata) and then replace camera1.
-SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc", "kineo")
+SEQUENCE_FUSION_METHODS = ("partwise", "naive", "adaptive_naive", "convex_l2", "muc", "kineo", "aniso")
 OWN_FACE_METHODS = ("muc", "kineo")  # they give camera1_face themselves
 # ponytail: reuse per-pair ray-casting vis1/vis2 + loaded poses across sequence variants in one worker (current pair only)
 _SEQ_VIS_CACHE = {}
@@ -1170,7 +1170,7 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
     fusion_method = str(fusion_cfg.get("method", "aotr")).strip().lower()
     if fusion_method not in ("aotr", *SEQUENCE_FUSION_METHODS):
         raise ValueError(f"Unsupported fusion.method={fusion_method!r}; use 'aotr', 'partwise', 'naive', "
-                         "'adaptive_naive', 'convex_l2', 'muc' or 'kineo'")
+                         "'adaptive_naive', 'convex_l2', 'muc', 'kineo' or 'aniso'")
     if fusion_method in SEQUENCE_FUSION_METHODS:
         if not aotr_enabled:
             raise ValueError(f"fusion.method={fusion_method} runs on the AOTR per-frame path; set fusion.aotr.enabled=true")
@@ -1674,6 +1674,15 @@ def run_fusion(config: dict, in_memory_fused: dict = None) -> None:
             # Precomputed Kineo (kineo_baseline.py): triangulated COCO-17 in the master frame.
             from fusion_pipeline.kineo import fuse_kineo
             fused_sequence, fused_faces, partwise_diag = fuse_kineo(source_frames, method_cfg)
+        elif fusion_method == "aniso":
+            from fusion_pipeline.aniso import fuse_aniso
+            fused_sequence, partwise_diag = fuse_aniso(
+                master_sequence, slave_sequence, method_cfg,
+                vis_master=[v or {} for v in vis_master], vis_slave=[v or {} for v in vis_slave],
+                conf_master=conf_master, conf_slave=conf_slave,
+                belief_alpha=belief_cfg["alpha"], belief_beta=belief_cfg["beta"],
+                enforce_bone_lengths=bool(fusion_cfg.get("enforce_bone_lengths", True)),
+            )
         else:
             from fusion_pipeline.adaptive_naive import fuse_adaptive_naive
             # Same alignment gates and the same stability pass as AOTR, by construction, unless an
